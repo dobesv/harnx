@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The binary's own flags. The shared runner parses the transport flags again, so this
-//! parser accepts them, reads `--session-cluster`, `--github-api-url` and
-//! `--github-web-url`, and rejects
-//! anything else.
+//! parser accepts them, reads `--session-cluster`, `--github-api-url`,
+//! `--github-web-url` and `--webhook-addr`, and rejects anything else.
 
 use crate::{
+    config::ENV_WEBHOOK_ADDR,
     server::{ServerOptions, API_URL_ENV, WEB_URL_ENV},
     tools::SESSION_CLUSTER_ENV,
 };
@@ -38,6 +38,9 @@ Server options:
   --github-web-url <URL>       GitHub web origin for artifact attachments
                                [env: HARNX_GITHUB_WEB_URL] [default: https://github.com
                                when the API URL is https://api.github.com, else none]
+  --webhook-addr <HOST:PORT>   Serve the GitHub webhook receiver (POST /github/webhook)
+                               on this address; needs HARNX_GITHUB_PR_WEBHOOK_SECRET
+                               [env: HARNX_GITHUB_PR_WEBHOOK_ADDR] [default: none, no receiver]
 
 Shared toolset options:
   --mcp-stdio | --mcp-http [--host H] [--port P (default 3012)]
@@ -82,6 +85,9 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> anyhow::R
             "--github-web-url" => {
                 cli.options.web_url = Some(value(&flag, inline.as_deref(), &mut args)?)
             }
+            "--webhook-addr" => {
+                cli.options.webhook_addr = Some(value(&flag, inline.as_deref(), &mut args)?)
+            }
             "--enable-tool" => drop(value(&flag, inline.as_deref(), &mut args)?),
             flag if RUNNER_VALUE_FLAGS.contains(&flag) => {
                 drop(value(flag, inline.as_deref(), &mut args)?)
@@ -94,6 +100,8 @@ pub fn parse(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> anyhow::R
         present(cli.options.session_cluster).or_else(|| present(env(SESSION_CLUSTER_ENV)));
     cli.options.api_url = present(cli.options.api_url).or_else(|| present(env(API_URL_ENV)));
     cli.options.web_url = present(cli.options.web_url).or_else(|| present(env(WEB_URL_ENV)));
+    cli.options.webhook_addr =
+        present(cli.options.webhook_addr).or_else(|| present(env(ENV_WEBHOOK_ADDR)));
     Ok(cli)
 }
 
@@ -146,6 +154,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cli.options.session_cluster.as_deref(), Some("east"));
+    }
+
+    #[test]
+    fn reads_the_webhook_address_in_both_forms_and_from_the_environment() {
+        let addr =
+            |args: &[&str], env: &[(&str, &str)]| run(args, env).unwrap().options.webhook_addr;
+        assert_eq!(
+            addr(&["--webhook-addr", "0.0.0.0:8090"], &[]).as_deref(),
+            Some("0.0.0.0:8090")
+        );
+        assert_eq!(
+            addr(
+                &["--webhook-addr=127.0.0.1:9"],
+                &[(ENV_WEBHOOK_ADDR, "0.0.0.0:1")]
+            )
+            .as_deref(),
+            Some("127.0.0.1:9")
+        );
+        assert_eq!(
+            addr(&[], &[(ENV_WEBHOOK_ADDR, "0.0.0.0:8090")]).as_deref(),
+            Some("0.0.0.0:8090")
+        );
+        assert_eq!(addr(&[], &[(ENV_WEBHOOK_ADDR, " ")]), None);
+        assert!(run(&["--webhook-addr"], &[]).is_err());
     }
 
     #[test]

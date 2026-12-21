@@ -11,6 +11,7 @@ description = "GitHub pull request tools for harnx sessions, starting with PR wa
 anyhow.workspace = true
 async-nats.workspace = true
 async-trait.workspace = true
+axum.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 harnx-blob-store = { path = "../harnx-blob-store" }
@@ -22,6 +23,8 @@ harnx-runtime = { path = "../harnx-runtime" }
 harnx-session-delivery = { path = "../harnx-session-delivery" }
 harnx-toolset.workspace = true
 harnx-toolset-server = { path = "../harnx-toolset-server" }
+hex.workspace = true
+hmac.workspace = true
 log.workspace = true
 metrics.workspace = true
 reqwest.workspace = true
@@ -29,20 +32,20 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-util.workspace = true
 unicode-general-category.workspace = true
 url = { workspace = true }
 uuid.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 harnx-engine = { path = "../harnx-engine" }
 harnx-test-bins = { path = "../harnx-test-bins" }
 metrics-util.workspace = true
 percent-encoding.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "macros", "rt-multi-thread", "test-util"] }
+tower = { workspace = true, features = ["util"] }
 
 [[bin]]
 name = "harnx-github-pr-tools"

@@ -11,12 +11,13 @@ use crate::{
         GithubAccess, GithubPrTools, ToolDeps,
     },
     watch::{watch_client_options, Clock, Fetcher, RateLimitPolicy, SystemClock},
+    webhook::{BoundWebhook, WebhookSettings},
 };
 use anyhow::{Context, Result};
 use harnx_blob_store::pr_watches::PrWatches;
 use harnx_github::{ApiBase, Backend, Github};
 use harnx_session_delivery::SessionDelivery;
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -31,16 +32,20 @@ pub struct ServerOptions {
     pub api_url: Option<String>,
     /// The GitHub web origin (`--github-web-url`), for artifact attachments.
     pub web_url: Option<String>,
+    /// `HOST:PORT` for the GitHub webhook receiver (`--webhook-addr`); `None` runs none.
+    pub webhook_addr: Option<String>,
 }
 
 /// What startup reads besides the command line: environment variables, the `gh` CLI
-/// and the shutdown signal that stops the poller.
+/// and the shutdown signal that stops the poller and the webhook receiver.
 pub struct Startup<'a> {
     /// Variable lookup; empty values count as unset.
     pub env: &'a dyn Fn(&str) -> Option<String>,
     /// `gh auth token` output.
     pub gh_cli: &'a dyn Fn() -> Option<String>,
     pub shutdown: CancellationToken,
+    /// Told the webhook receiver's bound address once it listens.
+    pub webhook_bound: &'a dyn Fn(SocketAddr),
 }
 
 /// The GitHub side shared by the tools and the poller, or `None` without credentials.
@@ -116,6 +121,7 @@ pub fn build(client: Option<async_nats::Client>, options: ServerOptions) -> Resu
         env: &credentials::process_env,
         gh_cli: &credentials::gh_auth_token,
         shutdown: harnx_nats_common::shutdown::cancel_token_on_shutdown_signal(),
+        webhook_bound: &|_| {},
     };
     build_with(client, options, startup)
 }
@@ -123,7 +129,9 @@ pub fn build(client: Option<async_nats::Client>, options: ServerOptions) -> Resu
 /// The toolset over NATS. Without a NATS client (MCP modes, `--list-tools`) `build`
 /// reads and connects nothing and every call is refused. With one, the watch bucket is
 /// ensured and, when credentials are configured, the lease-gated poller is spawned
-/// until `startup.shutdown`.
+/// until `startup.shutdown`. With `webhook_addr` set, the webhook receiver is bound
+/// first (a bad address fails startup before anything is spawned) and serves until
+/// the same shutdown.
 // qual:allow(iosp) — startup wiring: each step feeds the next, and the poller only starts with credentials.
 pub fn build_with(
     client: async_nats::Client,
@@ -143,6 +151,17 @@ pub fn build_with(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let selected = credentials::select_backend(startup.env, startup.gh_cli)?;
     let github = github_access(selected, api, clock.clone(), settings.min_remaining)?;
+    // Everything fallible runs before anything is spawned, so a failed startup leaves
+    // no receiver or poller behind.
+    let web = GithubWeb::new(origin, replicas)?;
+    let webhook = bind_webhook(options.webhook_addr.as_deref(), &startup, github.is_some())?;
+    if let Some(webhook) = webhook {
+        webhook.spawn(
+            PrWatches::new(&jetstream),
+            clock.clone(),
+            startup.shutdown.clone(),
+        );
+    }
     if let Some(access) = &github {
         let poller = Arc::new(Poller::new(PollerDeps {
             watches: PrWatches::new(&jetstream),
@@ -168,8 +187,28 @@ pub fn build_with(
         clock,
         settings,
         session_cluster: options.session_cluster,
-        web: GithubWeb::new(origin, replicas)?,
+        web,
     })))
+}
+
+/// The webhook receiver for `addr`, bound, or `None` when no address is set. Its
+/// secret and settle delay are only read (and checked) when it is.
+fn bind_webhook(
+    addr: Option<&str>,
+    startup: &Startup<'_>,
+    has_credentials: bool,
+) -> Result<Option<BoundWebhook>> {
+    let Some(addr) = addr else {
+        return Ok(None);
+    };
+    let settings = WebhookSettings::from_env(startup.env, has_credentials)?;
+    let handle = tokio::runtime::Handle::current();
+    let bound =
+        tokio::task::block_in_place(|| handle.block_on(BoundWebhook::bind(addr, settings)))?;
+    let local = bound.local_addr()?;
+    log::info!("github_pr: webhook receiver listening on {local}");
+    (startup.webhook_bound)(local);
+    Ok(Some(bound))
 }
 
 #[cfg(test)]

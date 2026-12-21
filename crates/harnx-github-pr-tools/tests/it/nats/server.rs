@@ -12,7 +12,7 @@ use harnx_github_pr_tools::{
 };
 use harnx_runtime::nats_lease::{ensure_lease_bucket, NatsLeaseConfig};
 use serde_json::json;
-use std::time::Duration;
+use std::{net::SocketAddr, sync::Mutex, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 fn options(env: &Env) -> ServerOptions {
@@ -20,6 +20,7 @@ fn options(env: &Env) -> ServerOptions {
         session_cluster: None,
         api_url: Some(format!("{}{PREFIX}", env.mock.origin)),
         web_url: None,
+        webhook_addr: None,
     }
 }
 
@@ -28,6 +29,17 @@ fn build(
     vars: &[(&str, &str)],
     shutdown: &CancellationToken,
 ) -> anyhow::Result<GithubPrTools> {
+    build_listening(env, None, vars, shutdown, &|_| {})
+}
+
+/// `build`, asking for a webhook receiver on `webhook_addr` and reporting where it bound.
+fn build_listening(
+    env: &Env,
+    webhook_addr: Option<&str>,
+    vars: &[(&str, &str)],
+    shutdown: &CancellationToken,
+    webhook_bound: &dyn Fn(SocketAddr),
+) -> anyhow::Result<GithubPrTools> {
     let lookup = |name: &str| {
         vars.iter()
             .find(|(key, _)| *key == name)
@@ -35,11 +47,15 @@ fn build(
     };
     build_with(
         env.client.clone(),
-        options(env),
+        ServerOptions {
+            webhook_addr: webhook_addr.map(str::to_owned),
+            ..options(env)
+        },
         Startup {
             env: &lookup,
             gh_cli: &|| None,
             shutdown: shutdown.clone(),
+            webhook_bound,
         },
     )
 }
@@ -132,4 +148,114 @@ async fn a_malformed_app_installation_id_fails_startup() {
         error.to_string().contains("GITHUB_APP_INSTALLATION_ID"),
         "{error:#}"
     );
+}
+
+const SECRET: (&str, &str) = ("HARNX_GITHUB_PR_WEBHOOK_SECRET", "s3cret");
+const TOKEN: (&str, &str) = ("GH_TOKEN", "ghp_x");
+
+fn startup_error(env: &Env, addr: &str, vars: &[(&str, &str)]) -> String {
+    let shutdown = CancellationToken::new();
+    let error = build_listening(env, Some(addr), vars, &shutdown, &|_| {})
+        .err()
+        .expect("startup fails");
+    shutdown.cancel();
+    format!("{error:#}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_address_without_a_secret_fails_startup() {
+    let env = Env::start().await;
+    let error = startup_error(&env, "127.0.0.1:0", &[TOKEN]);
+    assert!(error.contains("HARNX_GITHUB_PR_WEBHOOK_SECRET"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_address_without_github_credentials_fails_startup() {
+    let env = Env::start().await;
+    let error = startup_error(&env, "127.0.0.1:0", &[SECRET]);
+    assert!(error.contains("credentials"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_webhook_settle_fails_startup() {
+    let env = Env::start().await;
+    let vars = [
+        SECRET,
+        TOKEN,
+        ("HARNX_GITHUB_PR_WEBHOOK_SETTLE_SECONDS", "soon"),
+    ];
+    let error = startup_error(&env, "127.0.0.1:0", &vars);
+    assert!(
+        error.contains("HARNX_GITHUB_PR_WEBHOOK_SETTLE_SECONDS"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_occupied_webhook_address_fails_startup() {
+    let env = Env::start().await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let error = startup_error(&env, &addr, &[SECRET, TOKEN]);
+    assert!(error.contains(&addr), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_webhook_address_no_receiver_starts_and_its_settings_are_ignored() {
+    let env = Env::start().await;
+    let shutdown = CancellationToken::new();
+    let bound = Mutex::new(None);
+    let vars = [
+        TOKEN,
+        ("HARNX_GITHUB_PR_WEBHOOK_SECRET", ""),
+        ("HARNX_GITHUB_PR_WEBHOOK_SETTLE_SECONDS", "soon"),
+    ];
+    build_listening(&env, None, &vars, &shutdown, &|addr| {
+        *bound.lock().unwrap() = Some(addr)
+    })
+    .unwrap();
+    assert_eq!(*bound.lock().unwrap(), None, "no receiver was bound");
+    shutdown.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_webhook_receiver_outlives_startup_and_stops_on_shutdown() {
+    let env = Env::start().await;
+    let shutdown = CancellationToken::new();
+    let bound = Mutex::new(None);
+    build_listening(
+        &env,
+        Some("127.0.0.1:0"),
+        &[SECRET, TOKEN],
+        &shutdown,
+        &|addr| *bound.lock().unwrap() = Some(addr),
+    )
+    .unwrap();
+    let addr = bound
+        .lock()
+        .unwrap()
+        .expect("the receiver reported its address");
+
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{addr}/github/webhook"))
+        .header("x-github-event", "ping")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    shutdown.cancel();
+    // Graceful shutdown closes the listener once the server task sees the token.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while tokio::net::TcpStream::connect(addr).await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the receiver still accepts connections after shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

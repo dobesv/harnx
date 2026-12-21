@@ -100,6 +100,7 @@ spec:
             - --session-cluster=default   # the workers' --cluster
             - --healthz-addr=:8081
             - --metrics-addr=:8456
+            - --webhook-addr=0.0.0.0:8090
           env:
             - name: HARNX_SERVER_SCOPE
               value: shared
@@ -112,6 +113,9 @@ spec:
               value: "123456"
             - name: GITHUB_APP_PRIVATE_KEY
               value: /etc/github-app/private-key.pem
+            - name: HARNX_GITHUB_PR_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef: { name: harnx-github-webhook, key: secret }
             # Optional: share a cache through ghproxy.
             # - name: HARNX_GITHUB_API_URL
             #   value: http://ghproxy
@@ -119,6 +123,13 @@ spec:
             # that artifact attachments are downloaded from:
             # - name: HARNX_GITHUB_WEB_URL
             #   value: https://github.com
+          ports:
+            - containerPort: 8090
+              name: webhook
+            - containerPort: 8081
+              name: healthz
+            - containerPort: 8456
+              name: metrics
           volumeMounts:
             - name: github-app
               mountPath: /etc/github-app
@@ -129,11 +140,91 @@ spec:
         - name: github-app
           secret:
             secretName: harnx-github-app
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: harnx-github-pr-tools
+spec:
+  selector:
+    app: harnx-github-pr-tools
+  ports:
+    - name: webhook
+      port: 8090
+      targetPort: webhook
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: harnx-github-pr-tools-webhook
+  annotations:
+    # ingress-nginx defaults to 1m; the webhook receiver accepts up to 5 MiB.
+    nginx.ingress.kubernetes.io/proxy-body-size: "5m"
+spec:
+  # Public HTTPS ingress so GitHub can deliver webhooks (not an internal class like nginx-internal).
+  ingressClassName: nginx
+  tls:
+    - hosts: [github-webhooks.example.com]
+      secretName: github-webhooks-example-com-tls
+  rules:
+    - host: github-webhooks.example.com
+      http:
+        paths:
+          - path: /github/webhook
+            pathType: Exact
+            backend:
+              service:
+                name: harnx-github-pr-tools
+                port:
+                  name: webhook
 ```
 
 Set `--session-cluster` (or `HARNX_GITHUB_PR_SESSION_CLUSTER`) to the workers'
 `--cluster`; without it, watches from cluster sessions fail with `session_cluster_unset`.
 Instead of an App you can set `GH_TOKEN` or `GITHUB_TOKEN` from a secret.
+
+The webhook receiver is optional; omit `--webhook-addr`, `HARNX_GITHUB_PR_WEBHOOK_SECRET`,
+the `webhook` port, and the `Service` and `Ingress` above to run polling-only. When
+enabled:
+
+- **Startup requirements:** `--webhook-addr` (or `HARNX_GITHUB_PR_WEBHOOK_ADDR`) takes a
+  full `HOST:PORT` such as `0.0.0.0:8090` (`:PORT` shorthand is not accepted), and requires
+  both a non-empty `HARNX_GITHUB_PR_WEBHOOK_SECRET` (environment-only; there is no CLI
+  flag) and configured GitHub credentials, or startup fails before spawning the poller.
+  Without an address, `HARNX_GITHUB_PR_WEBHOOK_SECRET` and
+  `HARNX_GITHUB_PR_WEBHOOK_SETTLE_SECONDS` are ignored.
+- **Replicas:** every replica starts the webhook listener whether or not it holds the
+  poller lease, and marks matching watches in the shared `harnx_pr_watches` KV bucket.
+- **Public HTTPS Ingress:** use a public ingress class (not an internal class such as
+  `nginx-internal` used by `harnx-review`) so GitHub can reach
+  `https://github-webhooks.example.com/github/webhook`, route `/github/webhook` with
+  `pathType: Exact` to the `webhook` port, and set the body-size annotation to at least
+  `5m` (5 MiB; the receiver returns `413` above 5 MiB, while `ingress-nginx` defaults to
+  `1m`). Keep `healthz` and `metrics` off the `Service` and public `Ingress`.
+- **GitHub settings:** configure a repo, org, or App webhook with content type
+  `application/json` and the same secret; see
+  [Webhooks (optional, cluster)](../github-pr-tools.md#webhooks-optional-cluster) for which
+  events to subscribe and best-effort timing.
+- **Secret:** create the `harnx-github-webhook` Secret before applying the Deployment,
+  with no trailing newline in the value (for example
+  `kubectl create secret generic harnx-github-webhook --from-literal=secret="$SECRET"`).
+  The secret is read once at startup, so after rotating it update GitHub and the Secret
+  together and restart the Deployment; deliveries signed with the other secret get `401`
+  until both sides agree.
+- **Network policy:** only the ingress controller needs to reach port `8090`. If the
+  namespace uses NetworkPolicies, allow ingress to the `webhook` port from the ingress
+  controller's namespace only.
+- **Limits:** the receiver handles at most 32 request bodies at once (`503` beyond that)
+  and answers `503` if one takes longer than 8 seconds, below GitHub's 10-second delivery
+  timeout (usually the KV store stalling; it's logged at WARN with the delivery id).
+  GitHub doesn't retry failed deliveries on its own; polling covers them. The receiver
+  doesn't cap open connections or slow header reads, so it relies on the ingress for
+  those and on the NetworkPolicy above to keep anything else off the port.
+- **GitHub API load:** every matching delivery schedules a poll of that pull request.
+  `check_run` and `check_suite` events can be frequent on busy repositories, so expect
+  more polls than with polling alone. Deliveries inside the settle window coalesce; raise
+  `HARNX_GITHUB_PR_WEBHOOK_SETTLE_SECONDS` or drop those events from the subscription to
+  cut the load.
 
 The App installation or fine-grained token needs these repository permissions:
 
@@ -188,7 +279,10 @@ The NATS user needs:
 Anything that can call the tools can watch any pull request the server's credentials can
 read and have updates sent to its session, and can write to any pull request they can
 write to, so only trusted harnx workers should be able to publish on its tool subjects.
-There's no webhook receiver to expose.
+When `--webhook-addr` is set, only `POST /github/webhook` is served on that port; every
+request is checked against `HARNX_GITHUB_PR_WEBHOOK_SECRET` (`X-Hub-Signature-256`) before
+any watch is read, and deliveries only move existing watches' `next_poll_at` forward
+without reading or rendering untrusted payload text.
 
 ### Review pages: harnx-review
 
