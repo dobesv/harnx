@@ -5,7 +5,8 @@ Carbon, Hydrogen and Neon (November 10 to 18) and GPT-6.2 Astra and Sol
 (November 17). Earlier selections followed issues #1765, #1514 and #2025.
 The implementer ladder, the compactor order, the Erato and Iris Bedrock
 fallbacks, and the chains of the agents that started on GLM 5.3 were revised
-on 2026-11-29.
+on 2026-11-29. On 2026-12-21, Opus 5.6 and Gemini Helium replaced Opus 5.5
+and Gemini 4 Hydrogen in the same positions, preserving effort settings.
 This policy covers Pantheon and the standalone coding package. It is a selection
 based on provider documentation and the agents' responsibilities, not a measured
 Harnx performance benchmark.
@@ -15,48 +16,45 @@ Harnx performance benchmark.
 - Oracle and Plato prioritize reasoning quality: GPT-6.2 Astra at maximum
   effort, with Fable 5.2 at maximum effort as the Claude alternative. Each
   replaces its predecessor at a 20% lower price.
-- Sisyphus, Daedalus, and Atlas prioritize orchestration quality with Opus 5.5,
-  which Anthropic still recommends for most workloads. Atlas tries Sol 6.2
-  before Gemini 4 Neon to preserve orchestration quality when Opus is
-  unavailable. Metis, whose directives steer every Daedalus plan, shares
+- Sisyphus, Daedalus, and Atlas prioritize orchestration quality with Opus 5.6.
+  If Opus is unavailable, Atlas tries Sol 6.2 before Gemini 4 Neon.
+  Metis, whose directives steer every Daedalus plan, shares
   Daedalus's chain, and so do the architecture and reliability reviewers,
   Urania and Nemesis.
 - Hermes, Arachne, Hephaestus and Plato are general implementers with the same
-  tools, on a ladder of model strength and cost. Each provider's slot is one
-  step above the previous agent's:
+  tools. Their models vary by task complexity and cost.
 
   | Agent | Claude | Codex / OpenAI | Gemini | Bedrock |
   |-------|--------|----------------|--------|---------|
-  | `hermes` | Haiku 5.5 | Luna | Hydrogen | Luna |
-  | `arachne` | Sonnet 5.5 | Sol 6.2 | Hydrogen | GLM 5.3 |
-  | `hephaestus` | Opus 5.5 | Sol 6.2 at high effort | Neon | Kimi K3 |
+  | `hermes` | Haiku 5.5 | Luna | Helium | Luna |
+  | `arachne` | Sonnet 5.5 | Sol 6.2 | Helium | GLM 5.3 |
+  | `hephaestus` | Opus 5.6 | Sol 6.2 at high effort | Neon | Kimi K3 |
   | `plato` | Fable 5.2 at max effort | Astra 6.2 at max effort | Carbon | Kimi K3 |
 
-  Hephaestus is the default, on Opus 5.5 at its default effort. Arachne takes
+  Hephaestus is the default, on Opus 5.6 at its default effort. Arachne takes
   well-specified work on Sonnet 5.5, and replaces Athena, whose prompt described
   a last-resort agent while its GLM 5.3 chain was the mid tier. Hestia shared
   Hermes's Luna chain and tools; its maintenance work now goes to Hermes or
-  Arachne by difficulty. Gemini has no tool-capable tier below Hydrogen, and
-  Bedrock none above Kimi K3, so two agents share a model in those columns.
-- General Gemini workers move from 3.8 Flash to Gemini 4 Hydrogen, which Google
-  names as the upgrade from 3.8 Flash and recommends for routine code edits and
-  parallel worker subagents. Hydrogen costs twice 3.8 Flash's introductory
-  price until that price ends on December 31, 2026, and the same afterwards.
+  Arachne by difficulty. Hermes and Arachne share Helium for routine edits.
+  Hephaestus and Plato share Kimi K3 on Bedrock.
+- General Gemini workers use [Gemini Helium](https://ai.google.dev/gemini-api/docs/models/gemini-helium).
+  It supports parallel subagents at the same input and output prices as Hydrogen.
 - Security/privacy review, plan review, and investigation use GPT-6.2 Sol, which
   replaces Sol 6.1 at the same price. Writing, visual work, and research agents
-  (Erato, Iris, Librarian, Mnemosyne, Peitho and Pytheas) start on Gemini 4
-  Hydrogen and keep Terra 6.1 as their OpenAI-family alternative, since OpenAI
+  (Erato, Iris, Librarian, Mnemosyne, Peitho and Pytheas) start on Gemini
+  Helium and keep Terra 6.1 as their OpenAI-family alternative, since OpenAI
   has released no newer Terra. Mnemosyne joined them from GLM 5.3 because its
   work is writing documentation. Tyche, which writes deployment checklists,
-  starts on Hydrogen with the other Gemini reviewers, and Opis reviews
+  starts on Helium with the other Gemini reviewers, and Opis reviews
   performance on Sol 6.2. Rhadamanthus is the one agent that starts on GLM
   5.3, so the three Judges run on three model families: Minos on Gemini,
   Aeacus on GPT and Rhadamanthus on GLM. The package first shipped with GLM 5
   standing in for Claude on ten agents; the others have since moved to the
   models their work calls for.
 - The reasoning-heavy agents take Kimi K3 as their Bedrock fallback: Oracle,
-  Plato, Hephaestus, Daedalus, Sisyphus, Metis, Nemesis, Urania, Melpomene,
-  Momus, Opis, Polyhymnia and Zosimus. Its vision support complements the
+  Plato, Hephaestus, Daedalus, Sisyphus, Metis, Nemesis, Urania, Aporia,
+  Coeus, Techne, Melpomene, Momus, Opis, Polyhymnia and Zosimus.
+  Its vision support complements the
   text-only GLM 5.3 choice. Both have 1M context and 128K output. Erato and
   Iris also fall back to Kimi K3, because they read screenshots and GLM 5.3
   can't take images. Mid-tier agents use GLM 5.3 as their last fallback, at
@@ -70,14 +68,10 @@ Harnx performance benchmark.
 - Oracle and Plato fall back to Gemini 4 Carbon, which Google describes as its
   strongest reasoning model. The other reasoning-heavy agents and Atlas use
   Gemini 4 Neon, which Google recommends for multi-file refactoring and
-  repository-wide debugging while an agent waits on the answer. Both replace
-  Argon: Google's model selection guide doesn't list it, and its price
-  doubles to $4 / $20 on December 1, 2026. Compactors retain 3.5 Flash-Lite as
-  a fallback. Carbon thinks at medium by default; Neon and Hydrogen at high.
+  repository-wide debugging while an agent waits on the answer. Compactors
+  retain 3.5 Flash-Lite as a fallback.
 - Minos, the Judge that checks the evidence behind every Muse finding, starts
-  on Gemini 4 Neon rather than Hydrogen. It ran on Argon from 2026-11-09 until
-  this review. The catalog defines no Gemini effort variants, so Minos runs at
-  Neon's default.
+  on Gemini 4 Neon at its default effort.
 - Hermes uses Luna for small fixes and mechanical chores. It tries direct
   MiniMax M3.1 Flash at low effort after both Luna routes. Its Claude fallback
   is Haiku 5.5 and its Bedrock fallback is Luna, which replaces MiniMax M2.5:
@@ -101,19 +95,19 @@ Codex immediately precedes the same OpenAI model and reasoning setting.
 
 | Agents | Primary → fallbacks |
 |--------|---------------------|
-| `coder`, `aristarchus`, `arachne` | `claude:claude-sonnet-5-5` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-hydrogen` → `bedrock:us.zai.glm-5.3` |
+| `coder`, `aristarchus`, `arachne` | `claude:claude-sonnet-5-5` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-helium` → `bedrock:us.zai.glm-5.3` |
 | All nine `compact-*` agents (including coding) | `codex:gpt-6-luna` → `openai:gpt-6-luna` → `bedrock:us.openai.gpt-6-luna` → `gemini:gemini-3.5-flash-lite` → `claude:claude-haiku-5-5` |
-| `aeacus` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-hydrogen` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
-| `apollo`, `argus`, `calliope`, `clio`, `euterpe`, `terpsichore`, `thalia`, `tyche` | `gemini:gemini-4-hydrogen` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
+| `aeacus` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-helium` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
+| `apollo`, `argus`, `calliope`, `clio`, `euterpe`, `terpsichore`, `thalia`, `tyche` | `gemini:gemini-helium` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
 | `minos` | `gemini:gemini-4-neon` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
-| `laocoon` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `claude:claude-opus-5-5:xhigh` → `bedrock:us.moonshotai.kimi-k3` |
-| `rhadamanthus` | `bedrock:us.zai.glm-5.3` → `gemini:gemini-4-hydrogen` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` |
-| `atlas` | `claude:claude-opus-5-5` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `bedrock:us.zai.glm-5.3` |
-| `daedalus`, `metis`, `nemesis`, `sisyphus`, `urania` | `claude:claude-opus-5-5` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
-| `librarian`, `mnemosyne`, `peitho`, `pytheas` | `gemini:gemini-4-hydrogen` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
-| `erato`, `iris` | `gemini:gemini-4-hydrogen` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-5` → `bedrock:us.moonshotai.kimi-k3` |
-| `hephaestus` | `claude:claude-opus-5-5` → `codex:gpt-6.2-sol:high` → `openai:gpt-6.2-sol:high` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
-| `hermes` | `codex:gpt-6-luna` → `openai:gpt-6-luna` → `minimax:MiniMax-M3.1-Flash` → `gemini:gemini-4-hydrogen` → `claude:claude-haiku-5-5` → `bedrock:us.openai.gpt-6-luna` |
+| `laocoon` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `claude:claude-opus-5-6:xhigh` → `bedrock:us.moonshotai.kimi-k3` |
+| `rhadamanthus` | `bedrock:us.zai.glm-5.3` → `gemini:gemini-helium` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` |
+| `atlas` | `claude:claude-opus-5-6` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `bedrock:us.zai.glm-5.3` |
+| `aporia`, `coeus`, `daedalus`, `metis`, `nemesis`, `sisyphus`, `techne`, `urania` | `claude:claude-opus-5-6` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
+| `librarian`, `mnemosyne`, `peitho`, `pendo`, `pytheas`, `scout` | `gemini:gemini-helium` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
+| `erato`, `iris` | `gemini:gemini-helium` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-5` → `bedrock:us.moonshotai.kimi-k3` |
+| `hephaestus` | `claude:claude-opus-5-6` → `codex:gpt-6.2-sol:high` → `openai:gpt-6.2-sol:high` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
+| `hermes` | `codex:gpt-6-luna` → `openai:gpt-6-luna` → `minimax:MiniMax-M3.1-Flash` → `gemini:gemini-helium` → `claude:claude-haiku-5-5` → `bedrock:us.openai.gpt-6-luna` |
 | `melpomene`, `momus`, `opis`, `polyhymnia`, `zosimus` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
 | `oracle`, `plato` | `codex:gpt-6.2-astra:max` → `openai:gpt-6.2-astra:max` → `claude:claude-fable-5-2:max` → `gemini:gemini-4-carbon` → `bedrock:us.moonshotai.kimi-k3` |
 
@@ -128,21 +122,19 @@ cost also depends on reasoning tokens, caching, retries, and tool turns.
 | GPT-6.2 Astra | $8 / $40 | [OpenAI model specifications](https://developers.openai.com/api/docs/models/gpt-6.2-astra) |
 | GPT-6.2 Sol / GPT-6 Luna | $2 / $10; $0.10 / $0.50 | [OpenAI model catalog](https://developers.openai.com/api/docs/models) |
 | GPT-6.1 Terra | $1 / $5 | [OpenAI model catalog](https://developers.openai.com/api/docs/models) |
-| Claude Opus 5.5 | $4 / $20 | [Claude model comparison](https://platform.claude.com/docs/en/about-claude/models/overview) |
+| Claude Opus 5.6 | $4 / $20 | [Opus 5.6 specifications](https://platform.claude.com/docs/en/models/opus-5-6/overview) |
 | Fable 5.2 / Sonnet 5.5 | $8 / $40; $2 / $10 | [Fable 5.2 overview](https://platform.claude.com/docs/en/models/fable-5-2/overview) |
 | Haiku 5.5 | $0.10 / $0.50 up to 100K prompt tokens; $0.50 / $2.50 above 100K | [Haiku specifications](https://platform.claude.com/docs/en/models/haiku-5-5/overview) |
-| Gemini 4 Hydrogen | $1.50 / $7.50 | [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) |
+| Gemini Helium | $1.50 / $7.50 | [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) |
 | Gemini 4 Neon | $3 / $15 | [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) |
-| Gemini 4 Carbon | $2 / $10 introductory; $4 / $20 from December 1, 2026 | [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) |
+| Gemini 4 Carbon | $4 / $20 | [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) |
 | Bedrock Kimi K3 | $3.30 / $16.50 (US CRIS; $0.33 cache read) | [AWS pricing](https://aws.amazon.com/bedrock/pricing/) |
 | Bedrock GLM 5.3 | $1.848 / $5.808 ($0.34 cache read) | [AWS pricing](https://aws.amazon.com/bedrock/pricing/) |
 | Bedrock Luna | $0.11 / $0.55 up to 272K input tokens; $0.22 / $0.825 above 272K | [AWS model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html) |
 | Direct GLM 5.3 | $1.40 / $4.40 | [Z.AI pricing](https://docs.z.ai/guides/overview/pricing) |
 | Direct MiniMax M3.1 Flash | $0.15 / $0.60 | [MiniMax pricing](https://platform.minimax.io/docs/pricing/overview) |
 
-Carbon's introductory price ends November 30, 2026; check the shared catalog
-price after the weekly refresh that follows. Hydrogen and Neon have no announced
-price change. GPT-6.2 requests with more than 272K input tokens cost more:
+GPT-6.2 requests with more than 272K input tokens cost more:
 $16 / $60 for Astra and $4 / $15 for Sol. The catalog records only the standard
 rate. Bedrock prices above are for `us-east-1`; other regions differ.
 
@@ -170,7 +162,7 @@ primary model. Measure cache rates before moving an agent to cut cost.
 GPT-6.2 Astra and Sol, GPT-6.1 Terra and GPT-6 Luna and describes their workload
 tradeoffs. Availability varies with the account, plan, and rollout. Google's
 [model selection guide](https://aistudio.google.com/docs/choosing-a-model) says
-when to choose Hydrogen, Neon or Carbon, and the
+when to choose Helium, Neon or Carbon, and the
 [Gemini model list](https://ai.google.dev/gemini-api/docs/models) retains
 3.5 Flash-Lite as the small, inexpensive tier.
 AWS documents [Kimi K3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.html),
@@ -245,12 +237,13 @@ thinking enabled; the shared catalog selects high effort. Account history can
 restrict which API protocols are available, so these clients use Chat
 Completions. See the [GLM 5.3 protocol guide](https://docs.z.ai/guides/llm/glm-5.3).
 
-Each Gemini 4 model shares a 1,048,576-token window across input, thinking and
-output. The catalog reserves 65,536 tokens for output, leaving 983,040 input
-tokens. The native Gemini client uses `streamGenerateContent` for streaming and
-`generateContent` otherwise. Carbon and Argon patches cap output at 65,536 or
-32,768 respectively; Hydrogen and Neon patches cap it at 65,536 for both. All
-preserve lower requested limits. Harnx does not implement long-decode
+Gemini Helium and the Gemini 4 models share a 1,048,576-token window across
+input, thinking and output. The Gemini catalog reserves 65,536 tokens for
+output, leaving 983,040 input tokens. The native Gemini client uses
+`streamGenerateContent` for streaming and
+`generateContent` otherwise. Carbon allows 65,536 tokens when streaming and
+32,768 otherwise. Helium, Hydrogen and Neon allow 65,536 in either mode.
+The patches preserve lower requested limits. Harnx does not implement long-decode
 continuation. See the [GenerateContent limits](https://ai.google.dev/gemini-api/docs/generate-content/long-decode).
 
 ## Maintaining the defaults
@@ -285,9 +278,15 @@ Chat Completions or Converse field shape without discarding other fields.
 Astra 6.2, Sol 6.2 and Terra 6.1 need Responses for tool use. Terra 6.1 request
 patches also remove sampling parameters when reasoning is active. Gemini call
 IDs must survive parsing and appear on both the replayed call and its response.
-Fable 5.2 and Haiku 5.5 need adaptive thinking and an explicit output limit.
-Their Claude and Vertex patches request summarized thinking and the binding-controls beta so the API drops thinking
-invalidated by dynamic prompts or compaction instead of rejecting the turn.
+[Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention)
+requires 30-day retention unless the organization qualifies for zero data
+retention. Check eligibility before switching. Ineligible Claude API requests
+return HTTP 400.
+
+Opus 5.6, Fable 5.2 and Haiku 5.5 need adaptive thinking and an explicit output
+limit. The Claude and Vertex patch generator requests summarized thinking and
+the binding-controls beta so the API drops thinking invalidated by dynamic
+prompts or compaction instead of rejecting the turn.
 Vertex accepts the same comma-separated `anthropic-beta` header; preserve other
 enabled betas when adding it (see [beta headers](https://platform.claude.com/docs/en/api/beta-headers)).
 Haiku defaults to medium effort; its existing `:thinking` alias also uses

@@ -70,10 +70,13 @@ async fn unknown_client_in_model_is_error() {
 #[tokio::test]
 async fn unknown_fallback_model_is_error() {
     let report = check_holding(&[
-        ("clients/openai.yaml", "type: openai\n"),
+        (
+            "clients/openai.yaml",
+            "type: openai\nmodels:\n  - name: local-chat\n",
+        ),
         (
             "agents/a.md",
-            "---\nmodel: openai:gpt-5\nmodel_fallbacks: [nope:gpt-x]\n---\nhi\n",
+            "---\nmodel: openai:local-chat\nmodel_fallbacks: [nope:gpt-x]\n---\nhi\n",
         ),
     ])
     .await;
@@ -108,8 +111,14 @@ async fn unknown_model_on_known_client_warns() {
 #[tokio::test]
 async fn package_agent_model_uses_package_client() {
     let report = check_holding(&[
-        ("packages/p/clients/c.yaml", "type: openai\n"),
-        ("packages/p/agents/a.md", "---\nmodel: c:gpt-5\n---\nhi\n"),
+        (
+            "packages/p/clients/c.yaml",
+            "type: openai\nmodels:\n  - name: local-chat\n",
+        ),
+        (
+            "packages/p/agents/a.md",
+            "---\nmodel: c:local-chat\n---\nhi\n",
+        ),
     ])
     .await;
 

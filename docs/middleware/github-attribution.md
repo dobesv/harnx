@@ -16,9 +16,9 @@ Fixed in 1a2b3c4.
 
 ---
 
-<sub>Posted by a coding agent · harnx · pantheon/atlas · claude:claude-opus-5-5</sub>
+<sub>Posted by a coding agent · harnx · pantheon/atlas · claude:claude-opus-5-6</sub>
 
-<!-- coding-agent:v1 {"harness":"harnx","agent":"pantheon/atlas","model":"claude:claude-opus-5-5","session_id":"axmH1A"} -->
+<!-- coding-agent:v1 {"harness":"harnx","agent":"pantheon/atlas","model":"claude:claude-opus-5-6","session_id":"axmH1A"} -->
 ```
 
 The visible line is the `<sub>` text. The trailing HTML comment is a hidden, versioned

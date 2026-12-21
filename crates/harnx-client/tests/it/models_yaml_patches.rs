@@ -272,6 +272,20 @@ fn prefix_bound_claude_models_use_adaptive_thinking_and_an_output_limit() {
         ),
         ("claude-haiku-5-5", "claude-haiku-5-5", None, 128000),
         ("claude-haiku-5-5:thinking", "claude-haiku-5-5", None, 24000),
+        ("claude-opus-5-6", "claude-opus-5-6", None, 128000),
+        ("claude-opus-5-6:thinking", "claude-opus-5-6", None, 24000),
+        (
+            "claude-opus-5-6:xhigh",
+            "claude-opus-5-6",
+            Some("xhigh"),
+            128000,
+        ),
+        (
+            "claude-opus-5-6:max",
+            "claude-opus-5-6",
+            Some("max"),
+            128000,
+        ),
     ] {
         let model = Model::from_config("claude", &claude.models)
             .into_iter()
@@ -430,8 +444,8 @@ fn gemini_3_8_drops_sampling_settings_without_losing_thinking_or_output_limit() 
 
 /// Checks one Gemini 4 model's limits against the most a single request may
 /// return for each REST method.
-fn assert_gemini_4_limits(name: &str, rest_ceiling: u64, stream_ceiling: u64) {
-    let model = provider_models("gemini")
+fn assert_gemini_4_limits(provider: &str, name: &str, rest_ceiling: u64) {
+    let model = provider_models(provider)
         .into_iter()
         .find(|model| model.name() == name)
         .unwrap_or_else(|| panic!("missing Gemini catalog entry {name}"));
@@ -439,7 +453,7 @@ fn assert_gemini_4_limits(name: &str, rest_ceiling: u64, stream_ceiling: u64) {
     assert_eq!(model.max_tokens_param(), Some(65536), "{name}");
     for (method, ceiling) in [
         ("generateContent", rest_ceiling),
-        ("streamGenerateContent", stream_ceiling),
+        ("streamGenerateContent", 65536),
     ] {
         for requested in [None, Some(8192), Some(1048576)] {
             let mut envelope = request_envelope(&model);
@@ -463,16 +477,13 @@ fn assert_gemini_4_limits(name: &str, rest_ceiling: u64, stream_ceiling: u64) {
 }
 
 #[test]
-fn argon_limits_fit_one_rest_request_and_preserve_smaller_output_limits() {
-    assert_gemini_4_limits("gemini-4-argon", 32768, 65536);
-}
-
-#[test]
 fn gemini_4_limits_fit_one_request_and_preserve_smaller_output_limits() {
-    // Carbon halves a non-streaming REST request's output as Argon does.
-    assert_gemini_4_limits("gemini-4-carbon", 32768, 65536);
-    assert_gemini_4_limits("gemini-4-hydrogen", 65536, 65536);
-    assert_gemini_4_limits("gemini-4-neon", 65536, 65536);
+    assert_gemini_4_limits("gemini", "gemini-4-carbon", 32768);
+    assert_gemini_4_limits("gemini", "gemini-4-neon", 65536);
+    assert_gemini_4_limits("gemini", "gemini-4-hydrogen", 65536);
+    for provider in ["gemini", "vertexai"] {
+        assert_gemini_4_limits(provider, "gemini-helium", 65536);
+    }
 }
 
 #[test]
@@ -545,7 +556,8 @@ fn gemini_version(name: &str) -> Option<(u32, u32)> {
 fn gemini_thinking_capable(model: &Model) -> bool {
     let name = model.real_name();
     model.model_type() == ModelType::Chat
-        && gemini_version(name).is_some_and(|version| version >= (2, 5))
+        && (name == "gemini-helium"
+            || gemini_version(name).is_some_and(|version| version >= (2, 5)))
         && !["-image", "-tts", "-native-audio"]
             .iter()
             .any(|suffix| name.contains(suffix))
@@ -806,6 +818,7 @@ fn bedrock_adaptive_thinking_preserves_output_limits() {
         .expect("Bedrock Converse catalog");
     let models = Model::from_config("bedrock", &bedrock.models);
     for name in [
+        "us.anthropic.claude-opus-5-6",
         "us.anthropic.claude-sonnet-5-5",
         "us.anthropic.claude-haiku-5-5",
     ] {

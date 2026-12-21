@@ -1,6 +1,6 @@
 ---
 role: subagent
-model: claude:claude-opus-5-5
+model: claude:claude-opus-5-6
 model_fallbacks:
 - codex:gpt-6.2-sol:high
 - openai:gpt-6.2-sol:high

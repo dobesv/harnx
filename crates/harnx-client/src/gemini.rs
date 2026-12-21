@@ -224,15 +224,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn argon_requests_use_the_matching_rest_method_and_output_limit() {
+    async fn carbon_requests_use_the_matching_rest_method_and_output_limit() {
         let catalog = crate::client::ALL_PROVIDER_MODELS
             .iter()
             .find(|provider| provider.provider == "gemini")
             .expect("Gemini catalog");
         let model = Model::from_config("gemini", &catalog.models)
             .into_iter()
-            .find(|model| model.name() == "gemini-4-argon")
-            .expect("Argon catalog entry");
+            .find(|model| model.name() == "gemini-4-carbon")
+            .expect("Carbon catalog entry");
         let client = GeminiClient {
             config: GeminiConfig {
                 name: "gemini-routing-test".into(),
@@ -257,7 +257,7 @@ mod tests {
             };
             let request = client.prepare_and_build_request(&http, data).await
                 .expect("build Gemini request").build().unwrap();
-            assert_eq!(request.url().path(), format!("/v1beta/models/gemini-4-argon:{method}"));
+            assert_eq!(request.url().path(), format!("/v1beta/models/gemini-4-carbon:{method}"));
             let body: Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
             assert_eq!(body["generationConfig"]["maxOutputTokens"], limit);
             assert_eq!(body["generationConfig"]["thinkingConfig"]["includeThoughts"], true);

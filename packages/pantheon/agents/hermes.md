@@ -4,7 +4,7 @@ model: codex:gpt-6-luna
 model_fallbacks:
 - openai:gpt-6-luna
 - minimax:MiniMax-M3.1-Flash
-- gemini:gemini-4-hydrogen
+- gemini:gemini-helium
 - claude:claude-haiku-5-5
 - bedrock:us.openai.gpt-6-luna
 compaction_agent: compact-dev

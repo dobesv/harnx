@@ -975,17 +975,6 @@
       supports_tool_use: true
       patches:
       - .body.generationConfig = ((.body.generationConfig // {}) | del(.temperature) | del(.topP) | del(.topK) | del(.candidateCount)) | .body.generationConfig.thinkingConfig = ((.body.generationConfig.thinkingConfig // {}) + {"includeThoughts":true})
-    - name: gemini-4-argon
-      max_input_tokens: 983040
-      max_output_tokens: 65536
-      require_max_tokens: true
-      input_price: 4
-      output_price: 20
-      cache_read_price: 0.2
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.generationConfig = ((.body.generationConfig // {}) | del(.temperature) | del(.topP) | del(.topK) | del(.candidateCount)) | .body.generationConfig.thinkingConfig = ((.body.generationConfig.thinkingConfig // {}) + {"includeThoughts":true}) | .body.generationConfig.maxOutputTokens = ([.body.generationConfig.maxOutputTokens // 65536, (if (.url | endswith(":generateContent")) then 32768 else 65536 end)] | min)
     - name: gemini-4-carbon
       max_input_tokens: 983040
       max_output_tokens: 65536
@@ -1072,6 +1061,17 @@
       output_price: 1.05
       supports_vision: true
       supports_tool_use: true
+    - name: gemini-helium
+      max_input_tokens: 983040
+      max_output_tokens: 65536
+      require_max_tokens: true
+      input_price: 1.5
+      output_price: 7.5
+      cache_read_price: 0.075
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.generationConfig = ((.body.generationConfig // {}) | del(.temperature) | del(.topP) | del(.topK) | del(.candidateCount)) | .body.generationConfig.thinkingConfig = ((.body.generationConfig.thinkingConfig // {}) + {"includeThoughts":true}) | .body.generationConfig.maxOutputTokens = ([.body.generationConfig.maxOutputTokens // 65536, 65536] | min)
     - name: gemini-omni-1.2-flash
       max_input_tokens: 131072
       max_output_tokens: 65536
@@ -1960,6 +1960,57 @@
       supports_tool_use: true
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized"} | .body.output_config = {"effort":"xhigh"}
+    - name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6:max
+      real_name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"max"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6:thinking
+      real_name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6:xhigh
+      real_name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"xhigh"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
     - name: claude-sonnet-4-6
       max_input_tokens: 1000000
       max_output_tokens: 128000
@@ -4765,6 +4816,17 @@
       max_input_tokens: 8192
       input_price: 0.2
       type: embedding
+    - name: gemini-helium
+      max_input_tokens: 983040
+      max_output_tokens: 65536
+      require_max_tokens: true
+      input_price: 1.5
+      output_price: 7.5
+      cache_read_price: 0.075
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.generationConfig = ((.body.generationConfig // {}) | del(.temperature) | del(.topP) | del(.topK) | del(.candidateCount)) | .body.generationConfig.thinkingConfig = ((.body.generationConfig.thinkingConfig // {}) + {"includeThoughts":true}) | .body.generationConfig.maxOutputTokens = ([.body.generationConfig.maxOutputTokens // 65536, 65536] | min)
     - name: gemini-omni-1.1-flash
       input_price: 1.5
       output_price: 9
@@ -5792,6 +5854,28 @@
       supports_tool_use: true
     - name: us.anthropic.claude-opus-5-5:thinking
       real_name: us.anthropic.claude-opus-5-5
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 4.4
+      output_price: 22
+      cache_read_price: 0.22
+      cache_write_price: 5.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.inferenceConfig = ((.body.inferenceConfig // {}) | del(.temperature) | del(.topP)) | .body.additionalModelRequestFields = {"thinking":{"type":"adaptive","display":"summarized"}}
+    - name: us.anthropic.claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 4.4
+      output_price: 22
+      cache_read_price: 0.22
+      cache_write_price: 5.5
+      supports_vision: true
+      supports_tool_use: true
+    - name: us.anthropic.claude-opus-5-6:thinking
+      real_name: us.anthropic.claude-opus-5-6
       max_input_tokens: 1000000
       max_output_tokens: 24000
       require_max_tokens: true

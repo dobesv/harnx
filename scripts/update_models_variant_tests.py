@@ -367,7 +367,7 @@ class TestProviderModelRegeneration(unittest.TestCase):
         models = [
             {"name": "gemini-4-argon-cyber-permissive"},
             {"name": "gemini-2.5-flash"},
-            {"name": "argon-latest", "real_name": "gemini-4-argon"},
+            {"name": "flash-latest", "real_name": "gemini-2.5-flash"},
         ]
         for provider in ("gemini", "vertexai"):
             regenerated = self._regenerate_new_models(provider, models)
@@ -377,7 +377,24 @@ class TestProviderModelRegeneration(unittest.TestCase):
                         regenerated[model["name"]].get("patches"), [GEMINI_THOUGHTS_PATCH]
                     )
 
-    def _refresh_gemini_4(self, name: str) -> dict:
+    def test_gemini_aliases_inherit_the_target_request_limits(self) -> None:
+        for provider, target in (
+            ("gemini", "gemini-helium"),
+            ("vertexai", "gemini-helium"),
+            ("gemini", "gemini-4-carbon"),
+        ):
+            with self.subTest(provider=provider, target=target):
+                models = self._regenerate_new_models(provider, [
+                    {"name": target},
+                    {"name": "latest", "real_name": target, "max_output_tokens": 1048576},
+                ])
+                alias = models["latest"]
+                self.assertEqual(alias["max_output_tokens"], 65536)
+                self.assertEqual(alias["max_input_tokens"], 983040)
+                self.assertTrue(alias["require_max_tokens"])
+                self.assertEqual(alias["patches"], models[target]["patches"])
+
+    def _refresh_gemini_4(self, name: str, provider: str = "gemini") -> dict:
         """`name` as a refresh leaves it, from the limits the registry lists."""
         fetched = {
             name: {
@@ -388,7 +405,7 @@ class TestProviderModelRegeneration(unittest.TestCase):
         curated = '.headers["x-custom"] = "preserved"'
         old = {name: {"name": name, "patches": [curated, GEMINI_THOUGHTS_PATCH]}}
         fetched[name] = um.merge_old_fields(fetched[name], old[name])
-        model = um.regenerate_provider_models("gemini", old, fetched)[0]
+        model = um.regenerate_provider_models(provider, old, fetched)[0]
         self.assertEqual(model["max_input_tokens"], 983040)
         self.assertEqual(model["max_output_tokens"], 65536)
         self.assertTrue(model["require_max_tokens"])
@@ -398,7 +415,7 @@ class TestProviderModelRegeneration(unittest.TestCase):
         self.assertIn("del(.temperature)", model["patches"][1])
         self.assertEqual(len(model["patches"]), 2)
         fetched_again = {name: um.merge_old_fields({"name": name}, model)}
-        refreshed = um.regenerate_provider_models("gemini", {name: model}, fetched_again)[0]
+        refreshed = um.regenerate_provider_models(provider, {name: model}, fetched_again)[0]
         self.assertEqual(refreshed["patches"], model["patches"])
         return model
 
@@ -414,6 +431,13 @@ class TestProviderModelRegeneration(unittest.TestCase):
                 patch = self._refresh_gemini_4(name)["patches"][1]
                 self.assertIn(".body.generationConfig.maxOutputTokens", patch)
                 self.assertEqual("32768" in patch, halves_rest_output)
+
+    def test_helium_uses_single_request_limits_without_a_version_in_its_name(self) -> None:
+        for provider in ("gemini", "vertexai"):
+            with self.subTest(provider=provider):
+                patch = self._refresh_gemini_4("gemini-helium", provider)["patches"][1]
+                self.assertIn(".body.generationConfig.maxOutputTokens", patch)
+                self.assertNotIn("32768", patch)
 
     def test_glm_5_3_effort_patch_survives_refresh(self) -> None:
         name = "us.zai.glm-5.3"
@@ -490,6 +514,9 @@ class TestProviderModelRegeneration(unittest.TestCase):
             ("claude-haiku-5-5", True),
             ("claude-fable-5", False),
             ("claude-opus-5-5", False),
+            ("claude-opus-5-6", True),
+            ("claude-opus-5-6@default", True),
+            ("claude-sonnet-5-6", True),
         ):
             base = with_thinking({"name": name, "max_output_tokens": 128000}, ADAPTIVE_ONLY)
             for provider in ("claude", "vertexai"):

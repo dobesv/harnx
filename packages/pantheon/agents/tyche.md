@@ -1,6 +1,6 @@
 ---
 role: subagent
-model: gemini:gemini-4-hydrogen
+model: gemini:gemini-helium
 model_fallbacks:
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
