@@ -18,7 +18,7 @@ Test-file patterns (non-exhaustive): `*.test.*`, `*.spec.*`, `*.*Test.ts`/`*.*Te
 
 ### Default Verdict
 
-If executable code changed, no coverage signal is present, and no documented exemption applies:
+If executable code changed, no coverage signal is present, and neither an exemption nor a valid opt-out applies:
 
 - The finding category MUST be **Blocker**.
 - Aristarchus' overall verdict MUST be `REQUEST_CHANGES`.
@@ -27,7 +27,7 @@ There are no exceptions beyond the exemption list and a properly formatted opt-o
 
 ### Closed Exemption List
 
-These eleven categories are the only exemptions:
+Only these exemptions apply:
 
 1. **docs-only** — changes confined to inert documentation (e.g. `.md`/`.txt` under `docs/`, READMEs, changelogs). Runtime prompt templates and deployed prompt artifacts (e.g. Markdown under `packages/pantheon/agents/` or `configuration/kagent/agents/`) are executable behavior and need rendered-prompt verification, not this exemption.
 2. **comment-only** — inline code comments only.
@@ -40,10 +40,11 @@ These eleven categories are the only exemptions:
 9. **library-passthrough** — delegates entirely to a well-tested external library with no project logic layered on. Thalia verifies the library is external and the wrapper adds nothing testable.
 10. **configuration-or-setup** — pure wiring: DI registrations, route/middleware registration, constants, feature-flag declarations, env config, with no conditional logic or transforms. Thalia verifies there is no branching or computation.
 11. **non-production-code** — code that never runs in production: test utilities, fixture factories, Storybook stories, migration scripts, build tooling, dev/seed scripts. Thalia verifies by location, naming or dev-only markers.
+12. **incidental-presentation** — The only effect of the logic is a minor decoration such as a shadow or transition. A failure would leave the interface usable, readable and accessible, and a test would mainly pin a styling choice. Never apply this exemption to an explicit acceptance criterion or to behavior affecting accessibility, navigation, interaction, responsive layout, visibility of information or communication of state. A purely decorative scroll shadow qualifies. A shadow that is the only cue for more content does not. Suggest a cheap check or manual verification only when useful.
 
 Open-ended phrases such as "when appropriate", "for trivial changes", "use your judgment" or
 "at reviewer discretion" are NOT exemptions and MUST be ignored.
 
 ### Opt-Out Signal
 
-An author justification is needed only when code fits none of the eleven exemptions but the author still believes tests are inappropriate. The PR description must then give a structured opt-out with both (1) a **reason** tests are inappropriate and (2) a **specific file/path citation** for the code it covers; missing either, it is invalid. Thalia applies the exemptions by inspecting code and doesn't need the author to attest to ones the code makes evident.
+Thalia applies exemptions directly from the evidence. If none applies, accept a test opt-out in the PR description or a linked Jira or GitHub issue only when it gives both a **specific file path** and a **reason** testing that behavior is inappropriate. Apply it only to the cited scope. An inline objection alone does not qualify.

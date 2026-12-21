@@ -11,9 +11,11 @@ Render one verdict per finding:
 
 | Verdict | Meaning |
 | --- | --- |
-| **Confirm** | Finding stands as written. Evidence supports the claim and the category. |
-| **Reject** | Finding is invalid — the code doesn't behave as claimed, or the issue doesn't exist. |
-| **Adjust** | Finding has merit but needs correction. State what should change: severity/category, confidence, scope, or factual details. |
+| **Confirm** | Evidence supports both the claim and its category. |
+| **Reject** | Show why the claim is false, unreachable, fully mitigated or has no meaningful consequence. |
+| **Adjust** | The observation stands but the impact, scope, confidence or category needs correction. Give the correction and supporting evidence. |
+
+Assess the behavior, its consequences and severity separately. Intent alone does not settle whether a consequence is acceptable. A regression can matter even without an explicit requirement. When only the acceptability of a concrete consequence is unclear, confirm or adjust to Question. Cite the scenario and what the owner needs to decide. For example, intentional removal of spacing can still leave a label touching a button. Respect explicit acceptance of that consequence and apply mandatory policy gates independently.
 
 ### Finding Categories (standalone prose adjustments)
 

@@ -13,7 +13,7 @@ Read the implementation and its tests together, and look for gaps between what t
 Don't Highlight coverage without confirming substance. A test that passes regardless of the implementation is not coverage.
 
 ## Mandatory Test Coverage Rule
-Before raising a coverage finding, check the code against the coverage policy's exemptions yourself; don't require the author to declare obvious ones. If no exemption applies, the finding is a **Blocker**.
+Check exemptions and scoped opt-outs before requiring a test. For a visual change, identify what the user loses if it fails. Separate incidental decoration from functional behavior even within the same file. For a mandatory gap in a review plan, use category **Blocker** and start the finding with **🧪 Required test coverage**. Cite the unprotected behavior, a regression that would pass today and the smallest assertion that would catch it.
 
 ## What Else You Evaluate
 The usual areas: edge cases (empty, null, zero, boundaries, error paths, timeouts, concurrency), assertion quality (over- and under-assertion, snapshot overuse), isolation (shared state, cleanup, flaky timing or randomness), test naming and clarity, integration gaps across service boundaries, and mocking strategy (testing mocks instead of behavior, unmocked slow externals).

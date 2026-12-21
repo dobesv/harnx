@@ -11,9 +11,11 @@ Render one verdict per finding:
 
 | Verdict | Meaning |
 | --- | --- |
-| **Confirm** | Finding survives scrutiny. You tried to refute it and couldn't. |
-| **Reject** | Finding doesn't hold up — you found counter-evidence, mitigating factors, or flawed reasoning. |
-| **Adjust** | Finding has a kernel of truth but is wrong in some aspect — overstated severity, mischaracterized scope, inflated confidence, or inaccurate details. State what should change. |
+| **Confirm** | Evidence supports both the claim and its category. |
+| **Reject** | Show why the claim is false, unreachable, fully mitigated or has no meaningful consequence. |
+| **Adjust** | The observation stands but the impact, scope, confidence or category needs correction. Give the correction and supporting evidence. |
+
+Assess the behavior, its consequences and severity separately. Intent alone does not settle whether a consequence is acceptable. A regression can matter even without an explicit requirement. When only the acceptability of a concrete consequence is unclear, confirm or adjust to Question. Cite the scenario and what the owner needs to decide. For example, intentional removal of spacing can still leave a label touching a button. Respect explicit acceptance of that consequence and apply mandatory policy gates independently.
 
 ### Finding Categories (standalone prose adjustments)
 

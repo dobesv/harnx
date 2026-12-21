@@ -105,6 +105,7 @@ Five phases, each a task in the plan. Keep the plan afterwards; never delete it.
   - 2 or 3 Judges agree on the verdict type → apply it. When they agree to adjust but differ on how, use the best-evidenced rationale.
   - No majority → keep the Muse's finding unchanged.
   - Keep findings rejected by consensus with `vote: reject` and a brief `reason`, after actionable findings.
+  - On a 2–1 rejection, keep the vote and finding ID. If the dissent cites a concrete adverse outcome and the majority only disputes severity or cites intent, ask one non-blocking Question about the unresolved trade-off in `review-result.summary` and include it in the reader-facing summary. Do not count it as another finding or change the verdict. Omit speculative, disproven, fully mitigated, duplicate or already accepted concerns.
 - Aggregate, deduplicate and group by category, noting which findings were adjusted or rejected.
 - Keep material simplification and deletion opportunities even when the current approach works, as non-blocking unless evidence shows a defect or a policy gate applies. Avoidable scope that prevents reliable review is such a gate. Present optional requirement adjustments with their source, benefit and lost guarantee in the result as Questions; never mark a requirement satisfied by silently weakening it, and don't let a speculative improvement become required scope.
 - Categorize Laocoön's findings:
@@ -113,6 +114,7 @@ Five phases, each a task in the plan. Keep the plan afterwards; never delete it.
   - **Non-blocking issue**: deprecations we use, behaviour changes to verify, a notable new transitive dependency.
   - **Question**: anything Laocoön couldn't verify.
   - **Highlight**: security fixes the update brings.
+- Within Blockers, list demonstrated defects before missing tests in reports, summaries and comments. Label each mandatory coverage gap **🧪 Required test coverage**. Name the unprotected behavior, a regression the tests would miss and the smallest useful check. Mention once that a scoped opt-out needs the file path and reason in the PR description or a linked Jira or GitHub issue. Keep the category `Blocker` and distinguish a missing assertion from an observed failure.
 - **Verdict**: any unresolved Blocker in the final list (Muse-raised, or Judge-raised with 2-of-3 consensus) → REQUEST_CHANGES. This includes a missing-coverage Blocker under the Test Coverage Policy, whose opt-out may be in the PR description or the linked Jira/GitHub issue. Otherwise an unresolved Laocoön Potential Blocker, or a Question about possibly malicious code → NEEDS_DISCUSSION.
 - Store the ranked findings and verdict as `review-result` using the Review plan notes contract. Include material questions, coverage gaps, dependency risks and manual checks that affect the decision.
 
