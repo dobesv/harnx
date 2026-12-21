@@ -211,14 +211,17 @@ from `OrderedConfig::default()` has none, and the server refuses it for
 carrying an idle heartbeat.
 
 The rule above covers long-lived consumers. The other sanctioned path, for
-bounded reads, is `ObserverCut::read_forward`
-(`nats_session_log/observer/forward.rs`): a short-lived ephemeral pull
-consumer, with no acknowledgements and one in-memory replica, that reads a
-session's log forward to a cut. It is not an ordered consumer: async-nats
-sends an ordered consumer's pulls with no byte limit and offers no way to set
-one, and a lost ordered consumer is recreated where this read should fail.
+bounded reads, is the shared reader in `nats_session_log/batch_consumer.rs`: a
+short-lived ephemeral pull consumer, with no acknowledgements and one
+in-memory replica. Three reads use it: `ObserverCut::read_forward`
+(`nats_session_log/observer/forward.rs`), which reads a session's log forward
+to a cut, and the two `NatsSessionLog` loads that read a range of entries,
+the cohort walk (`cohort/prefix_walk.rs`) and the legacy range read
+(`legacy_range.rs`). It is not an ordered consumer: async-nats sends an
+ordered consumer's pulls with no byte limit and offers no way to set one, and
+a lost ordered consumer is recreated where this read should fail.
 
-The read pulls one batch at a time, at most `FORWARD_BATCH_MESSAGES` (512)
+The reader pulls one batch at a time, at most `FORWARD_BATCH_MESSAGES` (512)
 messages and `FORWARD_BATCH_BYTES` (1 MiB), and asks for the next only once
 it has handed out the last. So the client never holds more than one batch:
 1 MiB, or one larger entry. Each pull doesn't wait (`no_wait`), so the broker
@@ -232,22 +235,22 @@ answers at once. NATS 2.15.3 answers a byte-capped pull in four ways:
 - `409 Batch Completed` after a pull that delivered all it asked for. It can
   arrive after the read has moved on, so each pull is answered on its own
   inbox subject and a status for an earlier pull is ignored.
-- `404 No Messages` when nothing more is there. Before the cut's bound, that
-  means entries went away after the consumer was opened: a legacy read steps
-  over them as holes and ends at the bound, and a cohort read fails with
-  `ObserverIdentityLost`, as for any purged prefix.
+- `404 No Messages` when nothing more is there. In a forward read, before the
+  cut's bound, that means entries went away after the consumer was opened: a
+  legacy read steps over them as holes and ends at the bound, and a cohort
+  read fails with `ObserverIdentityLost`, as for any purged prefix.
 
-`503` (no responders) means the consumer is gone. The read fails then, as it
-does when the broker doesn't answer within the read timeout; it never
+`503` (no responders) means the consumer is gone. A forward read fails then,
+as it does when the broker doesn't answer within the read timeout; it never
 recreates the consumer.
 
 A pull in flight belongs to the read, not to the `next()` call that sent it,
 so a cancelled `next()` leaves it for the next call to finish before another
 pull goes out.
 
-The read deletes its consumer in the background when it reaches the cut,
-fails, or is dropped, so the last entry is handed out without waiting for the
-delete. The read names its consumer and holds the handle that deletes it
+A forward read deletes its consumer in the background when it reaches the
+cut, fails, or is dropped, so the last entry is handed out without waiting for
+the delete. Every read names its consumer and holds the handle that deletes it
 before asking the broker to create it, so one cancelled while it opens leaves
 none behind either. The broker may handle that delete before the create it
 followed, so a delete that fails for a consumer whose create was never
@@ -256,10 +259,51 @@ runtime; a read dropped outside one leaves its consumer for the server to
 remove after five minutes without a pull. The threshold is that long so a pass
 held up by a slow client keeps its consumer.
 
-A cohort window of three entries or fewer, which is what a live-follow or
-interrupt poll mostly finds, is read by number instead
-(`ObserverCut::read_window`): three lookups cost less than a consumer's four
-requests.
+The loads use the consumer only to go faster. The cohort walk opens one on
+`<prefix>.*` from just after entry `first`, and the legacy range read an
+unfiltered one on the session's own stream from the range's start, so it reads
+every message the lookups by sequence would. When the consumer can't be opened,
+fails mid-read, or has nothing more before the range's end, the load goes on
+from where it got to with one leader read per entry: `next_by_subject` for a
+cohort, by stream sequence for legacy, stepping over holes as before. If the
+consumer is on a replica that hasn't applied the newest appends, or the broker
+refuses the create, the load falls back and costs more requests, never
+entries. `nats_session_log_replicated_load.rs` checks that loads through other
+servers return every acknowledged entry; the refused-consumer tests cover the
+fallback itself.
+
+A load waits at most `LOAD_CONSUMER_TIMEOUT` (2 s) for the broker to create
+its consumer, to answer each pull, and to delete the consumer, where a forward
+read waits the full read timeout (10 s). Giving up on the consumer only means
+reading by number, so a stuck server hosting the consumer, or a slow meta
+leader, costs a load about two seconds rather than ten or twenty. A forward
+read has no fallback and fails instead, so it keeps the longer bound.
+
+A load waits for its consumer's delete (`Reading::finish`) on every path,
+rather than leaving it to the background. A blocking load
+(`SessionLog::load_events`) runs on a current-thread runtime that is dropped
+as soon as the load returns, which would cancel a background delete and leave
+the consumer for the five-minute threshold. A load cancelled while it waits,
+or whose delete fails or times out, leaves the delete to the dropped reader,
+as above. A blocking load whose create timed out is an accepted exception on a
+degraded cluster. With no answer it can't tell whether the consumer exists,
+so its dropped handle deletes and retries in the background, but only while
+the load goes on reading by number: the load's runtime, and any retries left,
+go when it returns. A create that lands after those attempts leaves its
+consumer until the five-minute threshold removes it.
+
+A load that can't open its consumer logs why at debug, except a create the
+broker refuses with a JetStream error, such as its consumer limit. That
+persists until someone acts, so it is logged as a warning, at most once a
+minute per process.
+
+A range of `READ_BY_NUMBER_MAX` (three) entries or fewer, which is what a
+live-follow or interrupt poll mostly finds, is read by number instead: by the
+cohort walk, the legacy range read, and `ObserverCut::read_window` for a
+cohort window. Three lookups cost no more than a consumer's requests and
+spare the cluster work of its create and delete: a legacy range's consumer
+costs three (the create, a pull and the delete), and the cohort walk's a
+fourth, the lookup of its first entry.
 
 ### Changing a JetStream consumer's configuration
 

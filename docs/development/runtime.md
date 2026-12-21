@@ -421,8 +421,8 @@ A CAS conflict reads only newer rows; the observer path folds bounded windows
 into terminal/user-message state instead of retaining the suffix. The original
 cancellation ID survives retries and identifies a lost-ack receipt. Capture,
 classification and append share the existing two-second deadline. A whole-log
-read there costs one JetStream request per entry and puts long sessions past
-that budget; unreadable historical rows must not block a healthy-tail stop.
+read there grows with the log and puts long sessions past that budget;
+unreadable historical rows must not block a healthy-tail stop.
 The known cost is a stray `Cancel` when an idle session's last entry is a
 mutation or control entry. Invocation-scoped stops still need their prompt's
 replay for ownership checks, but advance that same plan on conflict instead of

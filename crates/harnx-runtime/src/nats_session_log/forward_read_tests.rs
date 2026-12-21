@@ -211,16 +211,6 @@ async fn legacy_cut(js: &Context, entries: u64) -> (NatsSessionLog, ObserverCut)
     (log, cut)
 }
 
-async fn delete_sequences(js: &Context, log: &NatsSessionLog, sequences: &[u64]) {
-    let stream = js
-        .get_stream(stream_name_for_session(log.storage_key()))
-        .await
-        .unwrap();
-    for sequence in sequences {
-        assert!(stream.delete_message(*sequence).await.unwrap());
-    }
-}
-
 /// Drain `read`, failing if it takes as long as a read times out: a read
 /// with nothing left to deliver must end at once, not wait for a message.
 async fn drained_promptly(read: ForwardRead) -> (Vec<(u64, SessionLogEntry)>, u64) {
@@ -403,6 +393,143 @@ async fn a_finished_forward_read_deletes_its_consumer() {
         .filter(|request| request.starts_with("CONSUMER.DELETE."))
         .count();
     assert_eq!(deletes, 1, "{requests:?}");
+}
+
+/// A load on a runtime dropped as soon as it returns can't leave its
+/// consumer's delete to a background task: finishing the reading deletes
+/// the consumer before it returns, and dropping it then sends no second
+/// delete.
+#[tokio::test]
+async fn finishing_a_reading_deletes_its_consumer_before_returning() {
+    use futures_util::TryStreamExt;
+    let Some((server, js)) = broker().await else {
+        return;
+    };
+    let (_, location) = session_with_entries(&js, 5).await;
+    let stream = cohort::open_stream(&js, &location).await.unwrap();
+    let mut tap = ApiTap::start(server.url(), js.client()).await;
+
+    let requests = tap
+        .requests_of(async {
+            let (mut reading, pending) = super::batch_consumer::open_consumer(
+                js.clone(),
+                &stream,
+                super::batch_consumer::ConsumerRead {
+                    stream_name: &location.stream,
+                    filter_subject: location.entries_filter(),
+                    start_sequence: 1,
+                    bound: READ_TIMEOUT,
+                },
+            )
+            .await?;
+            assert_eq!(pending, 5);
+            assert!(reading.take().await?.is_some());
+            reading.finish().await;
+            let names: Vec<String> = stream.consumer_names().try_collect().await?;
+            assert!(names.is_empty(), "{names:?}");
+            anyhow::Ok(())
+        })
+        .await;
+    // A delete spawned when the finished reading was dropped is queued on
+    // this single-threaded runtime ahead of the test, so it runs while this
+    // round trip on the same connection waits and reaches the broker before
+    // the tap's marker.
+    let later = tap
+        .requests_of(async { anyhow::Ok(js.query_account().await?) })
+        .await;
+
+    let deletes = |requests: &[String]| {
+        requests
+            .iter()
+            .filter(|request| request.starts_with("CONSUMER.DELETE."))
+            .count()
+    };
+    assert_eq!(deletes(&requests), 1, "{requests:?}");
+    assert_eq!(deletes(&later), 0, "{later:?}");
+}
+
+/// Where a broker started by [`reading_with_held_deletes`] diverts every
+/// consumer delete, to a subscriber that never answers.
+const HELD: &str = "harnx.test.held-delete";
+
+/// A broker on which every consumer delete goes unanswered, a subscription
+/// to the deletes it holds, and a reading of a cohort session of 5 entries,
+/// opened with `bound`.
+async fn reading_with_held_deletes(
+    bound: Duration,
+) -> Option<(
+    NatsServerHandle,
+    async_nats::Subscriber,
+    Box<super::batch_consumer::Reading>,
+)> {
+    let config = format!("mappings: {{ \"$JS.API.CONSUMER.DELETE.>\": \"{HELD}.>\" }}\n");
+    let server = crate::nats_test_common::spawn_configured_nats_server(&config)
+        .await
+        .unwrap()?;
+    let client = async_nats::connect(server.url()).await.unwrap();
+    let js = jetstream::new(client.clone());
+    let (_, location) = session_with_entries(&js, 5).await;
+    let stream = cohort::open_stream(&js, &location).await.unwrap();
+    let held = subscribe_registered(&client, &format!("{HELD}.>")).await;
+    let (reading, _) = super::batch_consumer::open_consumer(
+        js.clone(),
+        &stream,
+        super::batch_consumer::ConsumerRead {
+            stream_name: &location.stream,
+            filter_subject: location.entries_filter(),
+            start_sequence: 1,
+            bound,
+        },
+    )
+    .await
+    .unwrap();
+    Some((server, held, reading))
+}
+
+/// A finish cancelled before the broker answers its delete, as a load
+/// dropped by its caller's timeout would be, leaves the delete to the
+/// dropped reading. The broker holds every delete here, so the second one
+/// seen is the dropped reading's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_finish_leaves_the_delete_to_the_drop() {
+    use futures_util::StreamExt;
+    let Some((_server, mut held, reading)) = reading_with_held_deletes(READ_TIMEOUT).await else {
+        return;
+    };
+
+    let first = tokio::select! {
+        () = reading.finish() => panic!("the broker answered a held delete"),
+        first = held.next() => first.expect("the subscription stays open"),
+    };
+    let second = tokio::time::timeout(READ_TIMEOUT, held.next())
+        .await
+        .expect("the dropped reading deletes its consumer")
+        .expect("the subscription stays open");
+
+    assert_eq!(second.subject, first.subject);
+}
+
+/// A load's finish gives up on a delete the broker never answers after the
+/// load's short bound, and leaves the delete to the dropped reading too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_finish_leaves_the_delete_to_the_drop() {
+    use futures_util::StreamExt;
+    let bound = super::batch_consumer::LOAD_CONSUMER_TIMEOUT;
+    let Some((_server, mut held, reading)) = reading_with_held_deletes(bound).await else {
+        return;
+    };
+    let started = std::time::Instant::now();
+
+    reading.finish().await;
+
+    let took = started.elapsed();
+    assert!(took < READ_TIMEOUT, "took {took:?}");
+    let first = held.next().await.expect("the subscription stays open");
+    let second = tokio::time::timeout(READ_TIMEOUT, held.next())
+        .await
+        .expect("the dropped reading deletes its consumer")
+        .expect("the subscription stays open");
+    assert_eq!(second.subject, first.subject);
 }
 
 /// Entries of several hundred KiB come a few to a pull, as many as fit the

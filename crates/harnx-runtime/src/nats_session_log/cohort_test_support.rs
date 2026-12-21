@@ -39,6 +39,18 @@ pub(crate) async fn create_record(js: &Context, metadata: &SessionMetadata) {
     store.create(metadata).await.unwrap().unwrap();
 }
 
+/// Delete the messages at `sequences` from `log`'s own stream, leaving holes
+/// in a legacy log.
+pub(crate) async fn delete_sequences(js: &Context, log: &NatsSessionLog, sequences: &[u64]) {
+    let stream = js
+        .get_stream(stream_name_for_session(log.storage_key()))
+        .await
+        .unwrap();
+    for sequence in sequences {
+        assert!(stream.delete_message(*sequence).await.unwrap());
+    }
+}
+
 /// Overwrite a session's record, as a delete and re-create or a deletion
 /// cascade would leave it.
 pub(crate) async fn put_record(js: &Context, metadata: &SessionMetadata) {
@@ -336,6 +348,109 @@ pub(crate) async fn subscribe_registered(
         .expect("the server echoes within the read timeout")
         .expect("the connection stays open");
     subscription
+}
+
+/// Where a broker started with [`refusing_consumers_on`]'s config diverts
+/// a consumer create, to a refusal.
+const REFUSED: &str = "harnx.test.refused";
+
+/// A broker config diverting every consumer create on `stream` to
+/// [`REFUSED`], where [`refuse_consumers`] answers it.
+// qual:test_helper
+pub(crate) fn refusing_consumers_on(stream: &str) -> String {
+    format!(
+        "mappings: {{\n  \"$JS.API.CONSUMER.CREATE.{stream}\": \"{REFUSED}\"\n  \
+         \"$JS.API.CONSUMER.CREATE.{stream}.>\": \"{REFUSED}.>\"\n}}\n"
+    )
+}
+
+/// Answer every consumer create the broker diverts with a JetStream error,
+/// as a broker out of consumers would; how many it refused so far.
+// qual:test_helper
+pub(crate) async fn refuse_consumers(
+    client: &async_nats::Client,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    let refused = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for subject in [REFUSED.to_owned(), format!("{REFUSED}.>")] {
+        let mut creates = subscribe_registered(client, &subject).await;
+        let (client, refused) = (client.clone(), refused.clone());
+        tokio::spawn(async move {
+            while let Some(create) = creates.next().await {
+                refused.fetch_add(1, Ordering::SeqCst);
+                let refusal = r#"{"error":{"code":400,"err_code":10026,"description":"maximum consumers limit reached"}}"#;
+                let reply = create.reply.expect("a create is a request");
+                client.publish(reply, refusal.into()).await.unwrap();
+            }
+        });
+    }
+    refused
+}
+
+/// Where a broker started with [`unanswered_on`]'s config diverts requests,
+/// to [`leave_unanswered`].
+const UNANSWERED: &str = "harnx.test.unanswered";
+
+/// A broker config diverting every `$JS.API.<api>.<stream>` request, and
+/// every one under it, to [`UNANSWERED`]: `CONSUMER.CREATE` for a create,
+/// `CONSUMER.MSG.NEXT` for a pull.
+// qual:test_helper
+pub(crate) fn unanswered_on(api: &str, stream: &str) -> String {
+    format!(
+        "mappings: {{\n  \"$JS.API.{api}.{stream}\": \"{UNANSWERED}\"\n  \
+         \"$JS.API.{api}.{stream}.>\": \"{UNANSWERED}.>\"\n}}\n"
+    )
+}
+
+/// Take every request the broker diverts and never answer it, as a stuck
+/// server or meta leader would; how many it took so far. A subscription
+/// counts as a responder, so the requester gets no `503` and waits out its
+/// own timeout.
+// qual:test_helper
+pub(crate) async fn leave_unanswered(
+    client: &async_nats::Client,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for subject in [UNANSWERED.to_owned(), format!("{UNANSWERED}.>")] {
+        let mut requests = subscribe_registered(client, &subject).await;
+        let taken = taken.clone();
+        tokio::spawn(async move {
+            while requests.next().await.is_some() {
+                taken.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+    taken
+}
+
+/// Load `log` through the blocking `SessionLog::load_events` from a thread
+/// of its own, as a caller outside any runtime does: on a runtime dropped as
+/// soon as the load returns. The load must find `entries` entries.
+// qual:test_helper
+pub(crate) async fn blocking_load(log: NatsSessionLog, entries: usize) -> Result<()> {
+    let loaded = tokio::task::block_in_place(|| {
+        std::thread::spawn(move || log.load_events())
+            .join()
+            .unwrap()
+    })?;
+    assert_eq!(loaded.len(), entries);
+    Ok(())
+}
+
+/// `requests`, as [`ApiTap::requests_of`] lists them, created one consumer
+/// and deleted one.
+// qual:test_helper
+pub(crate) fn assert_creates_and_deletes_a_consumer(requests: &[String]) {
+    for request in ["CONSUMER.CREATE.", "CONSUMER.DELETE."] {
+        let made = requests
+            .iter()
+            .filter(|made| made.starts_with(request))
+            .count();
+        assert_eq!(made, 1, "{request} in {requests:?}");
+    }
 }
 
 /// A cohort stream of `created_at`'s date holding entry 2 of a prefix and

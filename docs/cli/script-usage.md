@@ -13,8 +13,12 @@ much data scripts read compared with what reaches the model. The command is
 read-only: it creates no bucket or stream, refreshes no activity and writes no
 log entry. Only an agent pattern, `--since` and `--until` reduce what is read:
 sessions last active before `--since` or created at or after `--until` are
-skipped, and every other matching session's whole log is read, one broker
-request per entry, so these options keep the command quick on a large cluster.
+skipped, and every other matching session's whole log is read, so these
+options keep the command quick on a large cluster. A log of more than three
+entries is read in batches through a short-lived consumer, and a shorter one
+one broker request per entry. Each consumer is created and then deleted, which
+is cluster (meta-layer) work, so a scan of many logs costs about two such
+operations per log, eight logs at a time.
 Once the sessions are chosen, a line such as `reading 1,234 session logs...`
 goes to stderr before the first read (`log` in the singular for one); stdout
 carries the report alone, with or without `--json`. A session whose log cannot be

@@ -37,6 +37,9 @@ mod append;
 /// Reading entries by number: one entry, a range, or everything after one.
 mod read;
 
+/// Walking one session's entries in stream order.
+mod prefix_walk;
+
 /// Deleting a session's entries from the shared stream.
 mod purge;
 

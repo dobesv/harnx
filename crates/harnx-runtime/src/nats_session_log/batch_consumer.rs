@@ -1,8 +1,9 @@
-//! The consumer behind a forward read: created, pulled one capped batch at
-//! a time, and deleted.
+//! A bounded read of one log through an ephemeral pull consumer: created,
+//! pulled one capped batch at a time, and deleted. The observer's forward
+//! read and the session log loaders read through it.
 
+use super::unopened::Unopened;
 use super::{FORWARD_BATCH_BYTES, FORWARD_BATCH_MESSAGES};
-use crate::nats_session_log::READ_TIMEOUT;
 use anyhow::{anyhow, bail, Context as _, Result};
 use async_nats::jetstream::consumer::pull::{BatchConfig, Config};
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, PullConsumer};
@@ -13,6 +14,13 @@ use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::timeout;
+
+/// How long a load waits for the broker to create its consumer, answer a
+/// pull, or delete the consumer. A load that gives up goes on one entry at a
+/// time, which is always safe, so a stuck server or a slow meta leader costs
+/// it seconds rather than the read timeout. A forward read has nothing to
+/// fall back to and waits the full read timeout.
+pub(in crate::nats_session_log) const LOAD_CONSUMER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the broker keeps a read's consumer with no pull for it. Reads
 /// delete their consumers themselves; this removes one left behind. It is
@@ -40,7 +48,8 @@ enum PullEnd {
 
 /// An open consumer, the batch it delivered that the read hasn't handed
 /// out, and the consumer to delete when done.
-pub(super) struct Reading {
+// qual:allow(srp, god_struct) reason: "`finish` ends the delete guard's life early and needs nothing the pulls use; the guard stays a field so dropping a reading still deletes its consumer"
+pub(in crate::nats_session_log) struct Reading {
     js: jetstream::Context,
     consumer: PullConsumer,
     /// Each pull is answered on its own subject under this inbox, so a
@@ -49,16 +58,19 @@ pub(super) struct Reading {
     /// answer.
     inbox: String,
     pulls: u64,
+    /// How long each pull waits for its answers.
+    bound: Duration,
     /// The pull sent and not yet answered in full. It lives here, not in
     /// the future reading its answers, so a read whose `next()` was
     /// cancelled finishes that pull before it sends another.
     in_flight: Option<InFlight>,
     replies: Subscriber,
-    pub(super) held: VecDeque<async_nats::Message>,
+    pub(in crate::nats_session_log) held: VecDeque<async_nats::Message>,
     /// The size of the held messages, as the broker counts them.
-    pub(super) held_bytes: usize,
-    /// Dropped with the read, which deletes the consumer.
-    _delete_on_drop: ReadConsumer,
+    pub(in crate::nats_session_log) held_bytes: usize,
+    /// Dropped with the read, which deletes the consumer, unless
+    /// [`Reading::finish`] already did.
+    delete_on_drop: ReadConsumer,
 }
 
 struct InFlight {
@@ -76,6 +88,8 @@ struct ConsumerName {
     js: jetstream::Context,
     stream: String,
     name: String,
+    /// How long each delete waits for the broker.
+    bound: Duration,
     /// The broker answered the create. Until then the create may still be
     /// on its way, and the broker may handle a delete sent after it first.
     created: bool,
@@ -90,17 +104,37 @@ const UNANSWERED_CREATE_RETRIES: [Duration; 3] = [
 ];
 
 impl Reading {
+    /// Delete the consumer and wait for the broker to answer, at most the
+    /// bound the consumer was opened with. A read on a runtime dropped right
+    /// after it, such as a blocking load's, ends this way, since a delete
+    /// left to the background would be cancelled with the runtime.
+    ///
+    /// The guard keeps the consumer's name until the broker confirms the
+    /// delete, so a finish cancelled midway, as a load dropped by its
+    /// caller's timeout is, or one whose delete failed or timed out, still
+    /// leaves the delete to the dropped reading. Best effort: a consumer
+    /// that delete misses too goes after its inactivity threshold.
+    pub(in crate::nats_session_log) async fn finish(mut self: Box<Self>) {
+        let deleted = match &self.delete_on_drop.0 {
+            Some(consumer) => consumer.delete().await,
+            None => true,
+        };
+        if deleted {
+            self.delete_on_drop.0 = None;
+        }
+    }
+
     /// The next message the consumer delivered, pulling another batch once
     /// the held one is handed out, or `None` once the broker has nothing
     /// more to deliver.
-    pub(super) async fn take(&mut self) -> Result<Option<jetstream::Message>> {
+    pub(in crate::nats_session_log) async fn take(&mut self) -> Result<Option<jetstream::Message>> {
         if self.held.is_empty() && !self.pull().await? {
             return Ok(None);
         }
         let message = self
             .held
             .pop_front()
-            .context("The session log's consumer ended before the cut's bound")?;
+            .context("The session log's consumer ended before the read's end")?;
         self.held_bytes = self.held_bytes.saturating_sub(message.length);
         Ok(Some(jetstream::Message {
             context: self.js.clone(),
@@ -127,7 +161,7 @@ impl Reading {
             (false, _) => Ok(true),
             (true, PullEnd::Empty) => Ok(false),
             (true, ended) => {
-                bail!("The session log's consumer ended before the cut's bound ({ended:?})")
+                bail!("The session log's consumer ended before the read's end ({ended:?})")
             }
         }
     }
@@ -152,7 +186,7 @@ impl Reading {
             batch,
             received: 0,
         });
-        timeout(READ_TIMEOUT, self.consumer.request_batch(pull, answers))
+        timeout(self.bound, self.consumer.request_batch(pull, answers))
             .await
             .context("Timed out asking for more of the session log")?
             .context("Failed to ask for more of the session log")?;
@@ -170,9 +204,10 @@ impl Reading {
                 self.in_flight = None;
                 return Ok(PullEnd::Delivered);
             }
-            let reply = timeout(READ_TIMEOUT, self.replies.next())
+            let bound = self.bound;
+            let reply = timeout(bound, self.replies.next())
                 .await
-                .map_err(|_| anyhow!("Timed out after {READ_TIMEOUT:?} reading the session log"))?
+                .map_err(|_| anyhow!("Timed out after {bound:?} reading the session log"))?
                 .context("The session log's consumer stopped answering")?;
             let status = reply.status.filter(|status| *status != StatusCode::OK);
             let Some(status) = status else {
@@ -202,11 +237,12 @@ impl Reading {
 }
 
 impl ReadConsumer {
-    fn new(js: jetstream::Context, stream: String, name: String) -> Self {
+    fn new(js: jetstream::Context, stream: String, name: String, bound: Duration) -> Self {
         Self(Some(ConsumerName {
             js,
             stream,
             name,
+            bound,
             created: false,
         }))
     }
@@ -233,39 +269,41 @@ impl Drop for ReadConsumer {
         if let (Some(consumer), Ok(runtime)) =
             (self.0.take(), tokio::runtime::Handle::try_current())
         {
-            runtime.spawn(consumer.delete());
+            runtime.spawn(async move { consumer.delete().await });
         }
     }
 }
 
 impl ConsumerName {
-    /// Delete the consumer. One whose create was never answered may not
-    /// exist yet, so a failed delete of it is tried again a few times.
-    async fn delete(self) {
+    /// Delete the consumer: `true` once the broker confirmed it. One whose
+    /// create was never answered may not exist yet, so a failed delete of
+    /// it is tried again a few times.
+    async fn delete(&self) -> bool {
         let retries: &[Duration] = if self.created {
             &[]
         } else {
             &UNANSWERED_CREATE_RETRIES
         };
         if self.try_delete().await {
-            return;
+            return true;
         }
         for &delay in retries {
             tokio::time::sleep(delay).await;
             if self.try_delete().await {
-                return;
+                return true;
             }
         }
         log::debug!(
-            "Could not delete consumer '{}' on stream '{}' after a forward read",
+            "Could not delete consumer '{}' on stream '{}' after a read",
             self.name,
             self.stream
         );
+        false
     }
 
     async fn try_delete(&self) -> bool {
         let deleted = timeout(
-            READ_TIMEOUT,
+            self.bound,
             self.js
                 .delete_consumer_from_stream(&self.name, &self.stream),
         )
@@ -274,30 +312,49 @@ impl ConsumerName {
     }
 }
 
-/// An ephemeral pull consumer on `stream`'s messages on `filter_subject`,
-/// from `start_sequence`, and how many messages it had to deliver when it
-/// was opened. It keeps no acknowledgement state and one in-memory
-/// replica, and reads from the stream's leader, never a replica.
+/// What a read's consumer delivers, and how long its create, each pull's
+/// answers and its delete wait for the broker: `READ_TIMEOUT` for a read
+/// that fails without the consumer, [`LOAD_CONSUMER_TIMEOUT`] for a load
+/// that goes on without it.
+pub(in crate::nats_session_log) struct ConsumerRead<'a> {
+    /// The stream's name, which the consumer's delete needs.
+    pub(in crate::nats_session_log) stream_name: &'a str,
+    /// The subject it delivers messages on; empty for every message in the
+    /// stream.
+    pub(in crate::nats_session_log) filter_subject: String,
+    pub(in crate::nats_session_log) start_sequence: u64,
+    pub(in crate::nats_session_log) bound: Duration,
+}
+
+/// An ephemeral pull consumer on `stream`'s messages on the read's filter
+/// subject, or on all of them, from its start sequence, and how many messages it had to
+/// deliver when it was opened. It keeps no acknowledgement state and one
+/// in-memory replica.
 ///
 /// The reply subscription comes first and the consumer is named here, so
 /// the handle that deletes it exists before the broker creates it: a read
 /// cancelled at any point while it opens leaves no consumer behind.
-pub(super) async fn open_consumer<I>(
+pub(in crate::nats_session_log) async fn open_consumer<I>(
     js: jetstream::Context,
     stream: &Stream<I>,
-    stream_name: &str,
-    filter_subject: String,
-    start_sequence: u64,
-) -> Result<(Box<Reading>, u64)> {
+    read: ConsumerRead<'_>,
+) -> Result<(Box<Reading>, u64), Unopened> {
+    let ConsumerRead {
+        stream_name,
+        filter_subject,
+        start_sequence,
+        bound,
+    } = read;
     let client = js.client();
     let inbox = client.new_inbox();
-    let replies = timeout(READ_TIMEOUT, client.subscribe(format!("{inbox}.*")))
+    let replies = timeout(bound, client.subscribe(format!("{inbox}.*")))
         .await
         .map_err(|_| anyhow!("Timed out"))
         .and_then(|subscribed| subscribed.map_err(anyhow::Error::new))
-        .context("Failed to start reading the session log")?;
+        .context("Failed to start reading the session log")
+        .map_err(Unopened::failed)?;
     let name = format!("harnx-read-{}", uuid::Uuid::new_v4().simple());
-    let to_delete = ReadConsumer::new(js.clone(), stream_name.to_owned(), name.clone());
+    let to_delete = ReadConsumer::new(js.clone(), stream_name.to_owned(), name.clone(), bound);
     let config = Config {
         name: Some(name),
         filter_subject,
@@ -308,24 +365,7 @@ pub(super) async fn open_consumer<I>(
         memory_storage: true,
         ..Default::default()
     };
-    let consumer = match timeout(READ_TIMEOUT, stream.create_consumer(config)).await {
-        Ok(Ok(consumer)) => consumer,
-        Ok(Err(error)) => {
-            // Only a refusal proves the broker made no consumer; after a
-            // request that timed out or failed in transit it may yet exist.
-            if matches!(
-                error.kind(),
-                ConsumerErrorKind::JetStream(_)
-                    | ConsumerErrorKind::InvalidName
-                    | ConsumerErrorKind::InvalidConsumerType
-            ) {
-                to_delete.forget();
-            }
-            return Err(error).context("Failed to open a consumer to read the session log");
-        }
-        // The broker may yet create it; dropping `to_delete` removes it.
-        Err(_) => bail!("Timed out opening a consumer to read the session log"),
-    };
+    let (consumer, to_delete) = create(stream, config, to_delete, bound).await?;
     let pending = consumer.cached_info().num_pending;
     Ok((
         Box::new(Reading {
@@ -333,12 +373,50 @@ pub(super) async fn open_consumer<I>(
             consumer,
             inbox,
             pulls: 0,
+            bound,
             in_flight: None,
             replies,
             held: VecDeque::new(),
             held_bytes: 0,
-            _delete_on_drop: to_delete.created(),
+            delete_on_drop: to_delete,
         }),
         pending,
     ))
+}
+
+/// Ask the broker to create the consumer `config` names, waiting at most
+/// `bound`: the consumer, and `to_delete` marked created. A create refused
+/// outright leaves nothing to delete; after one that timed out or failed
+/// in transit the consumer may yet exist, and dropping `to_delete` removes
+/// it.
+async fn create<I>(
+    stream: &Stream<I>,
+    config: Config,
+    to_delete: ReadConsumer,
+    bound: Duration,
+) -> Result<(PullConsumer, ReadConsumer), Unopened> {
+    let error = match timeout(bound, stream.create_consumer(config)).await {
+        Ok(Ok(consumer)) => return Ok((consumer, to_delete.created())),
+        Ok(Err(error)) => error,
+        Err(_) => {
+            return Err(Unopened::failed(anyhow!(
+                "Timed out opening a consumer to read the session log"
+            )))
+        }
+    };
+    let kind = error.kind();
+    if matches!(
+        kind,
+        ConsumerErrorKind::JetStream(_)
+            | ConsumerErrorKind::InvalidName
+            | ConsumerErrorKind::InvalidConsumerType
+    ) {
+        to_delete.forget();
+    }
+    let error =
+        anyhow::Error::new(error).context("Failed to open a consumer to read the session log");
+    Err(match kind {
+        ConsumerErrorKind::JetStream(_) => Unopened::refused(error),
+        _ => Unopened::failed(error),
+    })
 }
