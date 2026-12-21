@@ -64,7 +64,7 @@ impl Tui {
         let Some((url, history_entry)) = focused_doc_link(&self.app) else {
             return;
         };
-        if url.starts_with("http://") || url.starts_with("https://") {
+        if crate::markdown_render::is_web_url(&url) {
             let _ = self.open_detached(std::path::Path::new(&url));
             return;
         }
