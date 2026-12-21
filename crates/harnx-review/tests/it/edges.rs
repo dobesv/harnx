@@ -23,6 +23,50 @@ use tower::ServiceExt;
 use super::fixtures::{file, git, request, DenyFixture, Fixture};
 
 #[tokio::test]
+async fn small_commit_comparison_opens_and_reopens_above_tree_limit() {
+    let fixture = Fixture::new().await;
+    let checkout = &fixture.checkout;
+    tokio::fs::write(checkout.join("large.txt"), "small now\n")
+        .await
+        .unwrap();
+    // A gitlink names a commit in another repository, absent from the clone.
+    git(
+        checkout,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,vendor",
+        ],
+    )
+    .await;
+    git(checkout, &["add", "large.txt"]).await;
+    git(checkout, &["commit", "-m", "shrink file and add submodule"]).await;
+    fixture.push().await;
+
+    let mut config = fixture.config("small-diff");
+    config.limits.max_tree_files = 2;
+    config.limits.max_files = 2;
+    let service = Service::new(config.clone(), fixture.github())
+        .await
+        .unwrap();
+    let mut pinned = request(&fixture);
+    pinned.base = Some(fixture.feature.clone());
+    pinned.merge_base_sha = Some(fixture.feature.clone());
+    pinned.head = git(checkout, &["rev-parse", "HEAD"]).await;
+    let comparison = service.compare(pinned, 42).await.unwrap();
+    assert_eq!(comparison.files.len(), 2);
+    let module = file(&comparison, "vendor").file;
+    assert_eq!(module.new_mode.as_deref(), Some("160000"));
+    assert!(module.binary && module.old_id.is_none());
+
+    // Rebuild the listing without the comparison memo. The old side alone is oversized.
+    let cold = Service::new(config, fixture.github()).await.unwrap();
+    let content = cold.file(file(&comparison, "large.txt"), 42).await.unwrap();
+    assert_eq!(content.placeholder.as_deref(), Some("large"));
+}
+
+#[tokio::test]
 async fn git_app_auth_refreshes_for_clone_and_uses_verified_default_without_git_lookup() {
     let fixture = Fixture::new().await;
     let github = fixture.app_github().await;

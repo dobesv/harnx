@@ -62,8 +62,6 @@ pub async fn committed_files(
     head: &str,
     limits: &Limits,
 ) -> Result<Vec<FileEntry>> {
-    let old = tree(git, path, base, limits).await?;
-    let new = tree(git, path, head, limits).await?;
     let raw = git
         .run(
             Some(path),
@@ -84,7 +82,7 @@ pub async fn committed_files(
         )
         .await?
         .checked()?;
-    let mut files = parse_raw_files(&raw.stdout, &old, &new, limits)?;
+    let mut files = raw::files(git, path, raw.text()?, limits).await?;
     // --numstat -z emits an extra empty-path record followed by both names for renames.
     let stats = git
         .run(
@@ -106,42 +104,6 @@ pub async fn committed_files(
         .await?
         .checked()?;
     apply_numstat(&stats.stdout, &mut files)?;
-    Ok(files)
-}
-
-fn parse_raw_files(raw: &[u8], old: &Tree, new: &Tree, limits: &Limits) -> Result<Vec<FileEntry>> {
-    let records: Vec<_> = raw.split(|b| *b == 0).filter(|r| !r.is_empty()).collect();
-    let mut files = Vec::new();
-    let mut i = 0;
-    while i < records.len() {
-        let meta = std::str::from_utf8(records[i]).map_err(|_| Error::internal())?;
-        let status = meta.split_whitespace().last().ok_or_else(Error::internal)?;
-        let old_path = std::str::from_utf8(records.get(i + 1).ok_or_else(Error::internal)?)
-            .map_err(|_| Error::invalid("non-UTF-8 path"))?;
-        let renamed = status.starts_with(['R', 'C']);
-        let new_path = if renamed {
-            std::str::from_utf8(records.get(i + 2).ok_or_else(Error::internal)?)
-                .map_err(|_| Error::invalid("non-UTF-8 path"))?
-        } else {
-            old_path
-        };
-        validate_path(old_path)?;
-        validate_path(new_path)?;
-        files.push(entry(
-            status,
-            old.get(old_path).map(|b| (old_path, b)),
-            new.get(new_path).map(|b| (new_path, b)),
-            limits,
-        ));
-        i += if renamed {
-            policy::RAW_RENAME_FIELDS
-        } else {
-            2
-        };
-        if files.len() > limits.max_files {
-            return Err(Error::limit("comparison file count exceeded"));
-        }
-    }
     Ok(files)
 }
 
@@ -192,6 +154,7 @@ fn entry(
 mod content;
 pub(crate) use content::quoted_lines;
 mod local;
+mod raw;
 mod worktree;
 pub use content::{blob_bytes, file_content, quote};
 pub use worktree::{worktree, worktree_files, Worktree};
