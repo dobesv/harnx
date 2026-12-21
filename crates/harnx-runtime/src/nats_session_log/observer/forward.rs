@@ -30,15 +30,13 @@
 //! `next()` may be cancelled and called again: a pull it sent is finished
 //! before another is sent, so the read still holds no more than one batch.
 
-mod consumer;
-
 use super::cohort_log::check_incarnation;
 use super::ObserverCut;
-use crate::nats_session_log::cohort;
+use crate::nats_session_log::batch_consumer::{open_consumer, ConsumerRead, Reading};
 use crate::nats_session_log::window::window_entry;
+use crate::nats_session_log::{cohort, READ_TIMEOUT};
 use crate::session_log_layout::CohortLocation;
 use anyhow::{anyhow, bail, Result};
-use consumer::{open_consumer, Reading};
 use harnx_core::session::SessionLogEntry;
 use time::OffsetDateTime;
 
@@ -131,14 +129,13 @@ impl ObserverCut {
         };
         let stream = cohort::open_stream(js, &location).await?;
         let filter = location.entries_filter();
-        let (reading, pending) = open_consumer(
-            js.clone(),
-            &stream,
-            &location.stream,
-            filter,
-            first.stream_seq,
-        )
-        .await?;
+        let consumer = ConsumerRead {
+            stream_name: &location.stream,
+            filter_subject: filter,
+            start_sequence: first.stream_seq,
+            bound: READ_TIMEOUT,
+        };
+        let (reading, pending) = open_consumer(js.clone(), &stream, consumer).await?;
         let mut read = self.ended_read(Numbering::Subject(location), after);
         read.state = State::Reading(reading);
         // The entry just looked up is gone already.
@@ -169,14 +166,13 @@ impl ObserverCut {
             return Ok(read);
         }
         let log = &self.observer.log;
-        let (reading, pending) = open_consumer(
-            log.jetstream.clone(),
-            &stream,
-            &log.stream_name,
-            log.subject.clone(),
-            after + 1,
-        )
-        .await?;
+        let consumer = ConsumerRead {
+            stream_name: &log.stream_name,
+            filter_subject: log.subject.clone(),
+            start_sequence: after + 1,
+            bound: READ_TIMEOUT,
+        };
+        let (reading, pending) = open_consumer(log.jetstream.clone(), &stream, consumer).await?;
         read.state = State::Reading(reading);
         // With nothing after `after`, no message would ever come to say so.
         if pending == 0 {

@@ -34,7 +34,7 @@ mod pinned_append_tests;
 pub use forward::{ForwardEntry, ForwardRead, FORWARD_BATCH_BYTES, FORWARD_BATCH_MESSAGES};
 pub use identity::{ObservedLog, ObserverIdentity, ObserverIdentityLost};
 
-use super::{LogWindow, NatsSessionLog};
+use super::{LogWindow, NatsSessionLog, READ_BY_NUMBER_MAX};
 use crate::nats_session_metadata::{session_log_location, SessionMetadata, SessionMetadataStore};
 use crate::session_log_layout::CohortLocation;
 use anyhow::{ensure, Result};
@@ -42,14 +42,6 @@ use async_nats::jetstream::stream::Stream;
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use harnx_core::session::SessionLogEntry;
-
-/// A cohort window of this many entries or fewer is read by number. Each
-/// costs one request; a consumer costs four (the first entry's lookup,
-/// creation, a pull and deletion), so live follow and interrupt polls,
-/// which mostly find one or two new entries, don't open one per poll. A
-/// legacy window always uses a consumer: a legacy point read costs two
-/// requests and fails on a hole.
-const WINDOW_BY_NUMBER: u64 = 3;
 
 /// Captures successive cuts without ever rebinding a known stream generation.
 /// An initially absent stream can be adopted only by a later, revalidated cut
@@ -323,7 +315,9 @@ impl ObserverCut {
                 .log
                 .as_ref()
                 .and_then(ObservedLog::cohort_location);
-            if let Some(location) = location.filter(|_| end - after <= WINDOW_BY_NUMBER) {
+            // A legacy window always uses a consumer: a legacy point read
+            // costs two requests and fails on a hole.
+            if let Some(location) = location.filter(|_| end - after <= READ_BY_NUMBER_MAX) {
                 return self.cohort_window_by_number(&location, after, end).await;
             }
             let mut read = self.read_forward(after).await?;

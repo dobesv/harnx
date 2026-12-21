@@ -318,6 +318,22 @@ does the same for the session metadata bucket, starting its broker with
 replica answers `STREAM.INFO`, is simulated the same way: `journal_listing.rs`
 maps that request to a responder that answers as such a replica does.
 
+To test the session log loads' per-entry fallback, the cohort and legacy
+batched read tests map `CONSUMER.CREATE` for the log's stream to a responder
+that refuses each create with a JetStream error, as a broker at its consumer
+limit does (`refusing_consumers_on` and `refuse_consumers` in
+`nats_session_log/cohort_test_support.rs`). An unserved subject would not do:
+the reader can't tell a create that got no answer from one the broker made, so
+it deletes and retries in the background, which adds requests to a test that
+counts them. Only a refusal proves no consumer exists.
+
+To test that a load falls back promptly when the broker never answers, the
+same tests map `CONSUMER.CREATE`, or `CONSUMER.MSG.NEXT` for a pull, to a
+subscriber that takes each request and never replies (`unanswered_on` and
+`leave_unanswered`). A subject with no subscriber would not do: the broker
+answers a request to it at once with `503` no responders. Any subscription to
+the subject counts as a responder, including a tap on `>`.
+
 To assert what JetStream work an operation costs, subscribe to the API subject on
 the test broker: requests to `$JS.API.STREAM.CREATE.<stream>` (opening a KV
 bucket) and `$JS.API.STREAM.INFO.<stream>` (a key listing, with its

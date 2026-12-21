@@ -9,13 +9,18 @@ use bytes::Bytes;
 use harnx_core::{session::SessionLogEntry, session_log::SessionLog};
 use std::time::Duration;
 use tokio::runtime::{Builder, Handle};
-use tokio::time::timeout;
 
 pub(crate) const STREAM_NAME_PREFIX: &str = "SESSION_";
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a read that waits for an entry looks at the log again.
 const READ_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// A range of this many entries or fewer is read by number. Each costs one
+/// request. A consumer costs at least three, its creation, a pull and its
+/// deletion, and the cohort walk's a fourth, the lookup of its first entry;
+/// two of them are cluster work. So live follow and interrupt polls, which
+/// mostly find one or two new entries, don't open one per poll.
+const READ_BY_NUMBER_MAX: u64 = 3;
 
 /// Bounded physical inspection reads (plan #1550 Task 4): one-page scans with
 /// record/byte caps, purged-range-safe progress, and continuation lookup.
@@ -25,6 +30,12 @@ pub use observer::{
     ObserverIdentity, ObserverIdentityLost, FORWARD_BATCH_BYTES, FORWARD_BATCH_MESSAGES,
 };
 mod window;
+
+/// A bounded read of one log through an ephemeral pull consumer.
+mod batch_consumer;
+
+/// Why a read's consumer wasn't opened, and how a load says so.
+mod unopened;
 
 /// Which layout a session's log uses, read from its metadata record.
 mod location;
@@ -37,6 +48,9 @@ mod by_layout;
 
 /// Opening a legacy session's own stream.
 mod legacy_stream;
+
+/// Reading a range of a legacy session's entries.
+mod legacy_range;
 
 /// Telling a refused append apart from a failed one.
 mod conflict;
@@ -574,90 +588,6 @@ impl NatsSessionLog {
             Err(error) => Err(error),
         }
     }
-
-    /// Read all persisted entries with stream sequence `>= start_sequence`.
-    ///
-    /// Uses JetStream's direct per-sequence `get_raw_message` lookup rather than
-    /// a consumer. For a bounded historical read this is deterministic and
-    /// terminates cleanly: a consumer's message stream is a live subscription
-    /// that blocks waiting for new messages, and the pull-consumer `fetch` path
-    /// proved flaky here (partial/short batches under a current-thread Tokio
-    /// runtime). Direct get works regardless of runtime flavor and never blocks
-    /// on future messages. Each lookup is bounded by `READ_TIMEOUT`.
-    async fn read_all_from(
-        &self,
-        stream: Option<jetstream::stream::Stream>,
-        start_sequence: u64,
-    ) -> Result<Vec<(u64, SessionLogEntry)>> {
-        let Some(mut stream) = stream else {
-            return Ok(Vec::new());
-        };
-        let stream_info = stream.info().await.with_context(|| {
-            format!(
-                "Failed to inspect JetStream log stream '{}' for session '{}'",
-                self.stream_name, self.session_id
-            )
-        })?;
-        let first_sequence = stream_info.state.first_sequence;
-        let last_sequence = stream_info.state.last_sequence;
-        let message_count = stream_info.state.messages;
-
-        if message_count == 0 || last_sequence < start_sequence {
-            return Ok(Vec::new());
-        }
-
-        self.read_range(
-            &stream,
-            start_sequence.max(first_sequence).max(1),
-            last_sequence,
-        )
-        .await
-    }
-
-    async fn read_range(
-        &self,
-        stream: &jetstream::stream::Stream,
-        start_sequence: u64,
-        last_sequence: u64,
-    ) -> Result<Vec<(u64, SessionLogEntry)>> {
-        if last_sequence < start_sequence {
-            return Ok(Vec::new());
-        }
-
-        let mut entries = Vec::new();
-        for seq in start_sequence..=last_sequence {
-            let raw = match timeout(READ_TIMEOUT, stream.get_raw_message(seq)).await {
-                Ok(Ok(raw)) => raw,
-                // Sequence may have been removed (retention/limits) leaving a gap;
-                // skip missing sequences rather than failing the whole read.
-                Ok(Err(error)) if error.kind() == LastRawMessageErrorKind::NoMessageFound => {
-                    continue;
-                }
-                Ok(Err(error)) => {
-                    return Err(error).with_context(|| format!(
-                        "Failed to read JetStream session log for session '{}' at stream sequence {}",
-                        self.session_id, seq
-                    ));
-                }
-                Err(_) => {
-                    return Err(anyhow::anyhow!(
-                        "Timed out after {:?} reading JetStream session log for session '{}' at stream sequence {}",
-                        READ_TIMEOUT,
-                        self.session_id,
-                        seq
-                    ));
-                }
-            };
-            let entry = deserialize_entry(&raw.payload).with_context(|| {
-                format!(
-                    "Failed to deserialize session log entry for session '{}' at stream sequence {}",
-                    self.session_id, raw.sequence
-                )
-            })?;
-            entries.push((raw.sequence, entry));
-        }
-        Ok(entries)
-    }
 }
 
 /// A record naming a log that isn't the session's: refused at once, as
@@ -896,3 +826,11 @@ mod deleted_session_tests;
 #[cfg(test)]
 #[path = "nats_session_log/forward_read_tests.rs"]
 mod forward_read_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/cohort_batched_read_tests.rs"]
+mod cohort_batched_read_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/legacy_batched_read_tests.rs"]
+mod legacy_batched_read_tests;

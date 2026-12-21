@@ -1,6 +1,7 @@
 //! Reads stored session logs from a cluster, read-only, and feeds them to the
-//! report builder. Nothing here creates a bucket, stream or consumer, renews
-//! activity or appends an entry.
+//! report builder. Nothing here creates a bucket or stream, renews activity
+//! or appends an entry. Reading a log of more than three entries creates a
+//! short-lived consumer and deletes it again.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -20,7 +21,11 @@ use crate::nats_session_log::NatsSessionLog;
 use crate::nats_session_metadata::ListedSession;
 use crate::session_stats::open_metadata_store;
 
-/// Each log read is one broker request per entry, so reads run a few at a time.
+/// Each log read costs several broker requests: a short log one per entry,
+/// a longer one a few batches through a consumer it creates and deletes.
+/// Creates and deletes are cluster (meta-layer) work, so a scan of many logs
+/// makes about two of them per log at this concurrency; reads run a few at a
+/// time.
 const CONCURRENT_READS: usize = 8;
 
 /// What one session's read produced.
