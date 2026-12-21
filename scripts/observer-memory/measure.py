@@ -505,7 +505,10 @@ def classify(subject, query, log_get):
     """Name one captured JetStream API request. `log_get` is the session log's GET subject."""
     if subject.startswith('$JS.API.STREAM.MSG.GET.'):
         if subject.endswith('.KV_harnx_sessions'):
-            return 'kv_meta_get'
+            # The bucket also holds each session's admissions, prompt
+            # bindings, activity and read cursors.
+            key = query.get('last_by_subj', '')
+            return 'kv_meta_get' if key.endswith('/meta') else 'kv_session_get'
         if subject == log_get:
             if 'next_by_subj' in query:
                 return 'log_walk'
