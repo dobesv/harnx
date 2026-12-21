@@ -3,7 +3,7 @@
 use super::{config::CAS_ATTEMPTS, ReviewEvents, ReviewPolicy};
 use super::{
     conflict, gone,
-    model::{ReviewDoc, ReviewVersion},
+    model::{PlanToken, ReviewDoc, ReviewVersion},
     random_id,
     storage::{ReviewBucket, REVIEW_BYTES, VIEWED_BYTES},
     validation::target_key,
@@ -106,7 +106,24 @@ impl ReviewStore {
         if !matches!(target, ReviewTarget::Plan { .. }) {
             return Err(Error::invalid("expected a plan review target"));
         }
-        self.open_document(target, None, url).await
+        let opened = self.open_document(target, None, url).await?;
+        if opened.review.access_token.is_some() {
+            return Ok(opened);
+        }
+        // Documents written before plan tokens existed get one on their next link. The write is
+        // fenced on the generation, and a writer that loses the race rereads and keeps the
+        // winner's token, so concurrent links on two replicas hand out the same URL.
+        let candidate = PlanToken::new(crate::auth::random_secret()?);
+        let (version, _) = self
+            .mutate_changed(target, &opened.review.generation, |doc, _| {
+                if doc.access_token.is_some() {
+                    return Ok(false);
+                }
+                doc.access_token = Some(candidate.clone());
+                Ok(true)
+            })
+            .await?;
+        Ok(version)
     }
     async fn open_document(
         &self,
@@ -142,6 +159,12 @@ impl ReviewStore {
                 created_at: now,
                 updated_at: now,
                 idempotency: Vec::new(),
+                access_token: match target {
+                    ReviewTarget::Plan { .. } => {
+                        Some(PlanToken::new(crate::auth::random_secret()?))
+                    }
+                    _ => None,
+                },
             };
             match self
                 .docs

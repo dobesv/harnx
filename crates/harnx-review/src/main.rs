@@ -65,7 +65,7 @@ async fn serve(mut cli: Cli) -> anyhow::Result<()> {
     let session_cluster = cli.session_cluster.take();
     let settings = runtime::settings_from_cli(cli).await?;
     let retention = settings.policy.retention;
-    let (runtime, listener) = Runtime::start(settings).await?;
+    let (runtime, listeners) = Runtime::start(settings).await?;
     let tools = ReviewTools::open(ToolDeps {
         service: runtime.service.clone(),
         store: runtime.store.clone(),
@@ -74,7 +74,7 @@ async fn serve(mut cli: Cli) -> anyhow::Result<()> {
         retention,
         access: runtime.access.clone(),
         session_cluster,
-        plans: runtime.active_plans(),
+        plans: runtime.plans.clone(),
     })
     .await?;
     let connection = NatsConnection {
@@ -82,12 +82,13 @@ async fn serve(mut cli: Cli) -> anyhow::Result<()> {
         replicas: runtime.replicas,
     };
     announce(runtime.access.auth_required(), runtime.addr);
+    announce_attachments(runtime.attachments.as_ref().map(|serving| serving.addr));
     let sweeper = maintenance(runtime.service.clone(), runtime.store.clone());
     let tool_server = move |stop: CancellationToken| {
         tools::serve(tools, connection, tools::scope_from_env(), stop)
     };
     let result = tools::serve_with_http(
-        vec![(listener, runtime.router())],
+        runtime.servers(listeners),
         Some(runtime.store.clone()),
         Some(tool_server),
         shutdown(),
@@ -95,6 +96,13 @@ async fn serve(mut cli: Cli) -> anyhow::Result<()> {
     .await;
     sweeper.abort();
     result
+}
+
+/// Where plan attachments are served, when they are.
+fn announce_attachments(addr: Option<std::net::SocketAddr>) {
+    if let Some(addr) = addr {
+        eprintln!("harnx-review plan attachments listening on {addr}");
+    }
 }
 
 /// Process tests and harnx read these lines for the bound address.

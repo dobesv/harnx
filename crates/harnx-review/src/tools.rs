@@ -2,12 +2,12 @@
 
 //! The `reviews` toolset, hosted in-process over the harnx tool protocol.
 //!
-//! `link` opens the review for a pushed head and `link_plan` (local mode only) the review for a
-//! harnx plan; both record the calling session in [`Registrations`], so a later submit can
-//! prompt it. `reply` and `resolve` act on submitted comments for linked sessions only, and
-//! `feedback` lets a linked session page through submitted plan or diff feedback. Every
-//! call needs the session identity the worker attests in [`ToolInvocationContext`];
-//! model-supplied arguments never name the session.
+//! `link` opens the review for a pushed head and `link_plan` the review for a harnx plan; both
+//! record the calling session in [`Registrations`], so a later submit can prompt it. `reply`
+//! and `resolve` act on submitted comments for linked sessions only, and `feedback` lets a
+//! linked session page through submitted plan or diff feedback. Every call needs the session
+//! identity the worker attests in [`ToolInvocationContext`]; model-supplied arguments never name
+//! the session.
 
 mod caller;
 mod dispatch;
@@ -19,7 +19,7 @@ mod threads;
 
 use caller::Caller;
 pub use listing::{render_listing, requested_listing};
-pub use server::{scope_from_env, serve, serve_with_http};
+pub use server::{scope_from_env, serve, serve_with_http, HttpListener};
 
 use crate::{
     access::AccessMode,
@@ -53,9 +53,9 @@ pub struct ToolDeps {
     pub access: AccessMode,
     /// Cluster recorded for sessions held by cluster workers (`--session-cluster`).
     pub session_cluster: Option<String>,
-    /// Local mode's plan store. Plan reviews (`link_plan`, and reply and resolve with a
-    /// `plan_url`) need it; OAuth mode passes `None` and refuses them.
-    pub plans: Option<Arc<dyn PlanSource>>,
+    /// The plan store plan reviews read (`link_plan`, delivery, and reply and resolve with a
+    /// `plan_url`).
+    pub plans: Arc<dyn PlanSource>,
 }
 
 pub struct ReviewTools {
@@ -67,7 +67,7 @@ pub struct ReviewTools {
     session_cluster: Option<String>,
     /// Bound on `link`'s GitHub calls; tests shorten it.
     link_deadline: Duration,
-    plans: Option<Arc<dyn PlanSource>>,
+    plans: Arc<dyn PlanSource>,
 }
 
 const _: () = assert!(crate::policy::LINK_GITHUB_SECONDS < specs::TOOL_TIMEOUT_SECS);
@@ -179,10 +179,9 @@ impl ReviewTools {
 
     async fn link_plan(&self, caller: Caller, args: specs::LinkPlanArgs) -> Result<Value> {
         self.ready()?;
-        let plans = self.plans.as_ref().ok_or(LOCAL_ONLY)?;
         let plan = PlanUrl::parse(&args.plan_url)?;
         // Only an existing plan gets a review document and a link.
-        plans.item(plan.as_cid()).await?;
+        self.plans.item(plan.as_cid()).await?;
         let (cluster, route) = self.route(&caller.storage_key).await?;
         let session_created_at = self
             .incarnation(&caller.storage_key)
@@ -191,11 +190,17 @@ impl ReviewTools {
         let target = ReviewTarget::Plan {
             plan_url: plan.to_string(),
         };
-        let url = crate::reviews::api::plan::plan_page_url(
-            &self.service.cache.config().public_base,
-            &plan,
-        );
-        let review = self.store.open_plan_review(&target, &url).await?;
+        let base = &self.service.cache.config().public_base;
+        let page = crate::reviews::api::plan::plan_page_url(base, &plan);
+        let review = self.store.open_plan_review(&target, &page).await?;
+        // The token goes only into this result: the review document's URL, page links and
+        // feedback all carry the bare page URL.
+        let token = review
+            .review
+            .access_token
+            .as_ref()
+            .ok_or(Error::internal())?;
+        let url = crate::reviews::api::plan::plan_link_url(base, &plan, token);
         let row =
             caller.into_registration(cluster, route, review.review.generation, session_created_at);
         self.registrations.put_for(&target, &row).await?;
@@ -268,12 +273,6 @@ fn session_not_found() -> Error {
         "the calling session has no session record; link from a running harnx session",
     )
 }
-
-const LOCAL_ONLY: Error = Error::new(
-    StatusCode::BAD_REQUEST,
-    "plan_reviews_unavailable",
-    "plan reviews need harnx-review in local mode (no --auth-config); this server runs in OAuth mode",
-);
 
 const NOT_LINKED: Error = Error::new(
     StatusCode::FORBIDDEN,

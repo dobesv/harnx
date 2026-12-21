@@ -11,6 +11,9 @@ interface FixtureReady {
   replica_b_url: string;
   base_sha: string;
   feature_sha: string;
+  plan_url: string;
+  attachment_base: string;
+  session_url: string;
 }
 
 type AgentFeedback = {
@@ -305,6 +308,123 @@ test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre work
     await context1.close();
     await context2.close();
     await contextBob.close();
+    await fixture.stop();
+  }
+});
+
+test('hosted plan review: signed-out tokenized link under /review/ signs in and returns, attachments load from their own origin, mockups cannot read the session', async ({
+  browser,
+}) => {
+  const fixture = await startCargoFixture<FixtureReady>('packaged_smoke_fixture');
+  const {
+    proxy_url: proxyUrl,
+    attachment_base: attachmentBase,
+    session_url: sessionUrl,
+  } = fixture.info;
+  const context = await browser.newContext();
+  try {
+    const linked = await controlPost<AgentResult<{ url: string; generation: string }>>(
+      proxyUrl,
+      'link-plan',
+      {},
+    );
+    expect(linked.error).toBeUndefined();
+    const link = new URL(linked.body?.url ?? '');
+    expect(link.pathname).toMatch(/^\/review\/plans\//);
+    const token = link.searchParams.get('token');
+    expect(token).toMatch(/^[A-Za-z0-9_-]{20,}$/);
+    const generation = linked.body?.generation ?? '';
+
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
+
+    // Signed out: the shell loads and offers sign-in; login and callback come back to the
+    // same tokenized plan URL.
+    await page.goto(link.href);
+    const signIn = page.getByRole('link', { name: /Sign in with GitHub/i }).first();
+    await expect(signIn).toBeVisible();
+    await controlPost(proxyUrl, 'next-user', { user_id: 7 });
+    await Promise.all([
+      page.waitForURL(
+        (url) => url.pathname === link.pathname && url.searchParams.get('token') === token,
+      ),
+      signIn.click(),
+    ]);
+    await expect(page.getByText('@alice')).toBeVisible();
+    const planCard = page.getByRole('region', { name: /Plan: Hosted Plan E2E/i });
+    await expect(planCard).toBeVisible();
+
+    // The raster preview comes from the attachment host and decodes under the plan shell CSP.
+    const image = page.locator('img.rv-attachment-image');
+    await expect(image).toHaveCount(1);
+    const imageSrc = (await image.getAttribute('src')) ?? '';
+    expect(imageSrc.startsWith(attachmentBase)).toBe(true);
+    expect(imageSrc).not.toContain(token ?? '');
+    expect(imageSrc).toContain('/media/pantheon%2Fdaedalus/ayHost/');
+    await expect
+      .poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth))
+      .toBeGreaterThan(0);
+
+    // The parent reads its own authenticated session.
+    const parentSession = await page.evaluate(async (url) => {
+      const response = await fetch(url, { credentials: 'include' });
+      return { status: response.status, body: await response.text() };
+    }, sessionUrl);
+    expect(parentSession.status).toBe(200);
+    expect(parentSession.body).toContain('alice');
+
+    // The HTML mockup opens in a new tab on the attachment host: its script runs, but from its
+    // opaque origin it can't read that same session endpoint. A sibling attachment loads by
+    // relative URL under the same credential prefix.
+    const sidebar = page.getByRole('navigation', { name: 'Plan items navigation' });
+    const htmlLink = sidebar.locator('section', { hasText: 'Attachments' }).getByRole('link');
+    const htmlHref = (await htmlLink.getAttribute('href')) ?? '';
+    expect(htmlHref.startsWith(attachmentBase)).toBe(true);
+    const [mockup] = await Promise.all([context.waitForEvent('page'), htmlLink.click()]);
+    await mockup.waitForLoadState();
+    await expect(mockup.locator('#script-ran')).toHaveText('yes');
+    await expect(mockup.locator('#session-read')).toHaveText('blocked');
+    expect(await mockup.evaluate(() => self.origin)).toBe('null');
+    await expect
+      .poll(() =>
+        mockup
+          .locator('#sibling')
+          .evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    await mockup.close();
+
+    // Comment and submit; the agent session reads it as feedback from @alice.
+    await planCard.getByRole('button', { name: 'Comment on item' }).click();
+    await planCard.getByLabel(/Item comment on/i).fill('Hosted plan feedback from Playwright');
+    await planCard.getByRole('button', { name: 'Save comment' }).click();
+    await expect(planCard.getByText('Hosted plan feedback from Playwright')).toBeVisible();
+    await page.getByRole('button', { name: 'Submit 1 to agent' }).click();
+    await expect(page.getByText('Ready (1 selected)')).toBeVisible();
+    await expect
+      .poll(async () => {
+        const feedback = await controlPost<AgentResult<unknown>>(proxyUrl, 'plan-feedback', { generation });
+        return JSON.stringify(feedback);
+      })
+      .toContain('Hosted plan feedback from Playwright');
+    const feedback = JSON.stringify(
+      await controlPost<AgentResult<unknown>>(proxyUrl, 'plan-feedback', { generation }),
+    );
+    expect(feedback).toContain('alice');
+    expect(feedback).not.toContain(token ?? '');
+
+    // Without the token the plan API answers not found, and the plan stays hidden.
+    const bare = await context.newPage();
+    const bareApi = bare.waitForResponse((resp) => resp.url().includes('/api/plans/'));
+    await bare.goto(`${link.origin}${link.pathname}`);
+    expect((await bareApi).status()).toBe(404);
+    await expect(bare.getByRole('region', { name: /Plan: Hosted Plan E2E/i })).toHaveCount(0);
+    await bare.close();
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await context.close();
     await fixture.stop();
   }
 });

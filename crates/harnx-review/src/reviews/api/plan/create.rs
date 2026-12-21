@@ -3,7 +3,7 @@
 //! Creating a plan comment: the anchor is checked against the plan as stored now, and a line
 //! comment quotes the lines it covers.
 
-use super::{linked, plan_page_url, PlanReviewState, ITEM_CHANGED};
+use super::{linked_write, plan_page_url, PlanReviewState, ITEM_CHANGED};
 use crate::{
     auth::VerifiedBrowser,
     error::{Error, Result},
@@ -51,7 +51,7 @@ pub(super) async fn create(
     validation::body_text(&request.body)?;
     let key = idempotency::header(&headers)?;
     let actor = browser.actor();
-    let (plan, target, _) = linked(&api.store, &plan).await?;
+    let (plan, target) = linked_write(&api, &plan, &headers, &request.generation).await?;
     let idempotency = key
         .map(|key| {
             Idempotency::create(

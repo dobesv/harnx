@@ -3565,8 +3565,10 @@ export function App() {
         </main>
       ) : route.kind === 'plan' && client ? (
         <PlanWorkspace
-          key={`plan:${route.planUrl}:${session.actor.github_user_id}`}
+          // A new token is a new plan link: start over rather than keep the old view.
+          key={`plan:${route.planUrl}:${route.token ?? ''}:${session.actor.github_user_id}`}
           planUrl={route.planUrl}
+          planToken={route.token}
           publicBase={config.public_base}
           client={client}
           actor={session.actor}

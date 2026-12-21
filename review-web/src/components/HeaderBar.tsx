@@ -150,7 +150,6 @@ export function HeaderBar({
             <span className="rv-sha-meta rv-plan-url-meta" title={planUrl}>
               {planUrl}
             </span>
-            <span className="rv-badge rv-badge-muted">local</span>
           </div>
         )}
       </div>

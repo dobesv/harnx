@@ -3,9 +3,13 @@
 //! The one startup pipeline both modes share.
 //!
 //! [`Runtime::start`] runs the steps in a fixed order: bind the review listener and derive the
-//! public base, connect NATS, build the [`AccessMode`], then open the cache, review store and
-//! plan source. [`Runtime::router`] mounts the same routes behind the same outer
-//! [`Bounds`] layer in both modes; only the access mode differs.
+//! public base, bind the attachment listener, connect NATS, build the [`AccessMode`], then open
+//! the cache, review store and plan source. [`Runtime::router`] mounts the same routes behind
+//! the same outer [`Bounds`] layer in both modes; only the access mode differs.
+//!
+//! Plan attachments get their own listener and origin ([`Runtime::attachment_router`]): local
+//! mode binds a second port on the review address, OAuth mode binds `--attachment-addr` for
+//! `--attachment-base`, or serves no attachments without one.
 
 use crate::{
     access::AccessMode,
@@ -17,9 +21,13 @@ use crate::{
     local::LocalAccess,
     plan_source::{NatsPlanSource, PlanSource},
     reviews::{
-        api::{plan::PlanReviewState, ReviewState},
+        api::{
+            plan::{attachment::AttachmentState, PlanAccess, PlanReviewState},
+            ReviewState,
+        },
         ReviewPolicy, ReviewStore,
     },
+    tools::HttpListener,
     Service,
 };
 use anyhow::{bail, Context};
@@ -28,7 +36,10 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use url::Url;
 
+mod attachments;
 mod cli;
+use attachments::{bind_attachments, check_mode, BoundAttachments};
+pub use attachments::{AttachmentServing, AttachmentSettings};
 pub use cli::settings_from_cli;
 
 /// How long local mode's startup `GET /user` check may take before routes report a
@@ -50,6 +61,7 @@ pub struct RuntimeSettings {
     /// Overrides the GitHub API endpoints (tests).
     pub endpoints: Option<Endpoints>,
     pub mode: ModeSettings,
+    pub attachments: AttachmentSettings,
 }
 
 pub enum ModeSettings {
@@ -75,14 +87,24 @@ pub struct Runtime {
     pub replicas: usize,
     /// Plan content for plan reviews, read from the NATS plan stores.
     pub plans: Arc<dyn PlanSource>,
+    /// Plan review tokens and attachment links.
+    pub plan_access: Arc<PlanAccess>,
     pub addr: SocketAddr,
     pub bounds: Bounds,
+    /// The attachment listener's address and `Host` check, when attachments are served.
+    pub attachments: Option<AttachmentServing>,
+}
+
+/// The listeners [`Runtime::start`] bound, for [`Runtime::servers`].
+pub struct Listeners {
+    pub review: TcpListener,
+    pub attachments: Option<TcpListener>,
 }
 
 impl Runtime {
     /// Binds the listener, connects NATS, builds the access mode and opens the stores. In local
     /// mode a missing token does not fail startup: routes and tools report it instead.
-    pub async fn start(settings: RuntimeSettings) -> anyhow::Result<(Arc<Self>, TcpListener)> {
+    pub async fn start(settings: RuntimeSettings) -> anyhow::Result<(Arc<Self>, Listeners)> {
         let RuntimeSettings {
             addr,
             public_base,
@@ -92,11 +114,14 @@ impl Runtime {
             bounds,
             endpoints,
             mode,
+            attachments,
         } = settings;
-        check_mode(&mode, addr, public_base.is_some())?;
-        let (listener, addr) = bind(addr).await?;
+        let local = matches!(mode, ModeSettings::Local { .. });
+        check_mode(local, addr, public_base.is_some(), &attachments)?;
+        let (listener, addr) = bind(addr, "review").await?;
         service.public_base = resolve_public_base(public_base, addr)?;
         service.validate()?;
+        let bound = bind_attachments(local, attachments, addr, &service.public_base).await?;
         let client = crate::nats::connect(&nats).await?;
         let js = async_nats::jetstream::new(client.clone());
         let opening = Opening {
@@ -108,6 +133,8 @@ impl Runtime {
         };
         let replicas = opening.replicas;
         let (access, github) = open_access(mode, opening).await?;
+        tokio::spawn(probe_plan_stores(js.clone()));
+        let (plan_access, attachments, attachment_listener) = BoundAttachments::split(bound);
         let runtime = Arc::new(Self {
             service: Service::new(service, github).await?,
             store: ReviewStore::open(&js, replicas, policy).await?,
@@ -115,51 +142,103 @@ impl Runtime {
             nats: client,
             replicas,
             plans: Arc::new(NatsPlanSource::new(js)),
+            plan_access: Arc::new(plan_access),
             addr,
             bounds,
+            attachments,
         });
-        Ok((runtime, listener))
+        let listeners = Listeners {
+            review: listener,
+            attachments: attachment_listener,
+        };
+        Ok((runtime, listeners))
     }
 
-    /// Every route this instance serves, behind the access mode's auth layer and the outer
-    /// bounds layer. Plan reviews are mounted in local mode only.
+    /// Every review route this instance serves, behind the access mode's auth layer and the
+    /// outer bounds layer.
     pub fn router(&self) -> axum::Router {
         router(
             self.service.clone(),
             self.store.clone(),
             self.access.clone(),
-            self.active_plans(),
+            PlanRoutes {
+                source: self.plans.clone(),
+                access: self.plan_access.clone(),
+            },
             &self.bounds,
         )
     }
 
-    /// The plan source both the plan HTTP routes and the `reviews` tools use, or `None` when
-    /// plan review is off: plan reviews are local-only for now.
-    pub fn active_plans(&self) -> Option<Arc<dyn PlanSource>> {
-        self.access.local().map(|_| self.plans.clone())
+    /// The attachment listener's routes, when attachments are served.
+    pub fn attachment_router(&self) -> Option<axum::Router> {
+        let serving = self.attachments.as_ref()?;
+        serving.router(AttachmentState {
+            store: self.store.clone(),
+            plans: self.plans.clone(),
+            base_path: self.plan_access.attachment_base_path()?,
+        })
+    }
+
+    /// Each bound listener with the routes it serves, for
+    /// [`crate::tools::serve_with_http`].
+    pub fn servers(&self, listeners: Listeners) -> Vec<HttpListener> {
+        let mut servers = vec![HttpListener {
+            name: "review",
+            listener: listeners.review,
+            router: self.router(),
+        }];
+        if let (Some(listener), Some(router)) = (listeners.attachments, self.attachment_router()) {
+            servers.push(HttpListener {
+                name: "attachment",
+                listener,
+                router,
+            });
+        }
+        servers
     }
 }
 
-/// Local mode listens on loopback only and derives its public base from the bound address.
-fn check_mode(mode: &ModeSettings, addr: SocketAddr, public_base: bool) -> anyhow::Result<()> {
-    let local = matches!(mode, ModeSettings::Local { .. });
-    anyhow::ensure!(
-        !local || addr.ip().is_loopback(),
-        "local mode only listens on loopback addresses"
-    );
-    anyhow::ensure!(
-        !local || !public_base,
-        "local mode derives its public base from the bound address"
-    );
-    Ok(())
-}
-
-async fn bind(addr: SocketAddr) -> anyhow::Result<(TcpListener, SocketAddr)> {
+async fn bind(addr: SocketAddr, what: &str) -> anyhow::Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind(addr)
         .await
-        .with_context(|| format!("bind review listener on {addr}"))?;
+        .with_context(|| format!("bind {what} listener on {addr}"))?;
     let addr = listener.local_addr()?;
     Ok((listener, addr))
+}
+
+/// Checks once, in the background, that this service can read the plan stores, and warns when
+/// it can't. A missing store is normal before the first plan; startup never waits for this and
+/// never creates a store.
+async fn probe_plan_stores(js: async_nats::jetstream::Context) {
+    let plans = harnx_blob_store::optional_plans_bucket(&js)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"));
+    let attachments = harnx_blob_store::optional_attachments_bucket(&js)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"));
+    if let Some(warning) = plan_store_warning(plans, attachments) {
+        eprintln!("{warning}");
+    }
+}
+
+/// The warning for plan stores this service couldn't read, naming each with the error NATS
+/// returned. The cause matters: a permission error, a timeout and a JetStream outage need
+/// different fixes. NATS errors name the bucket and the failure, never the server or its
+/// credentials.
+fn plan_store_warning(plans: Option<String>, attachments: Option<String>) -> Option<String> {
+    let unreadable = [("harnx_plans", plans), ("harnx_attachments", attachments)]
+        .into_iter()
+        .filter_map(|(name, error)| error.map(|error| format!("{name} ({error})")))
+        .collect::<Vec<_>>();
+    (!unreadable.is_empty()).then(|| {
+        format!(
+            "harnx-review can't read the {} NATS store{}: plan reviews will fail until it can",
+            unreadable.join(" and "),
+            if unreadable.len() > 1 { "s" } else { "" }
+        )
+    })
 }
 
 /// What either access mode needs while it opens.
@@ -224,39 +303,34 @@ async fn open_oauth(
     Ok((AccessMode::OAuth(auth), github))
 }
 
-/// The routes one instance serves: content, reviews and (when `plans` is given) plan reviews,
-/// behind `access`'s auth layer and the outer `bounds` layer.
+/// What the plan review routes read: plan content and the token and attachment-link rules.
+pub struct PlanRoutes {
+    pub source: Arc<dyn PlanSource>,
+    pub access: Arc<PlanAccess>,
+}
+
+/// The routes one instance serves: content, reviews and plan reviews, behind `access`'s auth
+/// layer and the outer `bounds` layer.
 pub fn router(
     service: Arc<Service>,
     store: Arc<ReviewStore>,
     access: AccessMode,
-    plans: Option<Arc<dyn PlanSource>>,
+    plans: PlanRoutes,
     bounds: &Bounds,
 ) -> axum::Router {
     let prefix = service.cache.config().prefix().to_owned();
-    let state = AppState::new(service.clone(), Arc::new(access.clone()))
-        .with_reviews(store.clone())
-        .local_if(!access.auth_required());
+    let state =
+        AppState::new(service.clone(), Arc::new(access.clone())).with_reviews(store.clone());
     let reviews = ReviewState::new(service.clone(), store.clone(), access.clone());
-    let plans = plan_routes(service, store, plans);
+    let plans = PlanReviewState {
+        service,
+        store,
+        plans: plans.source,
+        access: plans.access,
+    }
+    .router();
     let app = http::router(state).merge(reviews.router()).merge(plans);
     bounds.wrap(access.protect(&prefix, app))
-}
-
-/// Plan review routes, or none without a plan source.
-fn plan_routes(
-    service: Arc<Service>,
-    store: Arc<ReviewStore>,
-    plans: Option<Arc<dyn PlanSource>>,
-) -> axum::Router {
-    plans.map_or_else(axum::Router::new, |plans| {
-        PlanReviewState {
-            service,
-            store,
-            plans,
-        }
-        .router()
-    })
 }
 
 /// `--public-base` when given, else the bound address. A wildcard or non-loopback bind has no
@@ -276,6 +350,24 @@ fn resolve_public_base(configured: Option<Url>, addr: SocketAddr) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_store_warning_names_each_unreadable_store() {
+        assert_eq!(plan_store_warning(None, None), None);
+        let one = plan_store_warning(Some("permissions violation".into()), None).unwrap();
+        assert!(
+            one.contains("harnx_plans (permissions violation) NATS store:"),
+            "{one}"
+        );
+        let both =
+            plan_store_warning(Some("timed out".into()), Some("no responders".into())).unwrap();
+        assert!(
+            both.contains(
+                "harnx_plans (timed out) and harnx_attachments (no responders) NATS stores"
+            ),
+            "{both}"
+        );
+    }
 
     #[test]
     fn public_base_defaults_to_a_loopback_bind_only() {

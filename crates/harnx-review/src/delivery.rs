@@ -38,8 +38,8 @@ pub struct Delivery {
     /// the instance that stored them may be a local port that has since closed, or another
     /// deployment.
     url_base: url::Url,
-    /// Local mode's plan store, read to tell a plan comment's reader that its item changed
-    /// since the comment was made. `None` in OAuth mode, which has no plan reviews.
+    /// The plan store, read to tell a plan comment's reader that its item changed since the
+    /// comment was made. Only delivery tests run without one.
     plans: Option<Arc<dyn PlanSource>>,
     fence: fence::Fence,
 }
@@ -75,13 +75,13 @@ impl Delivery {
         client: async_nats::Client,
         replicas: usize,
         url_base: url::Url,
-        plans: Option<Arc<dyn PlanSource>>,
+        plans: Arc<dyn PlanSource>,
     ) -> Self {
         let outbox = outbox::Sessions {
             registrations,
             sessions: SessionDelivery::new(client, replicas),
         };
-        Self::with_outbox(Box::new(outbox), url_base, plans)
+        Self::with_outbox(Box::new(outbox), url_base, Some(plans))
     }
 
     fn with_outbox(

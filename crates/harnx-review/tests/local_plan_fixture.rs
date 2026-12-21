@@ -254,9 +254,10 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
             token_file: Some(token_file),
             probe_timeout: Duration::from_secs(10),
         },
+        attachments: Default::default(),
     };
 
-    let (runtime, review_listener) = Runtime::start(settings).await?;
+    let (runtime, listeners) = Runtime::start(settings).await?;
     anyhow::ensure!(
         matches!(
             runtime.access.local().expect("local mode").settled().await,
@@ -265,9 +266,15 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         "local identity probe did not settle Ready"
     );
 
-    let review_app = runtime.router();
+    let servers = runtime.servers(listeners);
     let review_server = tokio::spawn(async move {
-        let _ = axum::serve(review_listener, review_app).await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for server in servers {
+            tasks.spawn(async move {
+                let _ = axum::serve(server.listener, server.router).await;
+            });
+        }
+        tasks.join_all().await;
     });
 
     let js = async_nats::jetstream::new(runtime.nats.clone());
@@ -282,7 +289,7 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         retention: Duration::from_secs(30 * 86400),
         access: runtime.access.clone(),
         session_cluster: None,
-        plans: Some(runtime.plans.clone()),
+        plans: runtime.plans.clone(),
     })
     .await?;
 

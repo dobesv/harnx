@@ -2,10 +2,10 @@
 
 //! Read-only access to plan content for plan reviews.
 //!
-//! [`PlanSource`] is the seam plan reviews read through. Local mode uses
+//! [`PlanSource`] is the seam plan reviews read through. Both modes use
 //! [`NatsPlanSource`], which reads the `harnx_plans` KV bucket and the
-//! attachments object store. A git-backed source for hosted reviews is tracked
-//! separately (#3518) and would implement the same trait.
+//! attachments object store. A git-backed source is tracked separately (#3518)
+//! and would implement the same trait.
 //!
 //! Items are returned as their stored records (YAML front matter plus body),
 //! each with its own KV revision, so editing a task changes only that task's

@@ -35,8 +35,8 @@ pub(super) enum Current {
 }
 
 /// The current revision of each plan item the submitted comments anchor to. An item that
-/// can't be read is [`Current::Unknown`], so its comments say the check failed. Hosted mode
-/// has no plan store, so nothing is looked up.
+/// can't be read is [`Current::Unknown`], so its comments say the check failed. Without a plan
+/// store (some delivery tests) nothing is looked up.
 pub(super) async fn current_revisions(
     plans: Option<&dyn PlanSource>,
     committed: &ReviewVersion,

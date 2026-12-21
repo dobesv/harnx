@@ -24,7 +24,7 @@ use harnx_review::{
     listener::Bounds,
     local::{Identity, LocalAccess},
     reviews::{ReviewPolicy, ReviewStore},
-    runtime::{self, ModeSettings, Runtime, RuntimeSettings},
+    runtime::{self, Listeners, ModeSettings, Runtime, RuntimeSettings},
     Service,
 };
 use serde_json::{json, Value};
@@ -35,7 +35,11 @@ const COMPARE: &str = "/api/compare?owner=owner&repo=repo&base=main&head=feature
 struct Local {
     runtime: Arc<Runtime>,
     app: Router,
-    _listener: tokio::net::TcpListener,
+    /// The attachment listener's routes.
+    attachments: Router,
+    /// Sent as `X-Review-Token` on every request once a plan test links a plan.
+    plan_token: std::sync::Mutex<Option<String>>,
+    _listeners: Listeners,
 }
 
 impl Local {
@@ -53,12 +57,17 @@ impl Local {
             .unwrap()
     }
     async fn from_settings(settings: RuntimeSettings) -> anyhow::Result<Self> {
-        let (runtime, listener) = Runtime::start(settings).await?;
+        let (runtime, listeners) = Runtime::start(settings).await?;
         let app = runtime.router();
+        let attachments = runtime
+            .attachment_router()
+            .expect("local mode serves attachments");
         Ok(Self {
             runtime,
             app,
-            _listener: listener,
+            attachments,
+            plan_token: Default::default(),
+            _listeners: listeners,
         })
     }
     async fn try_start(f: &AuthFixture, cache_root: PathBuf) -> anyhow::Result<Self> {
@@ -83,6 +92,9 @@ impl Local {
     fn read_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, self.host().parse().unwrap());
+        if let Some(token) = self.plan_token.lock().unwrap().as_deref() {
+            headers.insert("x-review-token", token.parse().unwrap());
+        }
         headers
     }
     fn write_headers(&self) -> HeaderMap {
@@ -173,16 +185,37 @@ fn settings(
             token_file,
             probe_timeout,
         },
+        attachments: Default::default(),
     }
 }
 
 /// The router an OAuth replica serves over `store`.
 async fn hosted_router(f: &AuthFixture, store: Arc<ReviewStore>) -> Router {
+    hosted_router_with(f, store, Default::default()).await
+}
+
+/// [`hosted_router`] with these plan attachment settings.
+async fn hosted_router_with(
+    f: &AuthFixture,
+    store: Arc<ReviewStore>,
+    plan_access: Arc<harnx_review::reviews::api::plan::PlanAccess>,
+) -> Router {
     let mut config = f.git.config("hosted");
     config.public_base = f.base.clone();
     let service = Service::new(config, f.github().await).await.unwrap();
     let access = AccessMode::OAuth(f.auth().await);
-    runtime::router(service, store, access, None, &Bounds::default())
+    let js = async_nats::jetstream::new(async_nats::connect(f.nats_url()).await.unwrap());
+    let plans = Arc::new(harnx_review::plan_source::NatsPlanSource::new(js));
+    runtime::router(
+        service,
+        store,
+        access,
+        runtime::PlanRoutes {
+            source: plans,
+            access: plan_access,
+        },
+        &Bounds::default(),
+    )
 }
 
 fn token_file(f: &AuthFixture) -> Option<PathBuf> {
@@ -451,9 +484,11 @@ async fn instances_share_reviews_and_rebase_urls_to_the_current_port() {
     let Local {
         runtime,
         app,
-        _listener: a_listener,
+        attachments,
+        _listeners: a_listeners,
+        ..
     } = a;
-    drop(app);
+    drop((app, attachments));
     drop(runtime);
     drop(b);
 
@@ -468,7 +503,7 @@ async fn instances_share_reviews_and_rebase_urls_to_the_current_port() {
     let anchor = doc["comments"][0]["anchor"]["url"].as_str().unwrap();
     assert!(anchor.starts_with(&c.base()), "{anchor}");
     assert!(!anchor.starts_with(&a_base));
-    drop(a_listener);
+    drop(a_listeners);
 
     let (status, reopened) = c.get(COMPARE).await;
     assert_eq!(status, StatusCode::OK);

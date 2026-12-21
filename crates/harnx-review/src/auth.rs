@@ -30,6 +30,7 @@ mod flow;
 mod oauth;
 mod routes;
 mod secrets;
+pub(crate) use secrets::{constant_eq, random_secret};
 mod security;
 mod session;
 mod storage;

@@ -58,6 +58,14 @@ export interface RequestScope {
   signal?: AbortSignal;
 }
 
+/** What one request sends besides its body: CSRF for writes, and a plan's review token. */
+type SendScope = Partial<RequestScope> & { reviewToken?: string | null };
+
+/** `scope` plus the plan review token `target` carries, if it's a plan. */
+function targetScope(target: ReviewTarget, scope?: Partial<RequestScope>): SendScope {
+  return target.kind === 'plan' ? { ...scope, reviewToken: target.token } : { ...scope };
+}
+
 /**
  * A fresh key for one comment or reply draft. The server answers a repeat of the same key from
  * the same actor with the original result, so a retry after a lost response can't post twice.
@@ -489,7 +497,7 @@ export class ReviewApiClient {
   }
 
   async getReview(target: ReviewTarget, signal?: AbortSignal): Promise<ReviewVersion> {
-    return this.requestJson('GET', this.reviewUrl(target), undefined, { signal });
+    return this.requestJson('GET', this.reviewUrl(target), undefined, targetScope(target, { signal }));
   }
 
   async createComment(
@@ -516,7 +524,7 @@ export class ReviewApiClient {
         },
         lines: payload.lines,
       },
-      scope,
+      targetScope(target, scope),
       idempotencyKey,
     );
   }
@@ -535,7 +543,7 @@ export class ReviewApiClient {
       'PATCH',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}`),
       payload,
-      scope,
+      targetScope(target, scope),
     );
   }
 
@@ -552,7 +560,7 @@ export class ReviewApiClient {
       'DELETE',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}`),
       payload,
-      scope,
+      targetScope(target, scope),
     );
   }
 
@@ -571,7 +579,7 @@ export class ReviewApiClient {
       'POST',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}/replies`),
       payload,
-      scope,
+      targetScope(target, scope),
       idempotencyKey,
     );
   }
@@ -590,7 +598,7 @@ export class ReviewApiClient {
       'PUT',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}/completed`),
       payload,
-      scope,
+      targetScope(target, scope),
     );
   }
 
@@ -603,7 +611,7 @@ export class ReviewApiClient {
     },
     scope: RequestScope,
   ): Promise<ReviewVersion> {
-    return this.requestJson('POST', this.reviewUrl(target, '/submit'), payload, scope);
+    return this.requestJson('POST', this.reviewUrl(target, '/submit'), payload, targetScope(target, scope));
   }
 
   async getViewed(
@@ -615,7 +623,7 @@ export class ReviewApiClient {
       'GET',
       this.reviewUrl(target, '/viewed', { generation }),
       undefined,
-      { signal },
+      targetScope(target, { signal }),
     );
   }
 
@@ -628,25 +636,27 @@ export class ReviewApiClient {
     },
     scope: RequestScope,
   ): Promise<ViewedVersion> {
-    return this.requestJson('PUT', this.reviewUrl(target, '/viewed'), payload, scope);
+    return this.requestJson('PUT', this.reviewUrl(target, '/viewed'), payload, targetScope(target, scope));
   }
 
   eventsUrl(target: ReviewTarget, generation: string): string {
     return this.reviewUrl(target, '/events', { generation });
   }
 
-  planAttachmentUrl(planUrl: string, mediaUrl: string): string {
-    const url = new URL(`${this.planApiBase(planUrl)}/attachment`);
-    url.searchParams.set('url', mediaUrl);
-    return url.toString();
-  }
-
-  async getPlanReview(planUrl: string, signal?: AbortSignal): Promise<PlanReviewView> {
-    return this.requestJson('GET', this.planApiBase(planUrl), undefined, { signal });
+  async getPlanReview(
+    planUrl: string,
+    token: string | null,
+    signal?: AbortSignal,
+  ): Promise<PlanReviewView> {
+    return this.requestJson('GET', this.planApiBase(planUrl), undefined, {
+      signal,
+      reviewToken: token,
+    });
   }
 
   async createPlanComment(
     planUrl: string,
+    token: string | null,
     payload: {
       generation: string;
       body: string;
@@ -678,7 +688,7 @@ export class ReviewApiClient {
       'POST',
       `${this.planApiBase(planUrl)}/comments`,
       bodyPayload,
-      scope,
+      { ...scope, reviewToken: token },
       idempotencyKey,
     );
   }
@@ -724,7 +734,7 @@ export class ReviewApiClient {
     method: string,
     url: string,
     body?: unknown,
-    scope?: Partial<RequestScope>,
+    scope?: SendScope,
     idempotencyKey?: string,
   ): Promise<T> {
     const response = await this.send(method, url, body, scope, idempotencyKey);
@@ -738,12 +748,15 @@ export class ReviewApiClient {
     method: string,
     url: string,
     body?: unknown,
-    scope?: Partial<RequestScope>,
+    scope?: SendScope,
     idempotencyKey?: string,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
     };
+    if (scope?.reviewToken) {
+      headers['X-Review-Token'] = scope.reviewToken;
+    }
     if (method !== 'GET' && method !== 'HEAD') {
       if (scope?.csrfToken) {
         headers['X-CSRF-Token'] = scope.csrfToken;

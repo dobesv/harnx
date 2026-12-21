@@ -136,7 +136,7 @@ pub(super) fn all() -> Vec<ToolSpec> {
             "Create a review link for a harnx plan (its index, tasks, notes and linked attachments) and register this session. \
              When the user submits the review, its comments arrive in this session as a new message. \
              Returns the URL to give the user plus the plan_url and generation that reply and resolve take. \
-             Available only when harnx-review runs in local mode.",
+             The URL carries the review's access token: give it only to the people who should review the plan.",
             json!({
                 "type": "object",
                 "properties": {

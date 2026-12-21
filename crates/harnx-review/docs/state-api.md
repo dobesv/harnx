@@ -233,6 +233,8 @@ redundant browser GETs, not watch churn. Authorization remains uncached and inde
 rechecked; matching tuples do not extend grants or change the 30-second bound. Stream limits
 bound resources per replica, not aggregate GitHub quota across replicas/tabs.
 
+<a id="machine-operations"></a>
+
 ## Agent feedback
 
 Agents don't use HTTP. The `reviews` tools (`reviews_feedback`, `reviews_reply`,
@@ -259,7 +261,7 @@ type SubmittedReview = {
 
 Feedback is only read for a review that exists: `reviews_feedback` answers
 `session_not_linked` when the calling session didn't link the target or its document has
-expired, and the local plan feedback route answers `404 plan_review_missing`. A returned
+expired, and the plan feedback route answers the uniform 404 `not_found`. A returned
 projection therefore always has `review_exists: true`. Reads don't create reviews. Comment ordering is deterministic by reviewer/normalized selection, not
 necessarily browser save order. Reply/resolve require a currently submitted comment and
 check that predicate in the same CAS. Draft ids return `comment_not_submitted`.
@@ -267,9 +269,10 @@ Success never returns a shared document containing other reviewers' unsubmitted 
 
 ### Feedback pagination
 
-Local-only GET `api/plans/{encoded_plan_url}/feedback` shares the submitted-feedback
-reader with `reviews_feedback`. The plan route uses existing local
-host/origin checks and the local token owner's identity; hosted mode never mounts it.
+GET `api/plans/{encoded_plan_url}/feedback` shares the submitted-feedback reader with
+`reviews_feedback`. Both modes mount it behind the same checks as the plan view: the mode's
+browser checks (local host/origin and token owner, or an OAuth session) plus the plan's
+review token.
 Native tools require a current linked session, generation and session incarnation.
 Feedback reads use stored review state without preparing a Git cache, resolving moving refs
 or loading current plan items. A cold replica can serve pinned pages while its clone is still
@@ -310,7 +313,7 @@ Continue with the **same target, generation, revision and comment_id**, passing 
 `next_byte_offset` as `byte_offset`. Nonzero offsets without generation and revision are
 400 `invalid_request`. Generation/revision mismatch returns 409 `feedback_changed`
 with no feedback text: discard collected pages and restart without revision or byte_offset.
-Native tools and local plan HTTP reads can also reject an expired or replaced link before reading feedback. Re-link
+Native tools and plan HTTP reads can also reject an expired or replaced link before reading feedback. Re-link
 an expired review and use its new generation; never combine pages across these errors.
 No history is retained, and `revision` is the review document's raw KV revision rather than
 a submitted-only version: any KV write to the document—including another reviewer's private
@@ -324,20 +327,30 @@ are rejected.
 Malformed or oversized responses remain errors, never false no-feedback. Callers must treat
 non-JSON/error responses as errors.
 
+<a id="plan-reviews-local-mode-only"></a>
 
-## Plan reviews (local mode only)
+## Plan reviews
 
-harnx-review in local mode (no `--auth-config`) also reviews harnx plans (`cid:plan:<agent>/<session>/<slug>`).
-Only local mode mounts these routes (`Runtime::router` passes a plan source to
-`runtime::router` there). Hosted routers don't, but the hosted auth layer still runs first:
-an unauthenticated `/api/plans/...` request gets `401 authentication_required`, and a
-signed-in one gets 404 from the asset fallback. The page route `GET /plans/{plan}` is outside
-`/api/`, so the auth layer doesn't gate it and the asset fallback answers 404 whether or not
-the caller is signed in. Other methods are rejected with 405 or an auth/CSRF error before
-routing. A plan is served only after its review document exists (linked through
-`reviews_link_plan`), and an attachment only when a `cid:media:` link in the plan's index, tasks
-or notes names it. Plan reviews have no viewed state and no `events` stream: reload after each
-mutation and offer an explicit Refresh.
+harnx-review reviews harnx plans (`cid:plan:<agent>/<session>/<slug>`) in both modes.
+`reviews_link_plan` opens the review document and returns the only link that grants access:
+`<public base>plans/{plan}?token=<token>`. The token is random, stored on the review
+document, and stays the same for that document's generation; when the review expires and a
+new generation starts, old links stop working. It never appears in the review document's
+`url`, `page_url`, API responses, feedback output or delivery messages.
+
+- `GET /plans/{plan}` always serves the content-free SPA shell, whatever the token or session,
+  so a signed-out reviewer can follow a link, sign in with GitHub and come back to the same
+  URL (path and `?token=` survive `return_to`).
+- Every `/api/plans/...` request runs the mode's auth layer first (OAuth: a signed-in session,
+  plus Origin and `X-CSRF-Token` on writes; local: the `Host`/`Origin` guard and CSRF on
+  writes), then checks the token, which the client sends in an `X-Review-Token` header. An
+  unlinked plan, a document without a token and a missing or wrong token all answer the same
+  404 `not_found`. A write also needs `generation` to match the document the token opened,
+  else the same 404.
+- Comments are attributed to the signed-in GitHub user (OAuth) or the PAT owner (local).
+
+Plan reviews have no viewed state and no `events` stream: reload after each mutation and
+offer an explicit Refresh.
 
 `{plan}` is the canonical plan index URL encoded once with `encodeURIComponent`. The agent
 segment's `%2F` becomes `%252F`:
@@ -355,7 +368,6 @@ anything else is 400.
 | --- | --- | --- | --- |
 | GET | `/api/plans/{plan}` | | Plan review view, below |
 | GET | `/api/plans/{plan}/feedback` | | Submitted feedback (or `FeedbackPage`), see [Feedback pagination](#feedback-pagination) |
-| GET | `/api/plans/{plan}/attachment?url=<cid:media URL>` | | Attachment preview bytes |
 | POST | `/api/plans/{plan}/comments` | `CreatePlanComment` | Optional `Idempotency-Key` |
 | PATCH | `/api/plans/{plan}/comments/{comment_id}` | `{generation, content_version, body}` | Same as commit reviews |
 | DELETE | `/api/plans/{plan}/comments/{comment_id}` | `{generation, content_version}` | |
@@ -363,7 +375,7 @@ anything else is 400.
 | PUT | `/api/plans/{plan}/comments/{comment_id}/completed` | `{generation, version, completed}` | |
 | POST | `/api/plans/{plan}/submit` | `{generation, expected_revision, selected: [{id, content_version}]}` | |
 
-Writes need the same `Host`, `Origin` and `X-CSRF-Token` checks as other local writes. Every
+Writes pass the mode's write checks and the token check above. Every
 mutation answers with the review version (`{revision, review}`), the same shape as
 `/api/reviews/...`; the stored `generation`, `revision` and `content_version`/`version` rules
 are unchanged. POST `/comments` also returns `comment_id`, the id of the comment it created,
@@ -382,12 +394,13 @@ Read view:
   "plan_url": "cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling",
   "page_url": "http://127.0.0.1:4317/plans/cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fplan-review-tooling",
   "max_attachment_bytes": 8388608,
+  "attachments_enabled": true,
   "review": {"revision": 4, "review": {"target": {"kind": "plan", "plan_url": "..."}, "generation": "...", "comments": []}},
   "items": [
     {"url": "cid:plan:.../tasks/t1", "kind": "task", "title": "Build the thing", "content": "---\nid: t1\n...\n---\nBody\n", "revision": 12}
   ],
   "attachments": [
-    {"url": "cid:media:.../<sha256>", "mime_type": "text/html", "size": 4211, "referenced_by": ["cid:plan:.../tasks/t1"], "preview": "html", "eligible": true}
+    {"url": "cid:media:.../<sha256>", "mime_type": "text/html", "size": 4211, "referenced_by": ["cid:plan:.../tasks/t1"], "preview": "html", "eligible": true, "href": "https://files.example/plans/cid%3Aplan%3A.../<credential>/media/pantheon%2Fdaedalus/ayLHiQ/<sha256>"}
   ],
   "stale_comments": {"<comment id>": {"current_revision": 13}}
 }
@@ -396,15 +409,58 @@ Read view:
 - `items` lists the index first, then tasks, then notes. `content` is the stored record (front
   matter plus Markdown body); comment line numbers are 1-based over it. Render the body with
   the front matter stripped.
-- `attachments[].preview` is `html` (eligible HTML attachment opened directly in a new tab via `/attachment`), `image` (`<img>`, JPEG/PNG/GIF/WebP
-  only, no SVG) or `none` (metadata only). `eligible` says whether the preview route serves the
-  bytes; otherwise `reason` is `missing` (object gone), `unavailable` (the attachments store
+- `attachments[].preview` is `html` (opened in a new tab at `href`), `image` (`<img src=href>`,
+  JPEG/PNG/GIF/WebP only, no SVG) or `none` (metadata only). `eligible` says whether the
+  attachment listener serves the bytes; otherwise `reason` is `missing` (object gone), `unavailable` (the attachments store
   couldn't be read; retry later), `too_large` (over `max_attachment_bytes`, 8 MiB) or
   `no_preview`. `mime_type` and `size` are `null` when the object is missing or unavailable.
+- `href` is set only for eligible attachments when attachments are enabled; use it as given.
+  `attachments_enabled` is false only in OAuth mode without `--attachment-base`; show
+  "Attachments aren't configured on this review server" instead of a preview then.
 - `stale_comments` names comments whose item revision differs from the current one
   (`current_revision` is the new revision) or whose item or attachment is no longer in the plan
   (`current_revision: null`). Their stored quote stays as written; show it with an "item
   changed since comment" flag and never re-anchor.
+
+### Attachment origin
+
+Attachments are never served by the review listener. A second listener with its own origin
+serves them, so a mockup's scripts can't reach the review cookie, CSRF token or API:
+
+- local mode binds the review IP on another random port and answers only to that exact `Host`
+  (anything else gets 403 `host_rejected`);
+- OAuth mode binds `--attachment-addr` (`HARNX_REVIEW_ATTACHMENT_ADDR`, default
+  `127.0.0.1:8087`) for `--attachment-base` (`HARNX_REVIEW_ATTACHMENT_BASE`). The base must use
+  a host other than the public base's (another port isn't enough: cookies ignore ports) and
+  HTTPS unless loopback; it may have a path prefix. Without `--attachment-base` the server
+  starts with the warning `plan attachments are disabled: set --attachment-base to a host other
+  than the public base` and binds no attachment listener.
+
+URLs are `<attachment base>plans/{plan}/<credential>/media/<agent>/<session>/<sha256>`, where
+`<credential>` is `base64url(sha256("harnx-review-attachments:" + token))`: one value per review
+generation that never reveals the token. The credential is a path prefix, so an HTML attachment
+can load a sibling attachment from the same agent session with a relative URL (`./<sha256>`).
+Anyone holding one attachment URL can fetch every attachment the plan references, without
+GitHub sign-in, until the review generation expires; it grants nothing else. The holder can be
+the attachment itself: an HTML attachment's scripts can read their own URL and send it
+anywhere, so opening agent-written HTML hands that plan's attachments to whatever the HTML
+talks to. It still can't reach the review API, the cookie or other plans. There's no revoke
+command: purging the review document from `harnx_review_documents` (or letting it expire) ends
+the generation, and the next link mints a new token and credential.
+
+Only `GET` and `HEAD` are served (other methods 405; unknown paths 404). `healthz` under
+the attachment base path answers `200 ok` for load balancer health checks; it reads nothing
+from NATS. In order: an unlinked
+plan, wrong or stale credential, malformed or non-media CID, a CID the current plan doesn't
+reference, a missing object and a plan that no longer exists all answer the same 404
+`not_found`; an unreadable store or a failed byte read 503 `attachment_unavailable`; an object over
+`max_attachment_bytes` 413; a type without a preview 415. HTML gets `Content-Security-Policy:
+sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'none'` (scripts run in an
+opaque origin, without `localStorage` or cookies); raster images get `default-src 'none';
+img-src 'self'; style-src 'unsafe-inline'; sandbox`. Every response carries `Referrer-Policy:
+no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Cache-Control:
+private, no-store`, and never `Set-Cookie` or CORS headers. With attachments enabled, the plan
+page's CSP adds exactly the attachment origin to `img-src`.
 
 Comment anchors are stored as `anchor.plan`:
 
@@ -423,32 +479,14 @@ fields rejected):
   from the plan (400 otherwise). Omitting `lines` on an item makes a whole-item comment.
 - Items of another plan, or malformed URLs, are 400.
 
-Attachment serving: 404 `attachment_not_referenced` when the plan doesn't link the URL, 404
-`attachment_missing` when the object is gone, 503 `attachment_unavailable` when its metadata
-can't be read right now, 413 over 8 MiB and 415 `attachment_no_preview`
-for other types. Both HTML and raster images are served with `Content-Disposition: inline`,
-`Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`:
-
-- HTML (`text/html`): returns the original attachment bytes and MIME type without an injected
-  `Content-Security-Policy` header and with `X-Frame-Options: DENY`. Because HTML opens directly on
-  the review origin without CSP or sandboxing, any script in an opened HTML attachment (including
-  agent-produced HTML) executes with the logged-in user's same-origin read and write authority
-  (including access to `/api/auth/session` CSRF tokens and local service-token mutations);
-  `rel="noopener noreferrer"` and `X-Frame-Options: DENY` do not isolate the serving origin.
-- Images (`image/jpeg`, `image/png`, `image/gif`, `image/webp`): served with the `harnx-serve`
-  `cid.rs` preview CSP plus `frame-ancestors 'self'`
-  (`default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'`)
-  and `X-Frame-Options: SAMEORIGIN`.
-
-Image previews are the only local responses sent with `X-Frame-Options: SAMEORIGIN`; every other
-response (including HTML attachments and refusals) keeps `DENY`.
-
 Errors use the usual body (`{"error": "<code>", "message": "..."}`). Besides the codes above:
-404 `plan_review_missing` (plan not linked), 404 `plan_not_found` (linked but gone from the
+404 `not_found` (plan not linked, or a missing or wrong token; one answer for all three so a
+caller can't tell which), 404 `plan_not_found` (linked, token valid, but gone from the
 store), 503 `plan_store_unavailable` (plans KV missing; diff review keeps working) and 503
 `plan_store_error`. A missing attachments object store or a failed or timed-out attachment
 lookup doesn't fail the plan: those attachments are listed with `reason: "unavailable"` and
-their preview answers 503 `attachment_unavailable`.
+the attachment listener answers 503 `attachment_unavailable` for them, as it does when the
+bytes themselves can't be read.
 
 ## Limits and retention
 

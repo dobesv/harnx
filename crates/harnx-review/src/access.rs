@@ -141,6 +141,11 @@ impl AccessControl for AccessMode {
             None => BrowserAccess::Checked(grant.repository.id),
         })
     }
+
+    fn auth_required(&self) -> bool {
+        // The inherent method: resolution prefers it over this trait method.
+        AccessMode::auth_required(self)
+    }
 }
 
 struct Paths {

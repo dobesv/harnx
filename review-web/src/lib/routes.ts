@@ -18,7 +18,7 @@ export interface CompareRouteParams {
 export type AppRoute =
   | { kind: 'home' }
   | { kind: 'compare'; params: CompareRouteParams }
-  | { kind: 'plan'; planUrl: string }
+  | { kind: 'plan'; planUrl: string; token: string | null }
   | { kind: 'invalid'; message: string };
 
 export function basePathname(publicBase: string): string {
@@ -88,7 +88,9 @@ export function parseCompareRoute(
         message: `Invalid plan URL: ${decoded}`,
       };
     }
-    return { kind: 'plan', planUrl: decoded };
+    // The token in the plan link opens this one plan; the API wants it back on every call.
+    const token = new URLSearchParams(search).get('token') || null;
+    return { kind: 'plan', planUrl: decoded, token };
   }
 
   if (parts.length < 4 || parts[2] !== 'compare') {

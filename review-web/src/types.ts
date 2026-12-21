@@ -97,6 +97,8 @@ export type ReviewTarget =
   | {
       kind: 'plan';
       plan_url: string;
+      /** Browser only: the `?token=` from the plan link, sent back as `X-Review-Token`. */
+      token?: string | null;
     };
 
 export interface Comparison {
@@ -280,6 +282,8 @@ export interface AttachmentView {
   preview: AttachmentPreviewKind;
   eligible: boolean;
   reason?: AttachmentRefusalReason;
+  /** Where to load the attachment from: its own origin. Null when it can't be shown. */
+  href: string | null;
 }
 
 export interface StaleComment {
@@ -290,6 +294,8 @@ export interface PlanReviewView {
   plan_url: string;
   page_url: string;
   max_attachment_bytes: number;
+  /** False when the server has no attachment origin configured. */
+  attachments_enabled: boolean;
   review: ReviewVersion;
   items: PlanItemView[];
   attachments: AttachmentView[];
