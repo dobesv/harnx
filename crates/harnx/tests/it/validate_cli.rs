@@ -497,3 +497,170 @@ fn validate_package_through_a_link_uses_the_links_name() {
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
 }
+
+fn write_agent_spec_package(package: &Path) {
+    write(
+        package,
+        "agents/helper.md",
+        r#"---
+role: subagent
+model: /openai:primary
+model_fallbacks: [/openai:second, /openai:third]
+use_tools: [mock_read, worker_session_handoff]
+variables:
+  - name: audience
+    description: Who the prompt addresses.
+    default: reader
+---
+Hello {{ audience }}.
+{% if tools | selectattr('name', 'equalto', 'mock_read') | list | length %}Read the source.{% else %}Ask for the source.{% endif %}
+"#,
+    );
+    write(package, "agents/worker.md", AGENT);
+    write(
+        package,
+        "agent_tests/fixtures/tools.yaml",
+        "
+- {name: mock_read, description: Read the source, parameters: {}}
+- {name: mock_write, description: Write the source, parameters: {}}
+",
+    );
+}
+
+#[test]
+fn validate_package_agent_cases_select_tools_and_render_each_case() {
+    let home = tempfile::tempdir().unwrap();
+    let package = home.path().join("mypkg");
+    write_agent_spec_package(&package);
+    write(
+        &package,
+        "agent_tests/helper.yaml",
+        "
+agent: helper
+cases:
+  - name: tool available
+    variables: {audience: researcher}
+    tool_inventory: fixtures/tools.yaml
+    expect:
+      role: subagent
+      compaction_agent: null
+      model_chain: ['openai:primary', 'openai:second', 'openai:third']
+      tools_include: [mock_read, worker_session_handoff]
+      tools_exclude: [mock_write, mypkg__worker_session_handoff]
+      prompt_contains: [Hello researcher., Read the source.]
+      prompt_excludes: [Ask for the source.]
+  - name: tool absent
+    expect:
+      tools_exclude: [mock_read]
+      prompt_contains: [Hello reader., Ask for the source.]
+      prompt_excludes: [Read the source.]
+",
+    );
+    let args = [
+        "--package",
+        package.to_str().unwrap(),
+        "--tools",
+        "skip",
+        "--ignore-tool",
+        "mock_*",
+    ];
+    let json = validate_json(home.path(), &args, 0);
+    assert_eq!(json["summary"]["agent_test_cases"], 2, "{json}");
+    let text = validate(home.path(), &args);
+    assert_eq!(text.status.code(), Some(0), "{}", describe(&text));
+    assert!(
+        stdout(&text).contains("2 agent test cases"),
+        "{}",
+        describe(&text)
+    );
+    assert!(!home.path().join("data/nats").exists());
+}
+
+#[test]
+fn validate_bad_agent_expectations_name_the_fixture_case_agent_and_assertion() {
+    let home = tempfile::tempdir().unwrap();
+    let package = home.path().join("mypkg");
+    write_agent_spec_package(&package);
+    write(
+        &package,
+        "agent_tests/helper.yaml",
+        "
+agent: helper
+cases:
+  - name: wrong expectations
+    tool_inventory: fixtures/tools.yaml
+    expect:
+      role: assistant
+      compaction_agent: compact
+      model_chain: ['openai:primary', 'openai:third', 'openai:second']
+      tools_include: [mock_write]
+      tools_exclude: [mock_read]
+      prompt_contains: [Ask for the source.]
+      prompt_excludes: [Read the source.]
+  - name: missing inventory
+    tool_inventory: fixtures/missing.yaml
+    expect: {}
+",
+    );
+    let args = [
+        "--package",
+        package.to_str().unwrap(),
+        "--tools",
+        "skip",
+        "--ignore-tool",
+        "mock_*",
+    ];
+    let json = validate_json(home.path(), &args, 1);
+    let findings = json["findings"].as_array().unwrap();
+    let failures: Vec<_> = findings
+        .iter()
+        .filter(|item| item["code"] == "agent-test")
+        .collect();
+    let assertions = [
+        "role",
+        "compaction_agent",
+        "model_chain",
+        "tools_include",
+        "tools_exclude",
+        "prompt_contains",
+        "prompt_excludes",
+        "tool_inventory",
+    ];
+    assert_eq!(failures.len(), assertions.len(), "{json}");
+    for (failure, assertion) in failures.into_iter().zip(assertions) {
+        assert_eq!(failure["file"], "agent_tests/helper.yaml", "{failure}");
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains("agent 'mypkg/helper'"), "{failure}");
+        assert!(message.contains(assertion), "{failure}");
+    }
+
+    let text = validate(home.path(), &args);
+    assert_eq!(text.status.code(), Some(1), "{}", describe(&text));
+    let output = stdout(&text);
+    assert!(output.contains(
+        "error[agent-test]: agent_tests/helper.yaml: case \"wrong expectations\", agent 'mypkg/helper': model_chain"
+    ), "{output}");
+    assert!(output.contains("case \"missing inventory\""), "{output}");
+}
+
+#[test]
+fn validate_shipped_pantheon_agent_cases() {
+    let home = tempfile::tempdir().unwrap();
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/pantheon");
+    if !package.is_dir() {
+        // Published crates omit the workspace packages.
+        return;
+    }
+    let json = validate_json(
+        home.path(),
+        &["--package", package.to_str().unwrap(), "--tools", "skip"],
+        0,
+    );
+    // The package owns the inventory. Guard against silently skipping its suites.
+    assert!(
+        json["summary"]["agent_test_cases"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{json}"
+    );
+}

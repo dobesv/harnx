@@ -6,12 +6,21 @@
 //! use these helpers—never ad-hoc string matching on `"harnx:budget_exceeded"`.
 //!
 //! Worker deadlines persist scoped timeout details in the existing Cancel requester label.
-//! Budget and repetition stops use Error entries. All three share this recognizer.
+//! Budget, repetition and compaction-limit stops use Error entries. `parse_worker_terminal`
+//! (in `worker_terminal`) is the one place that classifies all of them; the compaction-limit
+//! marker has its own parser in `compaction_limit`.
 
+mod compaction_limit;
 mod public_progress;
 mod timeout;
+mod worker_terminal;
+pub(crate) use compaction_limit::compaction_limit_error;
+pub use compaction_limit::{
+    compaction_limit_terminal_message, parse_compaction_limit_terminal, CompactionLimitTerminal,
+};
 pub use public_progress::{PublicProgress, PUBLIC_REFERENCE_CAP};
 pub use timeout::{parse_timeout_terminal, TimeoutScope, TimeoutTerminal};
+pub use worker_terminal::{parse_worker_terminal, WorkerTerminal};
 
 use harnx_core::{
     api_types::CompletionTokenUsage,
@@ -135,6 +144,7 @@ pub enum TerminationKind {
     Timeout,
     BudgetExceeded,
     Repetition,
+    CompactionLimit,
 }
 
 /// Stable token-usage shape for a synthesized termination result.
@@ -201,6 +211,8 @@ pub struct TerminationInputs<'a> {
     pub budget: Option<u64>,
     /// Required when `kind` is [`TerminationKind::Repetition`].
     pub repetition: Option<harnx_core::loop_guard::RepetitionTerminal>,
+    /// Required when `kind` is [`TerminationKind::CompactionLimit`].
+    pub compaction_limit: Option<CompactionLimitTerminal>,
 }
 
 /// Build the shared human-readable and structured result for a stopped invocation.
@@ -214,16 +226,18 @@ pub fn synthesize_terminated_result(inputs: TerminationInputs<'_>) -> Synthesize
         repetition,
         timeout,
         public_progress,
+        compaction_limit,
     } = inputs;
     let usage = TerminationUsage::from(usage);
     let thinking_excerpt = thinking_excerpt
         .filter(|excerpt| !excerpt.trim().is_empty())
         .map(str::to_owned);
 
+    let plain_usage = format!("Usage: used {} budgeted tokens.", usage.budgeted);
     let (explanation, usage_line) = match kind {
         TerminationKind::Timeout => (
             "The invocation was stopped after reaching its time limit.".to_owned(),
-            format!("Usage: used {} budgeted tokens.", usage.budgeted),
+            plain_usage,
         ),
         TerminationKind::BudgetExceeded => {
             let budget = budget.expect("token budget is required for a budget-exceeded result");
@@ -244,9 +258,13 @@ pub fn synthesize_terminated_result(inputs: TerminationInputs<'_>) -> Synthesize
                 .expect("repetition details are required for a repetition result");
             (
                 format!("The invocation was stopped because {}.", terminal.reason()),
-                format!("Usage: used {} budgeted tokens.", usage.budgeted),
+                plain_usage,
             )
         }
+        TerminationKind::CompactionLimit => (
+            compaction_limit::explanation(compaction_limit.as_ref()),
+            plain_usage,
+        ),
     };
 
     let thinking_section = match thinking_excerpt.as_deref() {
@@ -254,24 +272,14 @@ pub fn synthesize_terminated_result(inputs: TerminationInputs<'_>) -> Synthesize
         None => "No thinking text was captured (the non-streaming path produces none mid-call)."
             .to_owned(),
     };
-    let retry_hint = match timeout.as_ref().map(|t| t.scope) {
-        Some(scope) => scope.retry_hint(session_id),
-        None if kind == TerminationKind::Repetition => format!("Inspect saved public results and change the repeated approach before continuing the same session id `{session_id}` within a live run. Do not retry unchanged."),
-        None => format!("Inspect saved public results before sending revised or narrower instructions to the same session id `{session_id}` within a live run. Do not retry unchanged."),
-    };
+    let retry_hint = retry_hint(
+        kind,
+        timeout.as_ref(),
+        compaction_limit.as_ref(),
+        session_id,
+    );
     let public_progress = public_progress.map(PublicProgress::bounded);
-    let public_section = match &public_progress {
-        Some(progress) if progress.available => format!(
-            "Public progress (partial):\n{}\nReferences: {}",
-            progress
-                .output_excerpt
-                .as_deref()
-                .unwrap_or("No public output excerpt available."),
-            progress.references.join(" ")
-        ),
-        _ => "Public progress unavailable; no public output or artifact references were captured."
-            .to_owned(),
-    };
+    let public_section = public_section(public_progress.as_ref());
     let response = format!(
         "{explanation}\n\n{public_section}\n\n{thinking_section}\n\n{retry_hint}\n\n{usage_line}"
     );
@@ -288,6 +296,39 @@ pub fn synthesize_terminated_result(inputs: TerminationInputs<'_>) -> Synthesize
             public_progress,
             repetition,
         },
+    }
+}
+
+/// The public-progress paragraph of a synthesized result.
+fn public_section(progress: Option<&PublicProgress>) -> String {
+    match progress {
+        Some(progress) if progress.available => format!(
+            "Public progress (partial):\n{}\nReferences: {}",
+            progress
+                .output_excerpt
+                .as_deref()
+                .unwrap_or("No public output excerpt available."),
+            progress.references.join(" ")
+        ),
+        _ => "Public progress unavailable; no public output or artifact references were captured."
+            .to_owned(),
+    }
+}
+
+/// What the caller can do next, by stop reason.
+fn retry_hint(
+    kind: TerminationKind,
+    timeout: Option<&TimeoutTerminal>,
+    compaction_limit: Option<&CompactionLimitTerminal>,
+    session_id: &str,
+) -> String {
+    match timeout.map(|t| t.scope) {
+        Some(scope) => scope.retry_hint(session_id),
+        None if kind == TerminationKind::CompactionLimit => {
+            compaction_limit::retry_hint(compaction_limit, session_id)
+        }
+        None if kind == TerminationKind::Repetition => format!("Inspect saved public results and change the repeated approach before continuing the same session id `{session_id}` within a live run. Do not retry unchanged."),
+        None => format!("Inspect saved public results before sending revised or narrower instructions to the same session id `{session_id}` within a live run. Do not retry unchanged."),
     }
 }
 
@@ -308,56 +349,6 @@ pub fn parse_budget_terminal(message: &str) -> Option<BudgetTerminal> {
     let prefix_start = message.rfind(BUDGET_TERMINAL_PREFIX)?;
     let payload = &message[prefix_start + BUDGET_TERMINAL_PREFIX.len()..];
     serde_json::from_str(payload).ok()
-}
-
-/// A worker-side stop recorded in a failed turn's error text.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum WorkerTerminal {
-    Timeout(TimeoutTerminal),
-    BudgetExceeded(BudgetTerminal),
-    Repetition(harnx_core::loop_guard::RepetitionTerminal),
-}
-
-impl WorkerTerminal {
-    pub fn kind(&self) -> TerminationKind {
-        match self {
-            Self::Timeout(_) => TerminationKind::Timeout,
-            Self::BudgetExceeded(_) => TerminationKind::BudgetExceeded,
-            Self::Repetition(_) => TerminationKind::Repetition,
-        }
-    }
-
-    pub fn timeout(&self) -> Option<TimeoutTerminal> {
-        match self {
-            Self::Timeout(t) => Some(t.clone()),
-            _ => None,
-        }
-    }
-
-    pub fn budget(&self) -> Option<u64> {
-        match self {
-            Self::BudgetExceeded(terminal) => Some(terminal.budget),
-            Self::Timeout(_) | Self::Repetition(_) => None,
-        }
-    }
-
-    pub fn repetition(&self) -> Option<harnx_core::loop_guard::RepetitionTerminal> {
-        match self {
-            Self::Timeout(_) | Self::BudgetExceeded(_) => None,
-            Self::Repetition(terminal) => Some(terminal.clone()),
-        }
-    }
-}
-
-/// Classify a failed turn's error text as a worker-side stop, if it is one.
-pub fn parse_worker_terminal(message: &str) -> Option<WorkerTerminal> {
-    if let Some(timeout) = parse_timeout_terminal(message) {
-        return Some(WorkerTerminal::Timeout(timeout));
-    }
-    if let Some(budget) = parse_budget_terminal(message) {
-        return Some(WorkerTerminal::BudgetExceeded(budget));
-    }
-    harnx_core::loop_guard::parse_repetition_terminal(message).map(WorkerTerminal::Repetition)
 }
 
 #[cfg(test)]
@@ -428,6 +419,7 @@ mod tests {
             thinking_excerpt,
             budget,
             repetition: None,
+            compaction_limit: None,
         })
     }
 
@@ -570,6 +562,7 @@ mod tests {
             thinking_excerpt: None,
             budget: None,
             repetition: Some(terminal),
+            compaction_limit: None,
         });
         assert!(result.response.starts_with(
             "The invocation was stopped because the model kept repeating the same `fs_read` call \
@@ -595,6 +588,7 @@ mod tests {
             repetition: Some(harnx_core::loop_guard::RepetitionTerminal::tool_calls(
                 "fs_read", 4,
             )),
+            compaction_limit: None,
         });
 
         assert_eq!(
@@ -695,6 +689,7 @@ mod tests {
             thinking_excerpt: None,
             budget: None,
             repetition: terminal.repetition(),
+            compaction_limit: None,
         });
         assert!(result.response.starts_with(
             "The invocation was stopped because the model's reply kept repeating the same text."
@@ -717,6 +712,111 @@ mod tests {
             parse_worker_terminal(&rendered),
             Some(WorkerTerminal::Repetition(stop))
         );
+    }
+
+    #[test]
+    fn context_wrapped_compaction_limit_stop_is_a_worker_terminal() {
+        let stop = compaction_limit_error(3, 3).context(
+            "Context overflow: compaction was tried but failed (original error: too long)",
+        );
+        let rendered = format!("{stop:#}");
+        assert!(rendered.starts_with("Context overflow: compaction was tried but failed"));
+
+        let terminal = parse_worker_terminal(&rendered).expect("stop text is a worker terminal");
+        let details = CompactionLimitTerminal {
+            limit: 3,
+            compactions: 3,
+        };
+        assert_eq!(terminal, WorkerTerminal::CompactionLimit(details));
+        assert_eq!(
+            (
+                terminal.kind(),
+                terminal.budget(),
+                terminal.repetition(),
+                terminal.timeout(),
+                terminal.compaction_limit()
+            ),
+            (
+                TerminationKind::CompactionLimit,
+                None,
+                None,
+                None,
+                Some(details)
+            )
+        );
+    }
+
+    #[test]
+    fn compaction_limit_result_has_continue_hint_and_numbers() {
+        let result = synthesize_terminated_result(TerminationInputs {
+            timeout: None,
+            public_progress: None,
+            kind: TerminationKind::CompactionLimit,
+            session_id: "child",
+            usage: &sample_usage(),
+            thinking_excerpt: None,
+            budget: None,
+            repetition: None,
+            compaction_limit: Some(CompactionLimitTerminal {
+                limit: 5,
+                compactions: 6,
+            }),
+        });
+        assert!(result
+            .response
+            .starts_with("The invocation was stopped because the session compacted its context 6 times since the last outside input (limit 5)."));
+        assert_eq!(
+            result.termination.retry_hint,
+            "The agent paused after 6 compactions without new input (limit 5). Send another \
+             message to session id `child` to let it continue from its compacted context."
+        );
+        assert!(result.response.contains(&result.termination.retry_hint));
+        let json = result.termination_json();
+        assert_eq!(json["kind"], "compaction_limit");
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .expect("termination details serialize as an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "kind",
+                "retry_hint",
+                "session_id",
+                "thinking_excerpt",
+                "usage"
+            ]
+        );
+    }
+
+    /// Missing details still produce a usable result: the reason and the
+    /// continue hint, without numbers, instead of a panic.
+    #[test]
+    fn compaction_limit_result_without_details_falls_back_to_plain_text() {
+        let result = synthesize_terminated_result(TerminationInputs {
+            timeout: None,
+            public_progress: None,
+            kind: TerminationKind::CompactionLimit,
+            session_id: "child",
+            usage: &sample_usage(),
+            thinking_excerpt: None,
+            budget: None,
+            repetition: None,
+            compaction_limit: None,
+        });
+        assert!(result.response.starts_with(
+            "The invocation was stopped because the session compacted its context too many \
+             times since the last outside input."
+        ));
+        assert_eq!(
+            result.termination.retry_hint,
+            "The agent paused after too many compactions without new input. Send another \
+             message to session id `child` to let it continue from its compacted context."
+        );
+        assert_eq!(result.termination_json()["kind"], "compaction_limit");
     }
 
     #[test]

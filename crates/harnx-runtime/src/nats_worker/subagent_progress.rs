@@ -913,6 +913,7 @@ mod tests {
             markdown: None,
             input: serde_json::json!({}),
             locations: Vec::<ToolLocation>::new(),
+            coalesce_key: None,
         });
         assert!(matches!(
             ProgressMetric::from_event(event),

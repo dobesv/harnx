@@ -276,6 +276,7 @@ pub(super) async fn dispatch(
     let names = [tool, "proxy_auth_environment"];
     let mut agent = AgentConfig::from_prompt("GitHub attribution test");
     agent.set_name(identity.agent);
+    agent.set_use_tools(Some(vec![tool.to_string()]));
     if let Some(model) = identity.model {
         agent.set_model(Model::new("test", model));
     }
@@ -409,15 +410,6 @@ pub(super) fn write_args(tool: &str) -> Value {
     }
 }
 
-#[test]
-fn github_attribution_shipped_scripts_are_identical() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
-    let read = |package: &str| {
-        std::fs::read(root.join(package).join("middleware/github-attribution.py")).unwrap()
-    };
-    assert_eq!(read("coding"), read("pantheon"));
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn github_attribution_foots_each_write_tool_once() {
     for package in PACKAGES {
@@ -536,4 +528,99 @@ fn github_attribution_agent_front_matter_can_disable_it() {
         format!("{error:#}").contains("cannot disable an unknown earlier entry"),
         "{error:#}"
     );
+}
+
+/// The pantheon package's bash server plus its native `github_pr` server, each
+/// with its middleware loaded from the shipped files.
+fn pantheon_config() -> Config {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/pantheon");
+    let mut config = package_config("pantheon");
+    let path = root.join("tool_servers/github_pr.yaml");
+    let mut server: ToolServerConfig =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    server.name = "github_pr".into();
+    server.middleware.origin = Some(MiddlewareOrigin {
+        file: path,
+        base_dir: root,
+    });
+    config.tool_servers.push(server);
+    config
+}
+
+const PR_COMMENT_TOOLS: [&str; 2] = [
+    "github_pr_comment_on_pull_request",
+    "pantheon__github_pr_comment_on_pull_request",
+];
+
+fn pr_args() -> Value {
+    json!({"pr_url": "https://github.com/dobesv/harnx/pull/3336"})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_pr_attribution_foots_native_comments_once() {
+    for tool in PR_COMMENT_TOOLS {
+        let mut args = pr_args();
+        args["body"] = json!("Fixed in 1a2b3c4.\n");
+        let (calls, _) = Box::pin(dispatch(pantheon_config(), FULL, tool, args.clone())).await;
+        assert_eq!(calls.len(), 1, "{tool}: {calls:?}");
+        let mut expected = args.clone();
+        expected["body"] = json!(FULL_FOOTED);
+        assert_eq!(calls[0], (tool.to_string(), expected), "{tool}");
+        assert_footed(
+            tool,
+            "Fixed in 1a2b3c4.\n",
+            calls[0].1["body"].as_str().unwrap(),
+            &full_record(),
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_pr_attribution_contract_cases() {
+    for tool in PR_COMMENT_TOOLS {
+        Box::pin(assert_contract_cases(pantheon_config, tool, pr_args())).await;
+    }
+}
+
+/// Descriptions and artifacts aren't comments: no footer there, nor on
+/// look-alike names.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_pr_attribution_leaves_other_tools_alone() {
+    for tool in [
+        "github_pr_update_pull_request",
+        "pantheon__github_pr_update_pull_request",
+        "github_pr_publish_pull_request_artifact",
+        "github_pr_list_pull_request_comments",
+        "github_pr_comment_on_pull_request_x",
+        "xgithub_pr_comment_on_pull_request",
+        "coding__github_pr_comment_on_pull_request",
+    ] {
+        let mut args = pr_args();
+        args["body"] = json!("Hello");
+        args["name"] = json!("notes");
+        let (calls, _) = Box::pin(dispatch(pantheon_config(), FULL, tool, args.clone())).await;
+        assert_eq!(calls, [(tool.to_string(), args)], "{tool}");
+    }
+}
+
+/// Adding the native server's entry leaves the bash_gh_* attribution as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_pr_attribution_keeps_legacy_bash_attribution() {
+    for tool in WRITE_TOOLS {
+        let mut args = write_args(tool);
+        args["body"] = json!("Fixed in 1a2b3c4.\n");
+        let (calls, _) = Box::pin(dispatch(pantheon_config(), FULL, tool, args.clone())).await;
+        let mut expected = args;
+        expected["body"] = json!(FULL_FOOTED);
+        assert_eq!(calls, [(tool.to_string(), expected)], "{tool}");
+    }
+}
+
+#[test]
+fn github_pr_attribution_agent_front_matter_can_disable_it() {
+    let names = disable_in_front_matter(pantheon_config(), "github-pr-attribution")
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(names, ["proxy-auth", "github-attribution"]);
+    let names = disable_in_front_matter(pantheon_config(), "github-attribution").unwrap();
+    assert_eq!(names, ["proxy-auth", "github-pr-attribution"]);
 }

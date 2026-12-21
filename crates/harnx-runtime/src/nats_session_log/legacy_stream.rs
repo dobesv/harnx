@@ -6,7 +6,7 @@ use super::location::{
     known_cohort, record_state_for_creation, KnownCohort, LogLocation, RecordState,
 };
 use super::{NatsSessionLog, DUPLICATE_WINDOW};
-use crate::nats_admin::stream_missing;
+use crate::nats_admin::{delete_stream_missing, stream_missing};
 use anyhow::{anyhow, Context as _, Result};
 use async_nats::jetstream::{
     context::{
@@ -81,7 +81,23 @@ impl NatsSessionLog {
             }
             RecordState::Deleted => return Err(self.missing_known_cohort(KnownCohort::Deleted)),
         }
-        self.jetstream
+        self.create_and_check_record_again(replicas).await
+    }
+
+    /// [`Self::create_unless_recorded_elsewhere`] once its record read has
+    /// allowed the stream, then a second read of the record. A creator of a
+    /// cohort record looks for this stream after its write, and this read
+    /// comes after the create, so of the two at least one sees the other:
+    /// when the record read here precedes the record's write, that creator's
+    /// lookup follows this create and makes its record legacy. A cohort
+    /// record found here means the session is cohort and this stream must
+    /// not stay. When the second read fails, the stream is removed too if it
+    /// is still empty: a later call would find it and use it as the legacy
+    /// log without reading the record, and a legacy session's empty stream
+    /// is created again on its next use.
+    async fn create_and_check_record_again(&self, replicas: usize) -> Result<Stream> {
+        let stream = self
+            .jetstream
             .get_or_create_stream(StreamConfig {
                 name: self.stream_name.clone(),
                 subjects: vec![self.subject.clone()],
@@ -91,7 +107,66 @@ impl NatsSessionLog {
                 ..Default::default()
             })
             .await
-            .with_context(|| self.create_failure(replicas))
+            .with_context(|| self.create_failure(replicas))?;
+        match record_state_for_creation(&self.jetstream, &self.session_id).await {
+            Ok(RecordState::Live(LogLocation::Cohort(_))) => {
+                self.withdraw_stream_beside_cohort_record().await;
+                Err(self.missing_known_cohort(KnownCohort::Located))
+            }
+            Ok(
+                RecordState::Live(LogLocation::Legacy) | RecordState::Never | RecordState::Deleted,
+            ) => Ok(stream),
+            Err(error) => {
+                if let Err(cleanup) = self.remove_unwritten_own_stream().await {
+                    log::warn!("{cleanup:#}");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Remove the session's own stream, which this handle's
+    /// `get_or_create_stream` created or found, when the record read after
+    /// it names a cohort location. One that holds messages may be a split
+    /// log, with the session's entries in two places: unless the record's
+    /// creator has made the record legacy since that read, an operator has
+    /// to look, so it is logged as an error and left.
+    async fn withdraw_stream_beside_cohort_record(&self) {
+        match self.remove_unwritten_own_stream().await {
+            Ok(None) => {}
+            Ok(Some(held)) => log::error!(
+                "Session '{}' had a cohort record, and its own stream '{}' holds {held} messages; leaving the stream in place. This may be a split log: check the session's record",
+                self.session_id,
+                self.stream_name
+            ),
+            Err(error) => log::warn!("{error:#}"),
+        }
+    }
+
+    /// Look the session's own stream up and delete it if it holds no
+    /// messages. The lookup comes right before the delete, so only a
+    /// message appended in that one round trip can be lost with it. Answers
+    /// how many messages a stream it left in place held, and `None` when
+    /// there is no stream any more; a stream already gone is the outcome
+    /// wanted. Never reads the record and never creates a stream.
+    async fn remove_unwritten_own_stream(&self) -> Result<Option<u64>> {
+        off_stack(|| async {
+            match self.own_stream_messages().await? {
+                None => Ok(None),
+                Some(held) if held > 0 => Ok(Some(held)),
+                Some(_) => match self.jetstream.delete_stream(&self.stream_name).await {
+                    Ok(_) => Ok(None),
+                    Err(error) if delete_stream_missing(&error.kind()) => Ok(None),
+                    Err(error) => Err(error).with_context(|| {
+                        format!(
+                            "failed to delete the empty stream '{}' of session '{}'",
+                            self.stream_name, self.session_id
+                        )
+                    }),
+                },
+            }
+        })
+        .await
     }
 
     /// Why the session's own stream is missing and won't be created, for a
@@ -316,5 +391,77 @@ mod tests {
             .unwrap_or_else(|| panic!("not refused as deleted: {error:#}"));
         assert_eq!(ended.ended, LogEnded::Deleted, "{error:#}");
         assert!(!log.own_stream_exists().await.unwrap());
+    }
+
+    /// The record read before the create said legacy or found nothing, and
+    /// a cohort record was written before the create. The record read after
+    /// the create finds it: the session gets no stream of its own and the
+    /// caller is told to read the record again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cohort_record_written_before_the_create_removes_the_new_stream() {
+        let Some((_server, js)) = broker().await else {
+            return;
+        };
+        let metadata = record("agent/a", &new_id(), SessionLogLayout::Cohort);
+        create_record(&js, &metadata).await;
+        let log = NatsSessionLog::new_with_replicas(js.clone(), metadata.storage_key(), 1);
+
+        let error = log.create_and_check_record_again(1).await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("was taken for legacy, but its log is in a cohort stream"),
+            "{error:#}"
+        );
+        assert!(!log.own_stream_exists().await.unwrap());
+    }
+
+    /// A legacy record, or none, found after the create keeps the stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_record_or_none_after_the_create_keeps_the_stream() {
+        let Some((_server, js)) = broker().await else {
+            return;
+        };
+        let legacy = record("agent/a", &new_id(), SessionLogLayout::Legacy);
+        create_record(&js, &legacy).await;
+        let unrecorded = record("agent/a", &new_id(), SessionLogLayout::Cohort);
+        for key in [legacy.storage_key(), unrecorded.storage_key()] {
+            let log = NatsSessionLog::new_with_replicas(js.clone(), key.clone(), 1);
+
+            let stream = log.create_and_check_record_again(1).await.unwrap();
+
+            assert_eq!(stream.cached_info().config.name, log.stream_name, "{key}");
+            assert!(log.own_stream_exists().await.unwrap(), "{key}");
+        }
+    }
+
+    /// The stream creator's cleanup removes an empty stream of the
+    /// session's own, leaves one that holds a message and says how many it
+    /// holds, and has nothing to do when there is none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_an_unwritten_own_stream_keeps_one_that_holds_a_message() {
+        let Some((_server, js)) = broker().await else {
+            return;
+        };
+        let empty = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
+        empty.ensure_log_async().await.unwrap();
+        assert_eq!(empty.remove_unwritten_own_stream().await.unwrap(), None);
+        assert!(!empty.own_stream_exists().await.unwrap());
+
+        let written = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
+        written
+            .append_event_async(&crate::nats_session_log::fenced_tests::user("kept"))
+            .await
+            .unwrap();
+        assert_eq!(
+            written.remove_unwritten_own_stream().await.unwrap(),
+            Some(1)
+        );
+        assert!(written.own_stream_holds_entries().await.unwrap());
+
+        let missing = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
+        assert_eq!(missing.remove_unwritten_own_stream().await.unwrap(), None);
+        assert!(!missing.own_stream_exists().await.unwrap());
     }
 }

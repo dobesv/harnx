@@ -54,19 +54,112 @@ display.
   and `session_history/{groups,projection}.rs` (`session/history` and HTTP
   history pages). The `ModelEvent::Final` fallback
   `ag_ui.rs::emit_final_content` calls `split_history_reasoning` directly
-  (thoughts re-emitted only when none were streamed as THINKING events). Stripped reasoning is returned as a
-  `history_reasoning` map keyed by the emitted assistant row ID: a sibling of
-  `history_snapshot` in RPC/HTTP responses, and — only when an SSE request
-  opts in via `x-harnx-snapshot-features: history-reasoning` — a
-  `CUSTOM history_reasoning` event immediately after each MESSAGES_SNAPSHOT
-  (`transcript_snapshot.rs::SnapshotFeatures`). The web client consumes the
-  structured map (`ChatProvider.tsx` injects synthetic `role: "reasoning"`
-  rows; `historyReasoningSupport.ts` flags support), so `thinkBlocks.ts`
-  inline splitting is an assistant-only legacy fallback for older servers.
+  (thoughts re-emitted only when none were streamed as THINKING events). Stripped
+  reasoning is returned as a `history_reasoning` map keyed by the emitted
+  assistant row ID: a sibling of `history_snapshot` in RPC/HTTP responses, and —
+  when an SSE request opts in via `x-harnx-snapshot-features`
+  (`history-reasoning`) — a `CUSTOM history_reasoning` companion event
+  (`transcript_snapshot.rs::SnapshotFeatures`). Without `runtime-notes`,
+  `history_reasoning` follows each `MESSAGES_SNAPSHOT` immediately; when
+  `runtime-notes` is also negotiated, `session_compaction` precedes
+  `history_reasoning` inside the explicit snapshot unit (see
+  [`harnx-serve` history docs](../../crates/harnx-serve/docs/history.md#runtime-note-display-companions)).
+  The web client consumes the structured map (`ChatProvider.tsx` injects
+  synthetic `role: "reasoning"` rows and exposes committed snapshot state via
+  `useAgUiDisplayExtras().hasHistoryReasoning`, falling back to
+  `historyReasoningSupport.ts` only when the sidecar is absent —
+  `MessageTextPart.tsx`), so `thinkBlocks.ts` inline splitting is an
+  assistant-only legacy fallback for older servers.
 - CLI raw/non-TTY output keeps literal tags byte-for-byte — scripts may parse it
   (`raw_and_non_tty_output_remain_byte_identical` in `cli_thought_tests.rs`).
   TTY output instead prints a dim `Thinking` label plus DarkGray DIM+ITALIC
   text, the same styles the TUI uses in `assistant_render.rs`.
+
+### Non-TUI stderr progress-line rewriting
+
+On an interactive terminal, repeated stderr progress updates for the same
+sub-agent or tool timer overwrite the previous update in place instead of
+scrolling the screen. Each rewrite moves the cursor up over the wrapped rows
+of the last progress line and clears everything below it with
+`\x1b[{rows}A\r\x1b[J`.
+
+- Code: `CliAgentEventSink` in `crates/harnx/src/cli_event_sink.rs`;
+  `ProgressLines` and `ProgressKey` in `crates/harnx/src/cli_progress_line.rs`.
+
+Three rules keep cursor movement from erasing unrelated output or miscounting
+wrapped rows:
+
+- **Write to stderr during a turn through the sink, or count the write.**
+  Every rewrite clears from the previous progress line to the bottom of the
+  screen. Output that goes through the sink breaks the chain first. Code that
+  must write to stderr directly wraps the write in
+  `stderr_guard::write_external_stderr`, which counts it under a lock the
+  sink also holds while printing a progress line; the next progress line sees
+  the count changed and starts a new line. Any other direct write to stderr
+  will be erased by the next same-key update.
+  - The lock is process-wide and not reentrant. The wrapped closure must be
+    one short write straight to stderr: no printing through the sink and no
+    nested `write_external_stderr` call, or the process deadlocks.
+  - The sink takes the lock only when a rewrite is possible (rewriting
+    enabled and terminal width known), and flushes any partial stdout line
+    before taking it, so a stalled stdout can't hold up broker notices.
+  - `stderr_guard` is compiled into both the `harnx` library and binary, so
+    each has its own counter. The binary's sink and broker notices share one;
+    the library has no broker notices.
+  - At turn exit, `clear_tool_timers()` calls `break_chain()` so post-turn
+    stderr output from `main.rs` is preserved. An RAII guard in
+    `oneshot_nats::run_turn_select_loop` ensures this runs on every exit path.
+  - `broker_notice_stderr` writes broker notices on a dedicated thread to a
+    duplicated stderr fd, wired by `LocalBrokerScope::begin`, and uses
+    `write_external_stderr`, so a broker relaunch notice mid-turn stays
+    visible. It checks that stderr is writable inside the lock.
+  - Code: `crates/harnx/src/cli_event_sink.rs`,
+    `crates/harnx/src/cli_progress_line.rs`,
+    `crates/harnx/src/stderr_guard.rs`,
+    `crates/harnx/src/oneshot_nats.rs`, `crates/harnx/src/main.rs`, and
+    `crates/harnx/src/broker_notice_stderr.rs`.
+
+- **Break the rewrite chain on every event by default.**
+  `CliAgentEventSink::emit` calls `break_chain()` for every event unless
+  `keeps_progress_chain` explicitly allows it. New `AgentEvent` variants
+  therefore break the chain automatically instead of risking erased output.
+  - Allowed events that print conditionally must call `break_chain()` whenever
+    they emit. Currently this is `ToolEvent::Update` in
+    `CliSinkState::tool_update`.
+  - Progress lines that must stay visible pass `keep = true`, which ends the
+    chain so the next update starts on a new line. This applies when
+    `pending_interaction.is_some()` or `is_subagent_terminal` is true
+    (`Done`, `Failed`, `Cancelled`).
+  - Code: `keeps_progress_chain`, `CliSinkState::tool_update`,
+    `CliSinkState::print_progress_line`, and `is_subagent_terminal` in
+    `crates/harnx/src/cli_event_sink.rs`.
+
+- **Read terminal width from stderr with `rustix`, never `crossterm::terminal::size()`.**
+  Rewriting turns on only when `std::io::stderr().is_terminal()` is true and
+  `TERM != "dumb"`. `crossterm::terminal::size()` queries `/dev/tty` or stdout,
+  or falls back to `tput` defaults when redirected. Those targets can belong
+  to a different terminal or a pipe and miscount wrapped rows.
+  - On Unix, `stderr_columns` reads columns from stderr itself with
+    `rustix::termios::tcgetwinsize`. On non-Unix targets such as Windows, it
+    returns `None` and keeps one line per update.
+  - Unknown width, zero width, or a width change since the recorded line
+    suppresses rewriting for that update.
+  - `ProgressLines::begin` samples the width before printing and
+    `ProgressLines::finish` samples it again after. If the terminal was
+    resized in between, the line isn't recorded, since its row count depends
+    on which width it wrapped at.
+  - Rows are counted per newline-separated part of the line, each wrapping
+    on its own. A line with any other control character (carriage return,
+    tab, escape) isn't recorded, since its rows can't be counted from the
+    text.
+  - Code: `ProgressLines::detect`, `ProgressLines::begin`,
+    `ProgressLines::finish`, `rows`, and `stderr_columns` in
+    `crates/harnx/src/cli_progress_line.rs`.
+
+Tests live in `crates/harnx/src/cli_progress_line.rs` for unit logic and Unix
+`fd_columns_reads_a_pty_and_rejects_a_pipe`, and in
+`crates/harnx/src/cli_progress_line_tests.rs` for Unix `capture_output`
+tests, which require `cargo nextest`.
 
 ### TUI transcript items are TUI-local
 
@@ -76,6 +169,10 @@ with [durable `SessionLogEntry` variants](sessions.md#session-log-entries-and-tr
 
 New `TranscriptItem::ToolCall` fields (`start_anchor`, `final_elapsed_ms`, `id`) support tool-call
 timer display and completion correlation. These are TUI-local; no protocol change.
+
+`coalesce_key` on `ToolCall` and `tool_call_id` on result, failure and sub-agent rows drive
+render-time folding of same-key tool-call runs; see
+[TUI tool-call run folding](tui.md#tui-tool-call-run-folding).
 
 ### Runtime notes: id-based identity, content-based display
 
@@ -91,13 +188,52 @@ for TUI and CLI, and the TUI classifies id-first (`push_user_role_item`,
 prefix still renders as `UserText`; id-less callers (live `UserEvent::Message`
 carries only content) fall back to content matching.
 
-Adding a runtime-note kind requires two changes: a `compact_display` arm in
-`harnx-core/src/runtime_note.rs` and a producer contract test in `harnx-runtime`
-that runs the producer's exact output through `compact_display` (see
-`config/session/replay/runtime_note.rs`, `timing_notice.rs`, the compaction
-summary test in `config/session.rs`, and the context-size note test in
-`config/context_size_notice_tests.rs`). Without the contract test, producer wording
-drift silently degrades the note to the truncated-first-line fallback.
+Adding a runtime-note kind requires updating both TUI/CLI and Web formatting
+and tests:
+
+1. Add a `compact_display` arm in `crates/harnx-core/src/runtime_note.rs` (for
+   TUI/CLI) **and** a `known_summary` arm (`compact_known_prose` plus any format
+   validation in `crates/harnx-core/src/runtime_note.rs`, or
+   `known_timing_display` in `timing_identity.rs` for timing notices) for Web.
+   Without `known_summary`, Web degrades to the generic `"Runtime note"`
+   fallback instead of `compact_display`'s truncated-first-line fallback.
+2. Add producer contract tests in `harnx-runtime` that run the producer's exact
+   output through both `compact_display` and `known_summary` (see
+   `config/session/replay/runtime_note.rs`, `timing_notice.rs`, and
+   `config/context_size_notice_tests.rs`, plus the compaction summary check in
+   `config/session.rs`), along with Web label tests in
+   `crates/harnx-core/src/runtime_note/web_tests.rs` (and
+   `crates/harnx-serve/src/snapshot_source/tests/runtime_notes.rs` / `web/` if
+   Web rendering or snapshot transport changes). Without contract tests,
+   producer wording drift silently degrades the note to fallback labels.
+
+In the Web UI (`web/`), when the client opts in via
+`x-harnx-snapshot-features: runtime-notes` (and on `session/get`,
+`session/history`, and `GET .../history`), the server emits
+`history_runtime_notes` (bounded to 120 Unicode scalars with `"Runtime note"`
+generic fallback for unknown, malformed, or receipt-only legacy notices via
+`crates/harnx-serve/src/history_projection.rs` and
+`harnx-core::runtime_note::known_summary`). `ChatProvider.tsx` commits those
+labels atomically with `MESSAGES_SNAPSHOT` via `__harnx_display` user-row metadata
+(stripped before SDK assignment and outbound serialization in
+`web/src/runtimeNoteDisplay.ts` / `toAgUiMessages`),
+and `App.tsx::ChatMessage` and `ArchivedHistoryMessages.tsx::MessageRow` branch
+classified rows before user-bubble/Markdown rendering into the shared native
+disclosure `web/src/components/RuntimeNoteBlock.tsx`. Disclosures start closed,
+preserve open state across unrelated updates for stable `(sessionKey, wireId)`
+identities, render complete literal text without Markdown/link/asset evaluation
+or live-region announcements, isolate disclosure row layout via `.aui-runtime-note-message`
+`contain: layout style` without altering ordinary `.aui-message` rows, preserve
+component identities (`MESSAGE_CONTENT_COMPONENTS` in `App.tsx`, unchanged empty
+snapshots in `subAgentNotes.ts`, memoized `PendingContext`/`UsageContext` in
+`ChatProvider.tsx`) so post-snapshot state commits do not remount ordinary Markdown
+rows, and keep `ThreadPrimitive.Viewport` `scrollToBottomOnRunStart={false}` so background
+snapshot refreshes and passive hydration do not pull scrolled-up readers to the bottom
+(only an accepted explicit user `session/prompt` in `App.tsx` restores bottom-follow via
+`viewportStore?.getState().scrollToBottom()` inside `ThreadPrimitive.ViewportProvider`). Explicit
+`runtime-notes` snapshot commits in `applyCommittedExplicitUnit` also forward
+`MESSAGES_SNAPSHOT` to `onSubAgentEvent` so sub-agent tool-call parent mappings
+stay populated.
 
 ### TUI browse actions never silently no-op
 

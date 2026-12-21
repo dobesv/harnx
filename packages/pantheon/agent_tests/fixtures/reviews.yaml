@@ -1,0 +1,15 @@
+- name: reviews_link
+  description: Link a pushed revision for browser review.
+  parameters: {type: object}
+- name: reviews_link_plan
+  description: Link a plan for browser review.
+  parameters: {type: object}
+- name: reviews_reply
+  description: Reply to a review comment.
+  parameters: {type: object}
+- name: reviews_resolve
+  description: Resolve a review comment.
+  parameters: {type: object}
+- name: reviews_feedback
+  description: Read complete submitted feedback with revision-pinned pagination.
+  parameters: {type: object}

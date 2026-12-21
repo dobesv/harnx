@@ -59,6 +59,8 @@ pub struct RunAgentLoopArgs<'a> {
     pub after_seq_observer: Option<Arc<AtomicU64>>,
     pub session_metadata: Option<&'a SessionMetadataStore>,
     pub on_tool_round: Option<OnToolRoundFn>,
+    /// See [`crate::agent_loop::AgentLoopContext::pending_input_probe`].
+    pub pending_input_probe: Option<crate::agent_loop::PendingInputProbeFn>,
     pub working_dir: Option<std::path::PathBuf>,
 }
 
@@ -467,6 +469,37 @@ pub(crate) fn build_mid_turn_injection_callback(
     })
 }
 
+/// Reports whether the session log holds admitted user input past `cursor`
+/// that this turn hasn't folded yet. A read failure counts as none, so the
+/// compaction limit stops the turn rather than letting it run unchecked.
+pub(crate) fn build_pending_input_probe(
+    backend: NatsSessionLogBackend,
+    cursor: Arc<AtomicU64>,
+) -> crate::agent_loop::PendingInputProbeFn {
+    Arc::new(move || {
+        let backend = backend.clone();
+        let cursor = Arc::clone(&cursor);
+        Box::pin(async move {
+            let tail = match backend.load_events_latest_async().await {
+                Ok(entries) => entries,
+                Err(err) => {
+                    log::warn!(
+                        "session {}: failed to read session log for unfolded input, \
+                         treating as none: {err:#}",
+                        backend.session_id()
+                    );
+                    return false;
+                }
+            };
+            let current = match cursor.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                seq => Some(seq),
+            };
+            !fold_new_user_messages_since(&tail, current).0.is_empty()
+        })
+    })
+}
+
 struct RepairOrphanToolCallsArgs<'a> {
     prepare_handoff_fn: Option<Arc<crate::tool::PrepareHandoffFn>>,
     config: GlobalConfig,
@@ -606,6 +639,7 @@ async fn run_unparked_agent_loop(args: RunAgentLoopArgs<'_>) -> Result<NatsAgent
             token_budget: args.token_budget,
             call_fn: Some(attachment_sync.model_call(args.call_fn)),
             on_tool_round: args.on_tool_round,
+            pending_input_probe: args.pending_input_probe,
             prepare_handoff_fn,
             working_dir: args.working_dir,
         },
@@ -770,6 +804,7 @@ struct AgentContextParams {
     token_budget: Option<u64>,
     call_fn: Option<crate::agent_loop::AgentCallFn>,
     on_tool_round: Option<OnToolRoundFn>,
+    pending_input_probe: Option<crate::agent_loop::PendingInputProbeFn>,
     working_dir: Option<std::path::PathBuf>,
 }
 
@@ -817,6 +852,7 @@ async fn build_agent_loop_context(
         surface_notes: params.surface_notes,
         working_dir: params.working_dir,
         tool_loop_guard: Default::default(),
+        pending_input_probe: params.pending_input_probe,
     }
 }
 
@@ -1466,6 +1502,7 @@ async fn build_orphan_tool_eval_context(
         instance_id,
         prepare_handoff_fn,
         agent_use_tools: repair.agent_use_tools.as_deref(),
+        model_input: None,
         current_agent_package: repair.current_agent_package.clone(),
         working_dir: None,
 
@@ -1522,10 +1559,17 @@ async fn rerun_or_synthesize_tool_results(
     )
     .await
     {
-        Ok(tool_results) => Ok(tool_recovery::index_rerun_results(
-            rerun_calls,
-            tool_results,
-        )),
+        Ok(mut tool_results) => {
+            // A rerun emits a keyed Started like any live call; its stored
+            // result carries the same key so the run survives a reload.
+            for result in &mut tool_results {
+                crate::tool::attach_started_coalesce_key(result, eval_ctx);
+            }
+            Ok(tool_recovery::index_rerun_results(
+                rerun_calls,
+                tool_results,
+            ))
+        }
         Err(err) => Ok(rerun_calls
             .into_iter()
             .map(|(index, call)| (index, rerun_failure_output(&call, &err)))
@@ -1570,6 +1614,7 @@ fn interrupt_error_output(call: &harnx_core::tool::ToolCall) -> harnx_core::sess
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 
@@ -1587,6 +1632,7 @@ fn rerun_failure_output(
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 

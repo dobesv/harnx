@@ -223,7 +223,7 @@ fn existing_file(path: PathBuf) -> Option<PathBuf> {
 
 /// Regular files directly in `dir` with `extension`, sorted; none when `dir`
 /// doesn't exist.
-fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
+pub(super) fn files_with_extension(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = listed_entries(dir)?
         .into_iter()
         .filter(|path| {

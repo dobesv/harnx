@@ -6,7 +6,9 @@ use harnx_acp_server::event_map::{
     agent_event_to_replay_update, agent_event_to_session_update,
     agent_event_to_session_update_for_cluster, map_tool_status,
 };
-use harnx_acp_server::{HARNX_ERROR_META, HARNX_MARKDOWN_META, HARNX_USAGE_META};
+use harnx_acp_server::{
+    HARNX_COALESCE_KEY_META, HARNX_ERROR_META, HARNX_MARKDOWN_META, HARNX_USAGE_META,
+};
 use harnx_core::api_types::CompletionTokenUsage;
 use harnx_core::event::{
     AgentEvent, AgentSource, ContentBlock, ModelEvent, NoticeEvent, SessionEvent, ToolEvent,
@@ -73,6 +75,7 @@ fn tool_started_maps_to_tool_call() {
         markdown: Some("Reading config".to_string()),
         input: serde_json::json!({"path": "/tmp/config"}),
         locations: vec![],
+        coalesce_key: None,
     }))
     .expect("tool start should map");
 
@@ -99,6 +102,51 @@ fn tool_started_maps_to_tool_call() {
             Some(&serde_json::Value::String("Reading config".to_string())),
         ),
     );
+}
+
+fn started_meta(
+    markdown: Option<&str>,
+    coalesce_key: Option<&str>,
+    replay: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let event = AgentEvent::Tool(ToolEvent::Started {
+        id: "call-1".to_string(),
+        name: "metis_session_wait".to_string(),
+        kind: ToolKind::Other,
+        markdown: markdown.map(str::to_string),
+        input: serde_json::json!({"session_id": "s1", "prompt_id": "p1"}),
+        locations: vec![],
+        coalesce_key: coalesce_key.map(str::to_string),
+    });
+    let update = if replay {
+        agent_event_to_replay_update(event, "prod")
+    } else {
+        agent_event_to_session_update(event)
+    };
+    let Some(SessionUpdate::ToolCall(call)) = update else {
+        panic!("expected tool call");
+    };
+    call.meta
+}
+
+#[test]
+fn tool_started_carries_coalesce_key_meta_live_and_on_replay() {
+    for replay in [false, true] {
+        let key_only = started_meta(None, Some("wait\u{1f}s1"), replay).expect("meta");
+        assert_eq!(
+            serde_json::Value::Object(key_only),
+            serde_json::json!({HARNX_COALESCE_KEY_META: "wait\u{1f}s1"})
+        );
+        let both = started_meta(Some("Waiting"), Some("wait\u{1f}s1"), replay).expect("meta");
+        assert_eq!(
+            serde_json::Value::Object(both),
+            serde_json::json!({
+                HARNX_MARKDOWN_META: "Waiting",
+                HARNX_COALESCE_KEY_META: "wait\u{1f}s1",
+            })
+        );
+        assert_eq!(started_meta(None, None, replay), None);
+    }
 }
 
 macro_rules! lifecycle_case {
@@ -474,6 +522,7 @@ fn tool_started_empty_id_uses_name_and_maps_locations() {
             path: "/tmp/config".into(),
             line: Some(9),
         }],
+        coalesce_key: None,
     }))
     .expect("tool start should map");
 

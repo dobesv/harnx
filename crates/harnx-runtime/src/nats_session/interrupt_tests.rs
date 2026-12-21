@@ -173,17 +173,41 @@ async fn nats_session_interrupt_uses_the_storage_key_and_reports_outcome() {
 }
 
 /// Plant a payload no `SessionLogEntry` decode accepts at the next sequence
-/// of `session`'s log, the way a reader that walked past its own turn would
-/// trip over anything it does not understand.
+/// of the stream-per-session log of `session`, the way a reader that walked
+/// past its own turn would trip over anything it does not understand.
 async fn plant_undecodable_entry(js: &async_nats::jetstream::Context, session: &str) {
-    js.publish(
-        crate::nats_session_log::subject_for_session(session),
-        "!! not a session log entry".into(),
-    )
-    .await
-    .unwrap()
-    .await
-    .unwrap();
+    plant_undecodable_at(js, crate::nats_session_log::subject_for_session(session)).await;
+}
+
+/// [`plant_undecodable_entry`] for a session opened through its record: the
+/// payload goes where its next entry would, on the subject the record's
+/// location names, or on the session's own stream when it records none.
+async fn plant_undecodable_in_session(
+    js: &async_nats::jetstream::Context,
+    session: &crate::nats_session::NatsSession,
+    log: &NatsSessionLog,
+) {
+    let record = session
+        .metadata_store
+        .get(session.storage_key())
+        .await
+        .unwrap()
+        .expect("the session has a record");
+    match crate::nats_session_metadata::session_log_location(&record.metadata).unwrap() {
+        Some(location) => {
+            let next = log.last_entry_async().await.unwrap().map_or(0, |(n, _)| n) + 1;
+            plant_undecodable_at(js, location.entry_subject(next)).await;
+        }
+        None => plant_undecodable_entry(js, session.storage_key()).await,
+    }
+}
+
+async fn plant_undecodable_at(js: &async_nats::jetstream::Context, subject: String) {
+    js.publish(subject, "!! not a session log entry".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
 }
 
 /// A prompt's interrupt watch runs every quarter second for as long as the
@@ -198,7 +222,7 @@ async fn the_interrupt_watch_reads_nothing_below_the_prompt() {
     };
     let (session, log, js) =
         session_with_jetstream_above_earlier_turn(&server, "agent-a", "narrow").await;
-    plant_undecodable_entry(&js, session.storage_key()).await;
+    plant_undecodable_in_session(&js, &session, &log).await;
 
     let prompt_seq = log.append_event_async(&user("go")).await.unwrap();
     let cancel_seq = log
@@ -334,6 +358,45 @@ fn assistant(text: &str) -> SessionLogEntry {
         timestamp: None,
         fence_token: None,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_recovery_reuses_prompt_while_turn_end_is_pending() -> anyhow::Result<()> {
+    use crate::nats_session_metadata::{AdmissionAuthority, InvocationAdmission};
+
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let (session, log) =
+        super::test_support::session_with_log(&server, "agent", "attach-after-reply").await;
+    let id = "original-prompt";
+    let prompt = user_with_id(id);
+    let mut intent = InvocationAdmission::new(
+        &AdmissionAuthority::External {
+            admitted_at: chrono::Utc::now(),
+        },
+        id.into(),
+        None,
+        None,
+    );
+    intent.prompt_content = Some(MessageContent::Text("text".into()));
+    let store = session.metadata_store();
+    store
+        .reserve_admission(session.storage_key(), &intent, &[])
+        .await?;
+    store
+        .bind_prompt_admission(session.storage_key(), id, id)
+        .await?;
+
+    // Use a different publish ID to emulate an expired JetStream dedup
+    // window. The reply is durable while TurnEnd is still pending.
+    log.append_event_async(&prompt).await?;
+    log.append_event_async(&assistant("answer")).await?;
+
+    let before = log.load_events_async().await?;
+    assert!(session.republish_pending_activation().await?);
+    assert_eq!(log.load_events_async().await?, before);
+    Ok(())
 }
 
 fn turn_end(through_seq: u64) -> SessionLogEntry {
@@ -728,7 +791,7 @@ async fn prompt_append_fails_closed_on_unreadable_admission_history() {
     };
     let (session, log, js) =
         session_with_jetstream_above_earlier_turn(&server, "agent-a", "prompt-tail").await;
-    plant_undecodable_entry(&js, session.storage_key()).await;
+    plant_undecodable_in_session(&js, &session, &log).await;
     log.append_event_async(&turn_end(1)).await.unwrap();
     assert!(log.load_events_async().await.is_err());
 

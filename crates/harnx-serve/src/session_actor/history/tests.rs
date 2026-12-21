@@ -109,7 +109,7 @@ async fn actor_after_load(loaded: crate::LoadedNatsSession) -> LoadedActor {
     let mut replay = ReplayPlan::scan(reader.capture_cut().await.unwrap())
         .await
         .unwrap();
-    let layout_error = replay.resolve_layout().await.err();
+    let layout_error = replay.resolve_layout().err();
     let observer = Arc::new(
         LocalObserver::from_replay(
             Arc::new(replay),

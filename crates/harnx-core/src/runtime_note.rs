@@ -76,6 +76,32 @@ pub fn is_hook_context_message_id(id: &str) -> bool {
     id.starts_with(HOOK_CONTEXT_ID_PREFIX)
 }
 
+/// Prefix of the message id on the user row a stop-hook or pending-context
+/// resume logs for its new round. That row is a prompt in every other sense
+/// (it is executable and reaches the model), so the prefix is deliberately NOT a
+/// runtime-context or reserved id. It has two readers, both about the
+/// compaction count (`max_compactions_without_input`): the row resumes a turn
+/// rather than bringing outside input, so session replay must not restart the
+/// count there, and the NATS worker's fold of new input skips the row when it
+/// carries a fence token (the worker's own fenced append) so the running turn
+/// doesn't mistake it for input waiting behind it.
+///
+/// A client that submits a prompt under this prefix only stops replay from
+/// restarting the count at that prompt, so a rebuilt count can come out
+/// higher than live, never lower. Its row is unfenced, so the worker still
+/// treats it as a prompt.
+pub const TURN_RESUME_ID_PREFIX: &str = "turn-resume-v1-";
+
+/// Fresh identity for a turn-resume user row. Unique per row.
+pub fn new_turn_resume_message_id() -> String {
+    format!("{TURN_RESUME_ID_PREFIX}{}", uuid::Uuid::new_v4())
+}
+
+/// Whether a message id marks a turn-resume user row.
+pub fn is_turn_resume_message_id(id: &str) -> bool {
+    id.starts_with(TURN_RESUME_ID_PREFIX)
+}
+
 /// Whether a durable user row's id marks hook-added context rather than an
 /// executable prompt. Structured id only — see the module docs for why the
 /// text is not a signal.
@@ -174,24 +200,91 @@ pub fn compact_display(text: &str) -> Option<String> {
     Some(compact_prose(body))
 }
 
+/// Display-only classification using the original, not normalized, message ID.
+/// The legacy receipt exception applies only to originally ID-less user rows.
+/// Never use this Web presentation policy for admission or execution.
+pub fn is_display_runtime_note(
+    id: Option<&str>,
+    role: &crate::message::MessageRole,
+    content: &crate::message::MessageContent,
+) -> bool {
+    role.is_user()
+        && match id {
+            Some(id) => {
+                is_runtime_note_message_id(id)
+                    || id.starts_with(crate::timing_identity::TIMING_MESSAGE_ID_PREFIX)
+            }
+            None => crate::timing_identity::is_timing_notice(&content.to_text()),
+        }
+}
+
+/// Known compact label, without the arbitrary-first-line fallback of
+/// [`compact_display`]. This does not classify provenance or limit label length;
+/// Web callers must do both separately. Unknown or malformed text stays generic.
+pub fn known_summary(text: &str) -> Option<String> {
+    if text.starts_with(crate::timing_identity::TIMING_HEADER) {
+        return crate::timing_identity::known_timing_display(text);
+    }
+    let body = text.strip_prefix(RUNTIME_NOTE_PREFIX)?;
+    validate_subagent_summary(body)?;
+    validate_context_size_summary(body)?;
+    compact_known_prose(body)
+}
+
+fn validate_subagent_summary(body: &str) -> Option<()> {
+    if let Some(rest) = body.strip_prefix("Started sub-agent '") {
+        let (agent, session) = rest.split_once("' in session ")?;
+        let session = session.strip_suffix('.')?;
+        if agent.is_empty() || session.is_empty() || body.chars().any(char::is_control) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn validate_context_size_summary(body: &str) -> Option<()> {
+    if let Some(rest) = body.strip_prefix(CONTEXT_SIZE_NOTE_HEADER) {
+        let first = rest.lines().next()?;
+        let (tokens, rest) = first.split_once(" tokens in use, past ")?;
+        let (multiple, threshold) = rest.split_once("× the ")?;
+        let threshold = threshold.strip_suffix("-token notice threshold.")?;
+        let numeric = |value: &str| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b',')
+        };
+        if !numeric(tokens) || !numeric(multiple) || !numeric(threshold) {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// Compact form of a non-timing runtime note (the prefix is already stripped).
 fn compact_prose(body: &str) -> String {
+    compact_known_prose(body).unwrap_or_else(|| truncated_first_line(body))
+}
+
+fn compact_known_prose(body: &str) -> Option<String> {
     if let Some(rest) = body.strip_prefix("Started sub-agent '") {
         if let Some((agent, tail)) = rest.split_once("' in session ") {
             let session_id = tail.strip_suffix('.').unwrap_or(tail);
-            return format!("Sub-agent '{agent}' started (session {session_id})");
+            return Some(format!(
+                "Sub-agent '{agent}' started (session {session_id})"
+            ));
         }
     }
     if body.starts_with("The user interrupted this turn") {
-        return "Turn interrupted; incomplete tool calls cancelled".to_string();
+        return Some("Turn interrupted; incomplete tool calls cancelled".to_string());
     }
     if let Some(compact) = compact_context_size(body) {
-        return compact;
+        return Some(compact);
     }
     if body.strip_prefix("Earlier conversation summary:").is_some() {
-        return "Earlier conversation summary".to_string();
+        return Some("Earlier conversation summary".to_string());
     }
-    truncated_first_line(body)
+    None
 }
 
 /// `Context size: about 190,000 tokens in use, past 1× the 180,000-token
@@ -271,6 +364,22 @@ mod tests {
         assert!(!is_reserved_message_id(&uuid::Uuid::new_v4().to_string()));
         // The human-readable note prefix in an id is not reserved by itself.
         assert!(!is_reserved_message_id(RUNTIME_NOTE_PREFIX.trim_end()));
+    }
+
+    #[test]
+    fn turn_resume_rows_stay_executable_prompts() {
+        let id = new_turn_resume_message_id();
+        assert!(is_turn_resume_message_id(&id));
+        assert!(!is_reserved_message_id(&id));
+        assert!(!is_runtime_context_id(Some(&id)));
+        assert!(is_executable_user_prompt(
+            Some(&id),
+            &crate::message::MessageRole::User,
+            &crate::message::MessageContent::Text("keep going".into()),
+        ));
+        assert!(!is_turn_resume_message_id(
+            &uuid::Uuid::new_v4().to_string()
+        ));
     }
 
     #[test]
@@ -433,3 +542,6 @@ deadline: 2026-11-14T06:00:00Z, remaining: 720m, budget: 1440m"
         );
     }
 }
+
+#[cfg(test)]
+mod web_tests;

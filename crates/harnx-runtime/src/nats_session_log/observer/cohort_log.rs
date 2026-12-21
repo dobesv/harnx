@@ -3,10 +3,9 @@
 
 use super::{DurableObserver, ObservedLog, ObserverBounds, ObserverCut, ObserverIdentityLost};
 use crate::nats_session_log::cohort::{self, CohortEntry};
-use crate::nats_session_log::window::{cohort_window_admitting, ScanRange};
 use crate::nats_session_log::LogWindow;
 use crate::session_log_layout::CohortLocation;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{ensure, Result};
 use harnx_core::session::SessionLogEntry;
 
 impl DurableObserver {
@@ -29,40 +28,60 @@ impl DurableObserver {
             ObserverBounds {
                 upper_sequence: upper,
                 retained_tail: upper,
+                retained_entries: upper,
             },
         ))
     }
 }
 
 impl ObserverCut {
-    /// A cohort page over entry numbers after `after_sequence` through H.
-    /// A walk that stops short of H met a prefix purged or started again.
-    pub(super) async fn read_cohort_window(
-        &self,
-        location: &CohortLocation,
-        after_sequence: u64,
-    ) -> Result<LogWindow> {
-        let range = ScanRange {
-            start: after_sequence.saturating_add(1),
-            end: self.bounds.upper_sequence,
-        };
-        cohort_window_admitting(&self.observer.log.jetstream, location, range, |entry| {
-            check_incarnation(self.observer.log.storage_key(), location, entry)
-        })
-        .await?
-        .ok_or_else(|| ObserverIdentityLost::StreamChanged.into())
+    /// Entries this cut promised are gone from the pinned log: a cohort
+    /// prefix, or a legacy stream. A changed or deleted record says more
+    /// about why, so it is reported first. Only the record is reread: the
+    /// loss is already seen, and a failure to read the log again would only
+    /// hide it behind a transport error.
+    pub(super) async fn lost_entries(&self) -> anyhow::Error {
+        match self.observer.read_metadata().await {
+            Err(error) if error.is::<ObserverIdentityLost>() => error,
+            _ => ObserverIdentityLost::StreamChanged.into(),
+        }
     }
 
+    /// Entry `number` and the size of its stored payload.
     pub(super) async fn read_cohort_entry(
         &self,
         location: &CohortLocation,
         number: u64,
-    ) -> Result<SessionLogEntry> {
-        let entry = cohort::entry(&self.observer.log.jetstream, location, number)
-            .await?
-            .ok_or_else(|| anyhow!("Observer referenced entry {number} missing"))?;
+    ) -> Result<(usize, SessionLogEntry)> {
+        let Some(entry) = cohort::entry(&self.observer.log.jetstream, location, number).await?
+        else {
+            // A referenced entry under an unchanged record means the prefix
+            // was purged or started again.
+            return Err(self.lost_entries().await);
+        };
         check_incarnation(self.observer.log.storage_key(), location, &entry)?;
-        Ok(cohort::decode(location, entry)?.1)
+        let payload_bytes = entry.payload.len();
+        Ok((payload_bytes, cohort::decode(location, entry)?.1))
+    }
+
+    /// Entries `after + 1` through `end`, each read by number: a window this
+    /// short costs fewer requests than a consumer's lookup, creation, pull
+    /// and deletion.
+    pub(super) async fn cohort_window_by_number(
+        &self,
+        location: &CohortLocation,
+        after: u64,
+        end: u64,
+    ) -> Result<LogWindow> {
+        let mut window = LogWindow::default();
+        for number in after + 1..=end {
+            let (payload_bytes, entry) = self.read_cohort_entry(location, number).await?;
+            if window.take_entry(number, payload_bytes, entry, end) {
+                break;
+            }
+        }
+        window.scanned_through = Some(window.entries.last().map_or(after, |(number, _)| *number));
+        Ok(window)
     }
 }
 

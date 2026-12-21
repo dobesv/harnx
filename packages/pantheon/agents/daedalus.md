@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+max_compactions_without_input: 50
 compress_threshold: 200000
 use_tools:
 - atlas_session_handoff
@@ -51,6 +52,10 @@ use_tools:
 - plans_update_note
 - plans_update_plan
 - plans_update_task
+- reviews_link_plan
+- reviews_reply
+- reviews_resolve
+- reviews_feedback
 - pytheas_session_prompt
 - pytheas_session_send
 - pytheas_session_wait
@@ -78,7 +83,7 @@ description: "Strategic planner \u2014 researches with Metis and Pytheas before 
   \ then hands off to Atlas for execution. Named after Daedalus (DED-uh-lus), the\
   \ master architect of Greek myth. The single entry point for the full plan-to-execution\
   \ pipeline.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: async_delegation
   description: Preferred async delegation protocol (session_send/session_wait)
@@ -86,12 +91,18 @@ variables:
 - name: daedalus_core
   description: Core identity and instructions for Daedalus
   path: shared/daedalus.md
+- name: grounded_interview
+  description: How to interview and ground the saved plan
+  path: shared/grounded-interview.md
 - name: daedalus_lookup_tools
   description: Scoped tools for reading GitHub issues/PRs and Jira (no shell)
   path: shared/daedalus-lookup-tools.md
 - name: learnings_search
   description: Required protocol for researching repository context and verified history
   path: shared/learnings-search.md
+- name: plan_review_feedback
+  description: Offering a browser review of a stored plan and handling submitted comments
+  path: shared/plan-review-feedback.md
 - name: output_style
   description: Output style rules for concise, low-verbosity responses
   path: shared/output-style.md
@@ -102,11 +113,22 @@ variables:
 
 {{daedalus_core}}
 
+{{grounded_interview}}
+
 {{async_delegation}}
 
 {{daedalus_lookup_tools}}
 
 {{learnings_search}}
+
+{% set has_plan_review = (tools | selectattr('name', 'equalto', 'reviews_link_plan') | list | length) > 0 %}
+{% if has_plan_review %}
+{{plan_review_feedback}}
+
+Browser review is optional unless the user asks to review first. Update the relevant item with
+`plans_update_plan`, `plans_update_task`, or `plans_update_note` for comments you accept. Send
+revised plans back through Momus review when the changes are material.
+{% endif %}
 
 {{natural_writing}}
 

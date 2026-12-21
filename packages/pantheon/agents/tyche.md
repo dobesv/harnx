@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-deploy
+max_compactions_without_input: 20
 compress_threshold: 800000
 use_tools:
 - bash_exec
@@ -31,7 +32,7 @@ description: "Deployment verification specialist \u2014 produces Go/No-Go deploy
   \ checklists with pre-deployment checks, migration verification, rollback procedures,\
   \ and monitoring plans. Named after Tyche (TY-kee), goddess of fortune who determines\
   \ whether chance favors the prepared.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

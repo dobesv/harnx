@@ -542,7 +542,9 @@ async fn verify_nats_server_version(
     Ok(())
 }
 
-fn parse_major_minor(version: &str) -> Option<(u64, u64)> {
+/// The first `major.minor` in `version`, such as nats-server's own
+/// `--version` output or the version a connected server reports.
+pub(crate) fn parse_major_minor(version: &str) -> Option<(u64, u64)> {
     version.split_whitespace().find_map(|word| {
         let candidate = word.trim_matches(|character: char| {
             !character.is_ascii_digit() && character != '.' && character != 'v'

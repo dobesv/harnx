@@ -3,6 +3,7 @@ use crate::test_support::TestConfigSandbox;
 use harnx_runtime::{
     nats_session_log::{stream_name_for_session, NatsSessionLog, ObserverIdentityLost},
     nats_session_metadata::{SessionInitializer, SessionMetadata, SessionMetadataStore},
+    session_log_layout::SessionLogLayout,
 };
 
 struct Fixture {
@@ -18,6 +19,16 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(None).await
+}
+
+/// A session on the legacy layout, for tests that delete the session's own
+/// stream under an unchanged record.
+async fn legacy_fixture() -> Fixture {
+    fixture_with(Some(SessionLogLayout::Legacy)).await
+}
+
+async fn fixture_with(layout: Option<SessionLogLayout>) -> Fixture {
     harnx_core::require_nextest();
     let nats = harnx_test_bins::spawn_nats_server()
         .await
@@ -29,11 +40,12 @@ async fn fixture() -> Fixture {
     let config = sandbox.config();
     let js = config.nats_jetstream("r2").await.unwrap();
     let store = SessionMetadataStore::ensure(&js, 1).await.unwrap();
+    let mut initializer = SessionInitializer::named("plain", Default::default());
+    if let Some(layout) = layout {
+        initializer = initializer.with_log_layout(layout).unwrap();
+    }
     store
-        .create(&SessionMetadata::new(
-            "reused",
-            SessionInitializer::named("plain", Default::default()),
-        ))
+        .create(&SessionMetadata::new("reused", initializer))
         .await
         .unwrap();
     let key = SessionKey::new(ResolvedAgentTarget::new("plain", "r2"), "reused");
@@ -112,7 +124,7 @@ async fn nats_confirmed_metadata_absence_retires_cached_approval() {
 
 #[tokio::test]
 async fn nats_stream_recreation_without_metadata_change_retires_actor() {
-    let mut f = fixture().await;
+    let mut f = legacy_fixture().await;
     f.js.delete_stream(stream_name_for_session(&f.actor.key.storage_key()))
         .await
         .unwrap();
@@ -140,7 +152,11 @@ async fn nats_confirmed_stream_absence_retires_actor_without_aborting_active_run
         released.await.unwrap();
         let _ = finished.send(());
     })));
-    f.js.delete_stream(stream_name_for_session(&f.actor.key.storage_key()))
+    // A cohort log shares its stream with other sessions, so it is lost the
+    // way the product loses it: deleting the session closes its location,
+    // purges its entries and removes its record, and the observer then
+    // reports the session missing.
+    harnx_runtime::nats_admin::delete_remote_session(&f.config, "r2", "plain", "reused")
         .await
         .unwrap();
     f.actor.refresh_history_snapshot().await;
@@ -265,7 +281,12 @@ async fn nats_session_get_route_returns_503_when_actor_withholds_state() {
     assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
     assert!(!body.contains("\"result\""), "{body}");
     assert!(!body.contains("private challenge"), "{body}");
-    drop(actor.await.unwrap());
+    drop(
+        tokio::time::timeout(Duration::from_secs(30), actor)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
 }
 
 async fn route_get(

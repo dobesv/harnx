@@ -168,13 +168,17 @@ an observed permissions-violation event. `$JS.API.INFO` is required during KV en
 omitting it failed the probe. This is a tested metadata profile, not a least-privilege
 profile for the entire runtime. STREAM API access is broader than one bucket.
 
-Current `operations/nats-permissions.conf` and `operations/permissions.rs` verify
-backend/worker resource APIs with denied-subject events. The stronger
-`multi_replica/operations/permissions.rs` starts a real restricted worker, runs
-one turn through a restricted backend, closes a missing admission with no prompt,
-and performs production session GC through the worker account. The old metadata
-probe alone doesn't prove that lifecycle. Task-event readers have zero server
-consumers; KV watches and worker queues have separate existing consumers.
+Current `operations/nats-permissions.conf` and the `operations/permissions` tests
+verify backend/worker resource APIs with denied-subject events. Only those tests
+prove the roles' grants: their connections log in as `a2a_backend` or `worker`.
+`multi_replica/operations/permissions.rs` runs the profile with a real worker
+daemon and backend, completes one turn and closes a missing admission with no
+prompt, but it doesn't prove the grants. Its A2A store client logs in as
+`a2a_backend`; the worker daemon, the runner's session connections and session
+GC connect through harnx configuration, which authenticates with a token or a
+TLS client certificate and can't send the profile's passwords, so they run as
+the anonymous admin. Task-event readers have zero server consumers; KV watches
+and worker queues have separate existing consumers.
 
 NATS wildcard tokens can't split slash-containing KV keys, so the fixture grants
 trusted services broad KV token access rather than claiming per-path lease ACLs.

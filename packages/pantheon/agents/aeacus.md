@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-reviewer
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -32,7 +33,7 @@ use_tools:
 description: "Pragmatic engineer \u2014 evaluates code review findings through the\
   \ lens of real-world production impact, blast radius, and failure modes. Named after\
   \ Aeacus (EE-uh-kus), keeper of the Underworld's records who ensured completeness.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

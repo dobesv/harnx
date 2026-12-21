@@ -31,6 +31,10 @@ pub struct BuildToolEvalContextParams<'a> {
     pub config: &'a GlobalConfig,
     pub instance_id: &'a ServerScope,
     pub agent_use_tools: Option<&'a str>,
+    /// Model completion snapshot and its agent. Fresh calls use resolved_tools
+    /// exactly; resumed inputs without it reselect against the discovered catalog.
+    /// Non-model contexts use their config and explicit selector overrides.
+    pub model_input: Option<&'a Input>,
     pub current_agent_package: Option<String>,
     pub working_dir: Option<&'a Path>,
     pub prepare_handoff_fn: Option<Arc<PrepareHandoffFn>>,
@@ -58,6 +62,7 @@ impl<'a> BuildToolEvalContextParams<'a> {
             config,
             instance_id,
             agent_use_tools: None,
+            model_input: None,
             current_agent_package: None,
             working_dir: None,
             prepare_handoff_fn: None,

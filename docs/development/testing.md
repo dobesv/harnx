@@ -137,6 +137,16 @@ shapes caused 23 of 31 CI failures in one sample of 100 runs. The `ci` profile's
 hang, so an in-test backstop only has to beat 240s and say something more useful
 than a SIGKILL would.
 
+Driving tool calls through the real NATS tool path (`eval_tool_calls` against a
+tool-server subprocess such as `harnx-plans-tools`) costs ~20–30 ms per call
+in debug builds on Linux (including ~5 ms if `build_tool_eval_context` runs
+per call) and several times more on macOS CI runners. Tests that issue many
+tool calls should reuse one `ToolEvalContext` per worker, keep sequential call
+counts small or run independent calls concurrently with a bounded semaphore
+(see `crates/harnx-runtime/tests/it/bash_script_mode/review_scale.rs`), and stay
+well below the CI 240s terminate limit (`60s` `slow-timeout` × 4 in
+`.config/nextest.toml`).
+
 When one of these tests fails, check a passing run's timings for the same block
 before blaming the test. If the whole block is slow, the margin is the bug.
 
@@ -223,6 +233,16 @@ let client = Client::builder()
 ```
 
 Tests inherit `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars from the test runner's environment. Sandboxing that strips these variables exposes the real header-handling behavior. The `Accept` multi-field parsing fix (`HeaderMap::get_all`) ensures repeated fields behave identically to comma-joined values.
+
+### Ephemeral ports in child-process tests
+
+Never reserve a port by binding `TcpListener::bind("127.0.0.1:0")`, dropping the
+listener, and passing that port to a child process: another parallel test can
+claim the port in the gap. Let the child bind its own port (harnx-review local
+mode always does; OAuth-mode tests pass `--addr 127.0.0.1:0` with
+`--auth-config`), and parse the bound address from its stderr listening line when
+the test needs to connect (`listening_base` and `hosted_listening_base` in
+`crates/harnx-review/tests/it/local_mode/process.rs`).
 
 ### NATS/GC tests: CI coverage and isolation
 
@@ -311,6 +331,100 @@ stress runs. `journal_layout.rs` checks each journal lookup lists only its own
 round this way, and `nats_tool_provider/tool_round.rs` that a provider opens
 the journal once.
 
+### Worker e2e tests with tool servers and prompt capture
+
+When a worker e2e test runs `WorkerDaemonConfig::managing("local", ...)` against
+a test broker configured in `nats_servers/local.yaml` (such as `TestEnv` in
+`crates/harnx-runtime/tests/it/nats_agent_variables_e2e.rs`),
+`nats_servers/local.yaml` only routes sessions and leases:
+
+- **Pass the NATS handoff env to managed tool servers.** `build_server_reconciler`
+  (`resolve_local_nats_server_config`) and `refresh_nats_tool_declarations`
+  (`has_broker_address`) do not read `nats_servers/*.yaml`. Without
+  `HARNX_NATS_URL` and `HARNX_NATS_TOKEN`, the worker launches managed tool
+  servers against its own auto-managed broker (in `HARNX_DATA_DIR`) and skips
+  broker tool discovery while the test session listens on `spawn_nats_server`.
+  Set both `HARNX_NATS_URL` and `HARNX_NATS_TOKEN` together (any non-empty token
+  such as `"unused"` works on an unauthenticated test broker; `HARNX_NATS_URL`
+  alone fails `resolve_local_nats_server_config`). When a test launches another
+  workspace binary such as `harnx-review`, ensure it is built via
+  `workspace_binary` (`crates/harnx-runtime/tests/it/common/mod.rs`) and point
+  its cache root (`HARNX_REVIEW_CACHE_ROOT`) into the test temp dir; without it
+  the process uses the shared `<user cache dir>/harnx-review`.
+- **Rebuild spawned tool-server and sibling binaries explicitly.** `nextest`
+  builds only the crates it tests, and `workspace_binary` looks in
+  `target/debug` next to the test executable and runs `cargo build -p <pkg>`
+  only when the binary is missing. After editing a tool server (such as
+  `harnx-plans-tools`) or a shared library crate, run `cargo build -p <pkg>`
+  (or `cargo build --workspace`) before running targeted `nextest` tests, or they
+  will execute the stale binary in `target/debug`.
+- **Populate `input.resolved_tools` in `AgentCallFn` prompt-capture stubs.** In
+  production, `prepare_completion_data` (`crates/harnx-runtime/src/config/input.rs`)
+  populates `input.resolved_tools` with
+  `Some(config.read().select_tools(input.agent()).unwrap_or_default())` before
+  calling `build_messages` (`Some(vec![])` marks an empty completion catalog,
+  whereas `None` triggers fallback reselection at tool dispatch; see
+  [Model tool admission](runtime.md#model-tool-admission-and-round-snapshots)). A
+  test `AgentCallFn` (`agent_loop.rs`) replaces `call_with_retry_and_fallback` and
+  skips `prepare_completion_data`, so calling `build_messages(input, config)`
+  directly (like `prompt_capturing_call_fn`) leaves `input.resolved_tools` as
+  `None` and renders tool-conditional prompts with `tools = []`. Set
+  `input.resolved_tools` from `config.read().select_tools(input.agent())` (wrapped
+  with `Some(...unwrap_or_default())` if the stub also drives tool rounds) before
+  calling `build_messages` when testing rendered prompts with resolved tools
+  (`prompt_and_tools_capturing_call_fn` in
+  `crates/harnx-runtime/tests/it/nats_agent_variables_e2e.rs`).
+
+### Tests that touch a session's log
+
+A new session keeps its log in a shared stream, at the location its metadata
+record names (see [Sessions](sessions.md)). A test that opens, deletes or
+counts requests on `SESSION_<hash>` directly is testing the legacy layout
+whether it means to or not.
+
+- Find the log through the record: `session_log_location(&metadata)` gives the
+  location, and its `stream`, `entries_filter()`, `entry_subject(n)` and
+  `entry_number(subject)` name what to read, purge or match. harnx-serve tests
+  use `recorded_log_location` in `test_support/log_layout.rs`; the runtime
+  replay `Fixture::with_layout` in `tests/it/nats_observer_replay/fixture.rs`
+  maps interception to the stream holding the log; its cohort test checks that
+  reads reach the proxy.
+- Pin the legacy layout only when the test is about it (single-message
+  deletion, a stream that vanishes under an unchanged record, the exact legacy
+  request sequence): `with_log_layout(SessionLogLayout::Legacy)` on the
+  initializer, or the fixture's `legacy()` constructor. Leave shared fixture
+  defaults on the default layout, and when a pin takes a behaviour's only test
+  off it, add a cohort twin that asserts the property instead of the wire
+  shape.
+- Cohort entry reads use exact `last_by_subj` or a `next_by_subj` prefix
+  walk, not a physical `seq` lookup; an append reads the tail before it
+  publishes. A fault or counter keyed on `seq` or on `STREAM.INFO` misses these
+  reads. A proxy that counts entry reads should not count the tail probe
+  (`last_by_subj` with the prefix wildcard).
+- For an append-fence race, `TailGate::start` can consume injections on attach
+  or planning reads before the append. In `nats_session/cohort_layout_support.rs`,
+  `TailGate::watching` with `Watch::AppendTail` uses the preceding walk to target
+  the append's tail read; choose `skip` for any intervening plans and assert
+  the expected `fired()` count and zero `misfired()`. In `cohort_admission.rs`,
+  an early plan probe is indistinguishable from the append's probe after a walk.
+- Independent cases in one test that reuse a server should use distinct session
+  IDs: the process-wide location cache is keyed by server ID and storage key,
+  not by fixture or iteration. A new server ID has a cold cache. See
+  `nats_session/observed/tests/cohort_cancel.rs` and `nats_session_log/location.rs`.
+- Inject a read failure with an error code no reader retries (the serve fault
+  proxy uses 10999). Cohort reads retry 10008 inside a 15-second recovery
+  window, so a 503 with that code looks like a hang.
+- Deleting a cohort session through `delete_remote_session` closes its
+  location, purges its entries and removes its record. A shared stream refuses
+  single-message deletion (`deny_delete`), so "one entry disappears" has no
+  cohort form.
+- "Nothing was created" must hold for both prefixes. An assertion that names
+  only `SESSION_` passes on a cohort session whatever happened: compare the
+  broker's stream names before and after.
+- To restore a record a test removed, write back the bytes it read.
+  `SessionMetadata::new` mints a new log location, so a rebuilt record points
+  at an empty log.
+
 ### Exact serialized-envelope tests and provenance clocks
 
 Tests that assert exact serialized `CallToolResult` byte boundaries through
@@ -338,3 +452,35 @@ non-obvious pitfalls:
   Use distinct, equal-width `call_id`s (such as `"size"`, `"fits"`, `"over"`)
   for sizing, exact-fit, and cap-minus-one requests so neither boundary triggers
   a replay or shifts envelope byte length.
+
+### Shared-cache and `preparing` tests in `harnx-review`
+
+Tests in `crates/harnx-review/tests/it/` exercise cross-process OS locks and
+detached preparation jobs:
+
+- **Retry `preparing` when `prepare_wait` is short, and assert order instead of latency**:
+  `fixture_config` (`crates/harnx-review/tests/it/fixtures.rs`) sets
+  `prepare_wait` to 120 s (and `failure_backoff` to 0) so unrelated tests finish
+  cold clones in one call. Tests that shorten `prepare_wait` (such as 300 ms in
+  `crates/harnx-review/tests/it/preparing.rs`) must use a retry helper like
+  `compare_until_ready` for setup or completion rather than unwrapping a cold
+  request directly: on a contended host, even a local fixture clone can exceed
+  a short `prepare_wait` and return `503 preparing`. To prove non-blocking
+  concurrency, hold git behind an explicit barrier with a long `prepare_wait`
+  and check completion order (as `preparing_slow_refresh_does_not_hold_up_later_requests`
+  does) instead of asserting a wall-clock latency cap.
+- **Spawn separate worker processes for cross-process lock and supervisor tests**:
+  `open_lock_file` opens a fresh descriptor per lock acquisition, so two Tokio
+  tasks in one process already exclude each other on `flock`, **but** testing
+  inherited lock descriptors across the git supervisor, `SIGKILL` recovery, and
+  multi-process shared-cache races requires separate processes (`Worker` in
+  `crates/harnx-review/tests/it/shared_cache.rs` re-executing the test binary
+  with `--exact` on `shared_cache::worker_entry`). Keep `#[cfg(unix)]` module
+  gates in `crates/harnx-review/tests/it/main.rs` on Unix-only race modules
+  (`shared_cache`, `shared_cache_races`) so Windows builds stay green.
+- **Switch `FixtureState.id` before each repository in multi-repo tests**:
+  The mock GitHub server in `crates/harnx-review/tests/it/fixtures.rs` serves
+  one repository ID at a time from `FixtureState.id`. Set `f.state.id` before
+  each repository's authorization or `ListHeads` inventory call rather than
+  running interleaved multi-repository clones against one fixture without
+  updating it.

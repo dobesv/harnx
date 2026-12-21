@@ -522,6 +522,7 @@ async fn script_usage_reads_the_report_and_no_base64_is_stored() {
                     content: vec![],
                     user_surfaces: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 handoff_selection: None,
                 timestamp: None,

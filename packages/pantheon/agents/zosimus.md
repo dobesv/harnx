@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+max_compactions_without_input: 20
 compress_threshold: 800000
 use_tools:
 - bash_exec
@@ -35,7 +36,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Deep investigation agent — performs multi-step code analysis, reproduces bugs, validates hypotheses, and caches findings as plan notes for other agents. Executes targeted diagnostics and probe scripts without modifying repository source files. Named after Zosimus, the careful investigator.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -49,6 +50,9 @@ variables:
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
+- name: gh_pr_lookup
+  description: Pull request lookups through the gh CLI
+  path: shared/gh-pr-lookup.md
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
@@ -66,6 +70,8 @@ variables:
 {{zosimus_core}}
 
 {{issue_tracker_lookup}}
+
+{{gh_pr_lookup}}
 
 {% set has_sandbox = (tools | selectattr('name', 'equalto', 'sandbox_connect') | list | length) > 0 %}
 {% if has_sandbox %}

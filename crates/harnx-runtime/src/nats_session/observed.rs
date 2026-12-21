@@ -11,6 +11,7 @@ mod append;
 mod approval;
 mod recovery;
 pub(super) use append::steered_rows_outstanding_metadata;
+pub use recovery::observed_activation_may_be_pending;
 mod follow;
 mod hitl;
 mod interaction;
@@ -39,6 +40,10 @@ pub struct ObservedPrompt {
     observer: Arc<tokio::sync::Mutex<Option<crate::nats_event_sink::SessionObserver>>>,
     reader: crate::nats_session_log::DurableObserver,
     initial_cut: crate::nats_session_log::ObserverCut,
+    /// The plan through `initial_cut` the receipt was decided from, when
+    /// admission had one. The follower takes it and advances it rather than
+    /// reading the log from the start again.
+    initial_plan: Arc<tokio::sync::Mutex<Option<crate::observer_replay::ReplayPlan>>>,
 }
 
 impl std::fmt::Debug for ObservedPrompt {

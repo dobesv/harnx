@@ -56,7 +56,10 @@ impl TranscriptEdit {
 }
 
 /// Include the call's links and result, without crossing into later activity.
-fn tool_block_end(transcript: &[TranscriptItem], tool_call_id: Option<&str>) -> Option<usize> {
+pub(super) fn tool_block_end(
+    transcript: &[TranscriptItem],
+    tool_call_id: Option<&str>,
+) -> Option<usize> {
     let id = tool_call_id?;
     let call = transcript.iter().rposition(|item| {
         matches!(item,
@@ -135,6 +138,10 @@ pub(super) fn upsert_invocation(
         .as_ref()
         .and_then(|progress| tool_block_end(transcript, progress.snapshot.tool_call_id.as_deref()))
         .unwrap_or(transcript.len());
+    let tool_call_id = update
+        .progress
+        .as_ref()
+        .and_then(|progress| progress.snapshot.tool_call_id.clone());
     transcript.insert(
         position,
         TranscriptItem::SubAgentSession {
@@ -142,6 +149,7 @@ pub(super) fn upsert_invocation(
             status: update.status,
             invocation_id: Some(invocation_id),
             progress: update.progress,
+            tool_call_id,
         },
     );
     RowChange::Created(position)
@@ -162,8 +170,10 @@ fn update_invocation(
         .as_ref()
         .is_some_and(SubAgentInvocationProgress::is_terminal)
     {
-        return RowChange::Rejected;
+        return settled_rebind(transcript, index, update);
     }
+    // A first preview may lack correlation; bind it once a later snapshot
+    // supplies the call ID.
     let needs_origin = progress
         .as_ref()
         .is_none_or(|p| p.snapshot.tool_call_id.is_none());
@@ -171,22 +181,73 @@ fn update_invocation(
     if update.progress.is_some() {
         *progress = update.progress;
     }
-    let tool_call_id = progress
+    let watcher = progress
         .as_ref()
         .and_then(|p| p.snapshot.tool_call_id.clone());
-    if needs_origin {
-        if let Some(position) = tool_block_end(transcript, tool_call_id.as_deref()) {
-            // A first preview may lack correlation. Bind it once a later
-            // snapshot supplies the call ID, then keep that position stable.
-            let to = position - usize::from(position > index);
-            if to != index {
-                let row = transcript.remove(index);
-                transcript.insert(to, row);
-                return RowChange::Relocated { from: index, to };
-            }
+    if !(needs_origin || is_later_watcher(transcript, index, watcher.as_deref())) {
+        return RowChange::Updated;
+    }
+    rebind_to_watcher(transcript, index, watcher)
+}
+
+/// Nothing reopens a settled invocation, but a later wait on it (another
+/// `session_wait` after the child finished) takes the row over, so the row
+/// follows that wait like the history rebuild places it. Its snapshot stays.
+fn settled_rebind(
+    transcript: &mut Vec<TranscriptItem>,
+    index: usize,
+    update: RowUpdate,
+) -> RowChange {
+    let watcher = update
+        .progress
+        .filter(SubAgentInvocationProgress::is_terminal)
+        .and_then(|p| p.snapshot.tool_call_id);
+    if !is_later_watcher(transcript, index, watcher.as_deref()) {
+        return RowChange::Rejected;
+    }
+    rebind_to_watcher(transcript, index, watcher)
+}
+
+/// Whether `watcher` is a call issued after the row, such as the next
+/// `session_wait` on the same prompt. A late snapshot from an earlier call
+/// never pulls the row back up.
+fn is_later_watcher(transcript: &[TranscriptItem], index: usize, watcher: Option<&str>) -> bool {
+    let owner = match &transcript[index] {
+        TranscriptItem::SubAgentSession { tool_call_id, .. } => tool_call_id.as_deref(),
+        _ => None,
+    };
+    watcher.is_some_and(|id| {
+        Some(id) != owner
+            && transcript.iter().rposition(|item| {
+                matches!(item, TranscriptItem::ToolCall { id: Some(call), .. } if call == id)
+            }) > Some(index)
+    })
+}
+
+/// The row belongs to the call that last watched it: take that call as owner
+/// and move the row to the end of its block, so it always follows the call
+/// (and a folded run's latest wait) like the history rebuild places it.
+fn rebind_to_watcher(
+    transcript: &mut Vec<TranscriptItem>,
+    index: usize,
+    watcher: Option<String>,
+) -> RowChange {
+    let position = tool_block_end(transcript, watcher.as_deref());
+    if let TranscriptItem::SubAgentSession { tool_call_id, .. } = &mut transcript[index] {
+        if watcher.is_some() {
+            *tool_call_id = watcher;
         }
     }
-    RowChange::Updated
+    let Some(position) = position else {
+        return RowChange::Updated;
+    };
+    let to = position - usize::from(position > index);
+    if to == index {
+        return RowChange::Updated;
+    }
+    let row = transcript.remove(index);
+    transcript.insert(to, row);
+    RowChange::Relocated { from: index, to }
 }
 
 pub(super) fn upsert_legacy(transcript: &mut Vec<TranscriptItem>, update: RowUpdate) -> RowChange {
@@ -206,6 +267,7 @@ pub(super) fn upsert_legacy(transcript: &mut Vec<TranscriptItem>, update: RowUpd
         status: update.status,
         invocation_id: None,
         progress: None,
+        tool_call_id: None,
     });
     RowChange::Created(transcript.len() - 1)
 }

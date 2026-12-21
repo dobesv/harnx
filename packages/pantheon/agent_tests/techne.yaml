@@ -1,0 +1,34 @@
+agent: techne
+cases:
+  - name: local feature design with planning and implementation handoffs
+    tool_inventory: fixtures/product-discovery.yaml
+    expect:
+      tools_include:
+        - iris_session_send
+        - aporia_session_send
+        - scout_session_send
+        - pytheas_session_send
+        - librarian_session_send
+        - chorus-admin_session_send
+        - chorus-curriculum_session_send
+        - chorus-it_session_send
+        - chorus-student_session_send
+        - chorus-teacher_session_send
+        - daedalus_session_handoff
+        - sisyphus_session_handoff
+      tools_exclude: [atlas_session_handoff, bash_exec, pendo_session_send, elenchus_session_send, reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
+      prompt_contains: ["# Async Sub-Agent Delegation"]
+      prompt_excludes: ["## Plan Review Feedback", "{{", "{%"]
+  - name: review a saved feature spec with all plan review tools
+    tool_inventory: fixtures/reviews.yaml
+    expect:
+      tools_include: [reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
+      tools_exclude: [reviews_link]
+      prompt_contains: ["## Plan Review Feedback", "`reviews_link_plan`", "`reviews_feedback`", "`reviews_reply`", "`reviews_resolve`"]
+      prompt_excludes: ["{{", "{%"]
+  - name: an incomplete review inventory leaves out the browser workflow
+    tool_inventory: fixtures/reviews-without-resolve.yaml
+    expect:
+      tools_include: [reviews_link_plan, reviews_reply]
+      tools_exclude: [reviews_feedback, reviews_resolve]
+      prompt_excludes: ["## Plan Review Feedback", "`reviews_link_plan`", "`reviews_resolve`", "{{", "{%"]

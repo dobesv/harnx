@@ -1,7 +1,6 @@
 //! End-to-end coverage for agents whose prompts interpolate variables loaded
-//! from files (the `variables: [{name, path}]` frontmatter used throughout the
-//! pantheon package), and for what a client sees when the worker can't render
-//! the prompt at all.
+//! from files (`variables: [{name, path}]` in agent frontmatter), and for what a
+//! client sees when the worker can't render the prompt at all.
 //!
 //! The worker resolves the agent from its own config dir on activation. If it
 //! skips the file-backed variables, the first template render fails with an
@@ -33,8 +32,7 @@ const BROKEN_AGENT: &str = "brokenagent";
 const UNLOADABLE_AGENT: &str = "unloadableagent";
 const PACKAGE_NAME: &str = "testpkg";
 const PACKAGE_AGENT_STEM: &str = "assembled";
-/// Shared prompt fragments the package agent stitches together, mirroring
-/// `packages/pantheon/agents/shared/*.md`.
+/// Shared prompt fragments the package agent stitches together.
 const PACKAGE_SHARED_FILES: [(&str, &str); 3] = [
     ("core.md", "CORE: you are the assembled agent."),
     ("review.md", "REVIEW: always run the quality gate."),
@@ -137,7 +135,7 @@ impl TestEnv {
         Ok(())
     }
 
-    /// The pantheon layout: a variable whose value is a sibling markdown file.
+    /// A variable whose value is a sibling markdown file.
     fn write_file_backed_variable_agent(&self) -> Result<()> {
         let shared_dir = self.config_dir.join("agents").join("shared");
         std::fs::create_dir_all(&shared_dir)?;
@@ -172,32 +170,27 @@ impl TestEnv {
         )
     }
 
-    /// A package agent assembled from several shared files, plus an inline
-    /// default and a variable left for the caller to supply — the shape every
-    /// pantheon agent has.
-    ///
-    /// Package agents resolve through `<config>/packages/<pkg>/agents/<stem>.md`
-    /// rather than `<config>/agents/<name>.md`, so their `path:` variables
-    /// resolve against a different directory than a plain agent's.
+    fn create_package(&self) -> Result<std::path::PathBuf> {
+        let package = self.config_dir.join("packages").join(PACKAGE_NAME);
+        std::fs::create_dir_all(package.join("agents/shared"))?;
+        std::fs::create_dir_all(package.join("clients"))?;
+        std::fs::write(
+            package.join("package.yaml"),
+            format!("name: {PACKAGE_NAME}\nversion: 0.0.0\n"),
+        )?;
+        // Model references in a package resolve relative to that package.
+        std::fs::copy(
+            self.config_dir.join("clients/openai.yaml"),
+            package.join("clients/openai.yaml"),
+        )?;
+        Ok(package)
+    }
+
     fn write_package_agent(&self) -> Result<()> {
-        let package_dir = self.config_dir.join("packages").join(PACKAGE_NAME);
-        let agents_dir = package_dir.join("agents");
-        std::fs::create_dir_all(agents_dir.join("shared"))?;
-        std::fs::create_dir_all(package_dir.join("clients"))?;
+        let agents_dir = self.create_package()?.join("agents");
         for (file, body) in PACKAGE_SHARED_FILES {
             std::fs::write(agents_dir.join("shared").join(file), body)?;
         }
-        std::fs::write(
-            package_dir.join("package.yaml"),
-            format!("name: {PACKAGE_NAME}\nversion: 0.0.0\n"),
-        )?;
-        // Package agents resolve their model's client name relative to the
-        // package, so the client must live in the package too — the same way
-        // pantheon ships `clients/claude.yaml` for `model: claude:...`.
-        std::fs::write(
-            package_dir.join("clients").join("openai.yaml"),
-            "type: openai\napi_key: sk-test\nmodels:\n  - name: test-model\n    type: chat\n    max_input_tokens: 4096\n",
-        )?;
         std::fs::write(
             agents_dir.join(format!("{PACKAGE_AGENT_STEM}.md")),
             "---\n\
@@ -258,27 +251,6 @@ impl TestEnv {
         });
         tokio::time::sleep(Duration::from_millis(500)).await;
         Ok(handle)
-    }
-
-    /// Link a package straight out of the workspace so the worker loads the
-    /// agents we actually ship, not a stand-in. Returns `None` when the package
-    /// assets are absent (published crates do not carry them).
-    fn link_workspace_package(&self, package: &str) -> Result<Option<()>> {
-        let Some(workspace_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .find(|ancestor| ancestor.join("packages").join(package).is_dir())
-        else {
-            return Ok(None);
-        };
-        let packages_dir = self.config_dir.join("packages");
-        std::fs::create_dir_all(&packages_dir)?;
-        let source = workspace_root.join("packages").join(package);
-        let link = packages_dir.join(package);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&source, &link)?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&source, &link)?;
-        Ok(Some(()))
     }
 
     async fn jetstream(&self) -> Result<async_nats::jetstream::Context> {
@@ -368,6 +340,33 @@ fn prompt_capturing_call_fn(
     })
 }
 
+/// A system prompt and the names of the tools it was rendered with.
+type RenderedPrompt = (String, Vec<String>);
+
+/// Like [`prompt_capturing_call_fn`], but renders with the tools the model
+/// call would offer and records their names, so a test can tell a tool that
+/// never reached the model apart from a template that ignored it.
+fn prompt_and_tools_capturing_call_fn(
+    captured: Arc<std::sync::Mutex<Option<RenderedPrompt>>>,
+) -> harnx_runtime::agent_loop::AgentCallFn {
+    let prompt = Arc::new(std::sync::Mutex::new(None));
+    let inner = prompt_capturing_call_fn(Arc::clone(&prompt));
+    Arc::new(move |input, config, abort| {
+        // Resolve tools the way `prepare_completion_data` does before it
+        // builds the request, so the prompt renders with the same `tools`.
+        input.resolved_tools = config.read().select_tools(input.agent());
+        let tools = input
+            .resolved_tools
+            .iter()
+            .flatten()
+            .map(|tool| tool.name.clone())
+            .collect();
+        let reply = inner(input, config, abort);
+        *captured.lock().unwrap() = prompt.lock().unwrap().take().map(|p| (p, tools));
+        reply
+    })
+}
+
 fn fixed_reply_call_fn(reply: &'static str) -> harnx_runtime::agent_loop::AgentCallFn {
     Arc::new(move |_input, _config, _abort| {
         Box::pin(async move {
@@ -451,7 +450,7 @@ async fn worker_renders_agent_prompt_with_file_backed_variables() -> Result<()> 
     Ok(())
 }
 
-/// A pantheon-shaped package agent: several `path:` fragments, an inline
+/// A package agent with several `path:` fragments, an inline
 /// `default:`, and one variable persisted by the session initializer. All of
 /// them must be interpolated into the prompt the model receives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -514,64 +513,88 @@ async fn worker_assembles_package_agent_prompt_from_multiple_files() -> Result<(
     Ok(())
 }
 
-/// The real thing: activate a shipped pantheon agent, whose prompt is stitched
-/// together from a dozen `shared/*.md` fragments. This is the case from #1365,
-/// driven through the worker rather than a stand-in package.
+/// The worker must discover a package server before rendering the first
+/// prompt, and filter its declarations separately for each session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn worker_activates_shipped_pantheon_agent() -> Result<()> {
+async fn worker_renders_package_tools_on_first_turn() -> Result<()> {
     require_nextest();
-
     let Some(server) = spawn_nats_server().await? else {
         eprintln!("skipping: nats-server not available");
         return Ok(());
     };
-
+    common::workspace_binary("harnx-review")?;
     let env = TestEnv::new(server)?;
-    if env.link_workspace_package("pantheon")?.is_none() {
-        eprintln!("skipping: packages/pantheon not available");
-        return Ok(());
+    let package = env.create_package()?;
+    std::fs::create_dir_all(package.join("tool_servers"))?;
+    std::fs::write(
+        package.join("tool_servers/reviews.yaml"),
+        "command: harnx-review\n",
+    )?;
+    std::fs::write(package.join("agents/shared/intro.md"), "Review fixture")?;
+    let agents = [
+        ("revision", "reviews_link", "reviews_link_plan"),
+        ("plan", "reviews_link_plan", "reviews_link"),
+    ];
+    let template = "{{ intro }}:{% for tool in tools %} [{{ tool.name }}]{% endfor %}";
+    for (name, link, _) in agents {
+        let body = format!(
+            "---
+model: openai:test-model
+use_tools: [{link}, reviews_feedback, reviews_reply, reviews_resolve]
+variables:
+  - name: intro
+    description: Introduction
+    path: shared/intro.md
+---
+{template}
+"
+        );
+        std::fs::write(package.join(format!("agents/{name}.md")), body)?;
     }
+
+    // Worker tool servers connect through the NATS handoff. Without it the
+    // worker starts its own embedded broker for them, and they register
+    // where the session never looks. The test server has no auth, so any
+    // token is accepted.
+    let _guards = [
+        EnvVarGuard::set_os("HARNX_NATS_URL", env.server.url().into()),
+        EnvVarGuard::set_os("HARNX_NATS_TOKEN", "unused".into()),
+        // Keep the review server's clone cache inside the test's temp dir.
+        EnvVarGuard::set_path(
+            "HARNX_REVIEW_CACHE_ROOT",
+            &env._root.path().join("review-cache"),
+        ),
+    ];
 
     let captured = Arc::new(std::sync::Mutex::new(None));
     let worker = env
         .spawn_worker_with(
-            "worker-pantheon",
-            prompt_capturing_call_fn(Arc::clone(&captured)),
+            "worker-reviews",
+            prompt_and_tools_capturing_call_fn(Arc::clone(&captured)),
             &[],
         )
         .await?;
 
-    let turn = env.run_turn("pantheon/sisyphus", "agent-pantheon").await?;
-    assert_eq!(
-        turn.error, None,
-        "a shipped pantheon agent must activate cleanly"
-    );
-
-    let prompt = captured
-        .lock()
-        .unwrap()
-        .clone()
-        .context("worker must have built a system message for the turn")?;
-    // The variable that broke in the original report.
-    let core = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .find(|a| a.join("packages/pantheon").is_dir())
-            .expect("workspace root")
-            .join("packages/pantheon/agents/shared/sisyphus.md"),
-    )?;
-    let core_head = core
-        .lines()
-        .find(|line| line.len() > 20)
-        .unwrap_or_default();
-    assert!(
-        prompt.contains(core_head),
-        "prompt must contain shared/sisyphus.md; looked for {core_head:?}"
-    );
-    assert!(
-        !prompt.contains("{{"),
-        "prompt must be fully interpolated; got:\n{prompt}"
-    );
+    for (name, link, excluded) in agents {
+        let agent = format!("{PACKAGE_NAME}/{name}");
+        let turn = env.run_turn(&agent, &format!("reviews-{name}")).await?;
+        assert_eq!(turn.error, None, "{agent} must activate cleanly");
+        let (prompt, tools) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .context("missing model request")?;
+        assert!(prompt.contains("Review fixture:"), "{agent}: {prompt}");
+        for tool in [link, "reviews_feedback", "reviews_reply", "reviews_resolve"] {
+            assert!(tools.iter().any(|t| t == tool), "{agent}: {tools:?}");
+            assert!(prompt.contains(&format!("[{tool}]")), "{agent}: {prompt}");
+        }
+        assert!(!tools.iter().any(|t| t == excluded), "{agent}: {tools:?}");
+        assert!(
+            !prompt.contains(&format!("[{excluded}]")),
+            "{agent}: {prompt}"
+        );
+    }
 
     worker.abort();
     let _ = worker.await;
@@ -778,58 +801,5 @@ async fn client_ends_turn_when_worker_vanishes_without_writing() -> Result<()> {
         error.contains("stopped without answering"),
         "error must explain the worker vanished, got: {error}"
     );
-    Ok(())
-}
-
-#[test]
-fn shared_orchestrator_prompts_keep_workflow_without_run_limit_prose() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find(|path| path.join("packages/pantheon").is_dir())
-        .context("workspace root")?;
-    for (name, workflow) in [
-        (
-            "atlas",
-            vec![
-                "## Task Registration",
-                "## Plan Registration",
-                "mark the task as active",
-                "## Task Verification (Argus)",
-                "## Responding to PR Feedback",
-            ],
-        ),
-        (
-            "sisyphus",
-            vec![
-                "## Task Handling",
-                "## Plan Management",
-                "github_issue",
-                "external_task_url",
-                "### Research Before Acting",
-            ],
-        ),
-    ] {
-        let prompt = std::fs::read_to_string(
-            root.join(format!("packages/pantheon/agents/shared/{name}.md")),
-        )?;
-        for absent in [
-            "token_budget",
-            "Delegation Run Limits",
-            "termination.public_progress",
-            "inherited_deadline",
-            "local_invocation",
-        ] {
-            assert!(
-                !prompt.contains(absent),
-                "{name}: tool-local advice leaked into shared prompt: {absent}"
-            );
-        }
-        for present in workflow {
-            assert!(
-                prompt.contains(present),
-                "{name}: unrelated workflow lost: {present}"
-            );
-        }
-    }
     Ok(())
 }

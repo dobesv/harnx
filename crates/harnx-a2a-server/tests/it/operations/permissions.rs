@@ -10,9 +10,16 @@ use a2a_lf::{Message, Part, Role};
 use anyhow::{Context, Result};
 use async_nats::{
     header::{NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, NATS_MESSAGE_ID, NATS_MESSAGE_TTL},
-    jetstream,
+    jetstream::{
+        self,
+        consumer::{
+            push::{Ordered, OrderedConfig},
+            DeliverPolicy,
+        },
+    },
 };
 use chrono::Utc;
+use futures::{StreamExt, TryStreamExt};
 use harnx_a2a_server::{
     exports::{AgentCardMeta, Export},
     identity::Principal,
@@ -22,12 +29,15 @@ use harnx_a2a_server::{
     },
 };
 use harnx_core::crypto::sha256;
+use harnx_nats_common::leader_reads;
 use harnx_runtime::{
     nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease},
     nats_session_metadata::{SessionMetadataStore, SESSION_METADATA_BUCKET},
-    session_log_layout::CohortLocation,
+    session_log_layout::{CohortLocation, CohortStream},
 };
 use std::time::Duration;
+
+mod flow_control;
 
 pub const TASK_STREAM_NAME: &str = "HARNX_A2A_TASK_EVENTS";
 
@@ -99,24 +109,12 @@ async fn restricted_backend_permissions_positive_and_negative() -> Result<()> {
 }
 
 async fn backend_permissions_flow() -> Result<()> {
-    let config = load_permissions_config();
-    let (_broker, url, _) = Broker::start_with_config(&config).await?;
-
-    let (errors, mut error_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = async_nats::ConnectOptions::new()
-        .user_and_password("a2a_backend".into(), "a2a_backend_test_password".into())
-        .event_callback(move |event| {
-            let errors = errors.clone();
-            async move {
-                if let async_nats::Event::ServerError(error) = event {
-                    let _ = errors.send(error.to_string());
-                }
-            }
-        })
-        .connect(&url)
-        .await?;
-
-    let js = jetstream::new(client.clone());
+    let Restricted {
+        _broker,
+        client,
+        mut error_rx,
+        js,
+    } = Restricted::start("a2a_backend", "a2a_backend_test_password").await?;
 
     // 1. Positive: metadata ensure and task event stream provisioning
     let metadata = SessionMetadataStore::ensure(&js, 1).await?;
@@ -252,6 +250,8 @@ async fn backend_permissions_flow() -> Result<()> {
     )
     .await?;
 
+    backend_cannot_list_or_delete_cohort_streams(&client, &mut error_rx).await?;
+
     // 9. Negative: Backend attempting unapproved subject
     expect_permissions_violation(
         &client,
@@ -263,6 +263,59 @@ async fn backend_permissions_flow() -> Result<()> {
 
     lease.release().await?;
     Ok(())
+}
+
+/// The backend neither lists streams nor deletes a cohort stream: only the
+/// worker's sweeps do either.
+async fn backend_cannot_list_or_delete_cohort_streams(
+    client: &async_nats::Client,
+    error_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    expect_permissions_violation(client, error_rx, "$JS.API.STREAM.LIST", "{}").await?;
+    let location = CohortLocation::mint(Some("test-agent"), "backend_perm_session", Utc::now())?;
+    expect_permissions_violation(
+        client,
+        error_rx,
+        format!("$JS.API.STREAM.DELETE.{}", location.stream),
+        "{}",
+    )
+    .await
+}
+
+/// A broker running this profile, and a client for one of its users with the
+/// server errors the broker sends that client, such as permission violations.
+struct Restricted {
+    _broker: Broker,
+    client: async_nats::Client,
+    error_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    js: jetstream::Context,
+}
+
+impl Restricted {
+    async fn start(user: &str, password: &str) -> Result<Self> {
+        let config = load_permissions_config();
+        let (_broker, url, _) = Broker::start_with_config(&config).await?;
+        let (errors, error_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = async_nats::ConnectOptions::new()
+            .user_and_password(user.into(), password.into())
+            .event_callback(move |event| {
+                let errors = errors.clone();
+                async move {
+                    if let async_nats::Event::ServerError(error) = event {
+                        let _ = errors.send(error.to_string());
+                    }
+                }
+            })
+            .connect(&url)
+            .await?;
+        let js = jetstream::new(client.clone());
+        Ok(Self {
+            _broker,
+            client,
+            error_rx,
+            js,
+        })
+    }
 }
 
 /// Publish to a forbidden subject and assert the broker answers with a
@@ -279,9 +332,12 @@ async fn expect_permissions_violation(
     let violation = tokio::time::timeout(Duration::from_secs(5), error_rx.recv())
         .await?
         .context("permissions violation event")?;
+    // The server names the subject, so a violation left over from an
+    // earlier step can't pass for this one.
+    let expected = format!("Permissions Violation for Publish to \"{subject}\"");
     assert!(
-        violation.contains("Permissions Violation"),
-        "expected Permissions Violation for {payload} on {subject:?}, got: {violation}"
+        violation.contains(&expected),
+        "expected {expected:?} for {payload}, got: {violation}"
     );
     Ok(())
 }
@@ -295,24 +351,12 @@ async fn restricted_worker_permissions_positive_and_negative() -> Result<()> {
 }
 
 async fn worker_permissions_flow() -> Result<()> {
-    let config = load_permissions_config();
-    let (_broker, url, _) = Broker::start_with_config(&config).await?;
-
-    let (errors, mut error_rx) = tokio::sync::mpsc::unbounded_channel();
-    let client = async_nats::ConnectOptions::new()
-        .user_and_password("worker".into(), "worker_test_password".into())
-        .event_callback(move |event| {
-            let errors = errors.clone();
-            async move {
-                if let async_nats::Event::ServerError(error) = event {
-                    let _ = errors.send(error.to_string());
-                }
-            }
-        })
-        .connect(&url)
-        .await?;
-
-    let js = jetstream::new(client.clone());
+    let Restricted {
+        _broker,
+        client,
+        mut error_rx,
+        js,
+    } = Restricted::start("worker", "worker_test_password").await?;
     let storage_key = "worker_perm_session";
 
     // 1. Positive: Worker execution lease acquisition (sessions/{storage}/lock)
@@ -349,21 +393,13 @@ async fn worker_permissions_flow() -> Result<()> {
     );
 
     // 3. Negative: Worker attempting to publish directly to A2A task events (a2a.tasks.>)
-    client
-        .publish(
-            format!("a2a.tasks.{storage_key}.task-uuid-1"),
-            "denied".into(),
-        )
-        .await?;
-    client.flush().await?;
-
-    let violation2 = tokio::time::timeout(Duration::from_secs(5), error_rx.recv())
-        .await?
-        .context("task events publish violation event")?;
-    assert!(
-        violation2.contains("Permissions Violation"),
-        "expected Permissions Violation for task events, got: {violation2}"
-    );
+    expect_permissions_violation(
+        &client,
+        &mut error_rx,
+        format!("a2a.tasks.{storage_key}.task-uuid-1"),
+        "denied",
+    )
+    .await?;
 
     lease.release().await?;
     Ok(())
@@ -410,6 +446,156 @@ async fn cohort_session_log_flow(user: &str, password: &str) -> Result<()> {
     let message = stream.get_last_raw_message_by_subject(&subject).await?;
     assert_eq!(message.payload.as_ref(), b"entry");
     Ok(())
+}
+
+/// The worker's part in removing cohort session logs from a stream two
+/// sessions share: the stream listing both hourly sweeps make, a purge of one
+/// session's entries that leaves the other's, a follower on the session left,
+/// and deleting the stream once it is empty.
+#[tokio::test]
+async fn restricted_worker_can_list_purge_follow_and_delete_cohort_streams() -> Result<()> {
+    harnx_core::require_nextest();
+    tokio::time::timeout(DEADLINE, worker_cohort_stream_flow())
+        .await
+        .context("worker cohort stream deadline")?
+}
+
+async fn worker_cohort_stream_flow() -> Result<()> {
+    let Restricted {
+        _broker,
+        client,
+        mut error_rx,
+        js,
+    } = Restricted::start("worker", "worker_test_password").await?;
+    SessionMetadataStore::ensure(&js, 1).await?;
+
+    let created_at = Utc::now();
+    let target = CohortLocation::mint(Some("test-agent"), "cohort_gc_target", created_at)?;
+    let sibling = CohortLocation::mint(Some("test-agent"), "cohort_gc_sibling", created_at)?;
+    assert_eq!(
+        target.stream, sibling.stream,
+        "one cohort stream holds both"
+    );
+    let stream = js.create_stream(target.stream_config(1)?).await?;
+    append_cohort_entries(&js, &target, 2).await?;
+    append_cohort_entries(&js, &sibling, 1).await?;
+
+    let first_entries = sweep_listing(&js).await?;
+    assert!(
+        first_entries.contains(&target.entry_subject(1))
+            && first_entries.contains(&sibling.entry_subject(1)),
+        "the listing finds both sessions' logs: {first_entries:?}"
+    );
+
+    // Removing one session's log, as the cohort purge does: by its entries' filter.
+    let purged = stream.purge().filter(target.entries_filter()).await?;
+    assert_eq!(purged.purged, 2, "the target's two entries are purged");
+    assert!(stream
+        .get_last_raw_message_by_subject(&target.entry_subject(1))
+        .await
+        .is_err());
+    let follower = follow(
+        &client,
+        &stream,
+        sibling.entries_filter(),
+        DeliverPolicy::All,
+    )
+    .await?;
+    let first = &collect_within(follower, 1).await?[0];
+    assert_eq!(
+        first.subject.as_str(),
+        sibling.entry_subject(1),
+        "the sibling's entry is left"
+    );
+
+    stream.purge().filter(sibling.entries_filter()).await?;
+    js.delete_stream(&target.stream)
+        .await
+        .context("worker deletes the empty cohort stream")?;
+    assert!(
+        error_rx.try_recv().is_err(),
+        "unexpected permission error in the worker's cohort operations"
+    );
+    Ok(())
+}
+
+/// The requests both hourly sweeps make to find session logs: the stream
+/// listing `list_orphan_session_streams` makes (`$JS.API.STREAM.LIST`), then
+/// each cohort stream's first-entry subjects, the leader read its prefix
+/// listing makes. The product function is not called: it connects through a
+/// runtime configuration, which authenticates with a token or a TLS
+/// certificate. async-nats does not send a user and password written in the
+/// URL, so here it would connect as the anonymous admin and prove nothing.
+async fn sweep_listing(js: &jetstream::Context) -> Result<Vec<String>> {
+    let names: Vec<String> = js
+        .streams()
+        .map_ok(|info| info.config.name)
+        .try_collect()
+        .await
+        .context("worker lists the streams")?;
+    let mut first_entries = Vec::new();
+    for stream in names.iter().filter_map(|name| CohortStream::parse(name)) {
+        let subjects =
+            leader_reads::subjects(js, &stream.name, &stream.first_entries_filter()).await?;
+        first_entries.extend(subjects.into_keys());
+    }
+    Ok(first_entries)
+}
+
+/// Entries 1 to `count` of `location`'s log, each acknowledged.
+async fn append_cohort_entries(
+    js: &jetstream::Context,
+    location: &CohortLocation,
+    count: u64,
+) -> Result<()> {
+    for number in 1..=count {
+        js.publish(location.entry_subject(number), "entry".into())
+            .await?
+            .await?;
+    }
+    Ok(())
+}
+
+/// An ordered push consumer on `stream`'s messages on `filter_subject`: the
+/// consumer the session log's follower creates, on a legacy session's own
+/// stream or, filtered to the session's entries, on a shared cohort stream.
+async fn follow(
+    client: &async_nats::Client,
+    stream: &jetstream::stream::Stream,
+    filter_subject: String,
+    deliver_policy: DeliverPolicy,
+) -> Result<Ordered> {
+    stream
+        .create_consumer(OrderedConfig {
+            deliver_subject: client.new_inbox(),
+            filter_subject,
+            deliver_policy,
+            ..Default::default()
+        })
+        .await
+        .context("create a follower")?
+        .messages()
+        .await
+        .context("start the follower")
+}
+
+/// The first `count` items `stream` yields, waiting at most 30 seconds for
+/// all of them.
+async fn collect_within<S, T, E>(mut stream: S, count: usize) -> Result<Vec<T>>
+where
+    S: futures::Stream<Item = std::result::Result<T, E>> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut received = Vec::with_capacity(count);
+    while received.len() < count {
+        let next = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .with_context(|| format!("{} of {count} arrived in 30 s", received.len()))?
+            .with_context(|| format!("the stream ended after {} of {count}", received.len()))?;
+        received.push(next?);
+    }
+    Ok(received)
 }
 
 #[tokio::test]

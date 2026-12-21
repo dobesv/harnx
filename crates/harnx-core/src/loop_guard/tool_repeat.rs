@@ -3,7 +3,7 @@
 
 use super::digest::{fingerprint, CallKey, Fingerprint};
 use super::result_repeat::{ResultRepeatGuard, ResultVerdict};
-use super::RepetitionTerminal;
+use super::{RepetitionTerminal, HISTORY_TOOL};
 use crate::tool::ToolCall;
 use chrono::{DateTime, DurationRound, Local, TimeDelta, Utc};
 use serde_json::{json, Value};
@@ -72,8 +72,14 @@ impl Refusal {
 /// How a repeated call's note starts, so [`strip_note`] can recognise one.
 const NOTE_PREFIX: &str = "[harnx] Same call and same result ";
 
-/// Every note the guards append to a result.
-const NOTE_PREFIXES: [&str; 2] = [NOTE_PREFIX, super::result_repeat::REREAD_NOTE_PREFIX];
+/// Every note the guards append to a result. The last is the history re-read
+/// note, which only a history read gets: on another tool a block starting
+/// that way came from the tool, was hashed live, and stays.
+const NOTE_PREFIXES: [&str; 3] = [
+    NOTE_PREFIX,
+    super::result_repeat::REREAD_NOTE_PREFIX,
+    super::result_repeat::HISTORY_REREAD_NOTE_PREFIX,
+];
 
 /// The note appended to an executed call's result when it repeats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -277,18 +283,20 @@ impl ToolRepeatGuard {
         self.results.record(call, output, self.modes.pointers)
     }
 
-    /// Record an executed call whose stored result is a pointer. The pointer
-    /// names the content the tool returned, so the call counts as an
-    /// execution with that result, as it did live. `None` when `stored` is
-    /// not a pointer.
+    /// Record an executed call whose stored result is a pointer or a
+    /// withheld history read. The marker names the content the tool
+    /// returned, so the call counts as an execution with that result, as it
+    /// did live: the call guard gets the raw output's fingerprint and the
+    /// result guard the content's. `None` when `stored` is neither.
     pub fn record_stored_pointer(
         &mut self,
         call: &ToolCall,
         stored: &Value,
         now: DateTime<Utc>,
     ) -> Option<(Option<RepeatNote>, ResultVerdict)> {
-        let (print, bytes) = super::result_repeat::pointer_content(stored)?;
-        let note = self.record_print(call, print, now);
+        let stored = super::history_read::stored_content(&call.name, stored)?;
+        let note = self.record_print(call, stored.raw, now);
+        let (print, bytes) = stored.content;
         let verdict = self.results.record_content(call, print, bytes, true);
         Some((note, verdict))
     }
@@ -347,54 +355,55 @@ pub fn append_note(output: &mut Value, note: &str) {
 /// recorded with the guard on stores each result with its note, and the
 /// note's count differs from one result to the next, so a replay has to
 /// remove it before comparing results. A result without a note comes back
-/// unchanged.
-pub fn strip_note(output: &Value) -> Value {
+/// unchanged. `tool` is the call's tool, see [`NOTE_PREFIXES`].
+pub fn strip_note(tool: &str, output: &Value) -> Value {
+    let prefixes = &NOTE_PREFIXES[..NOTE_PREFIXES.len() - usize::from(tool != HISTORY_TOOL)];
     let mut output = output.clone();
     match &mut output {
         Value::Object(map) => match map.get_mut("content") {
-            Some(Value::Array(blocks)) => strip_note_block(blocks),
-            _ => strip_note_field(map),
+            Some(Value::Array(blocks)) => strip_note_block(blocks, prefixes),
+            _ => strip_note_field(map, prefixes),
         },
-        Value::String(text) => strip_note_text(text),
+        Value::String(text) => strip_note_text(text, prefixes),
         _ => {}
     }
     output
 }
 
-fn is_note(text: &str) -> bool {
-    NOTE_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+fn is_note(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| text.starts_with(prefix))
 }
 
 // Only a block exactly like the one `append_note` pushes is a note; a block
 // with other keys came from the tool.
-fn is_note_block(block: &Value) -> bool {
+fn is_note_block(block: &Value, prefixes: &[&str]) -> bool {
     let Some(block) = block.as_object() else {
         return false;
     };
     let text = block.get("text").and_then(Value::as_str);
     block.len() == 2
         && block.get("type").and_then(Value::as_str) == Some("text")
-        && text.is_some_and(is_note)
+        && text.is_some_and(|text| is_note(text, prefixes))
 }
 
-fn strip_note_block(blocks: &mut Vec<Value>) {
-    if blocks.last().is_some_and(is_note_block) {
+fn strip_note_block(blocks: &mut Vec<Value>, prefixes: &[&str]) {
+    if blocks.last().is_some_and(|b| is_note_block(b, prefixes)) {
         blocks.pop();
     }
 }
 
-fn strip_note_field(map: &mut serde_json::Map<String, Value>) {
+fn strip_note_field(map: &mut serde_json::Map<String, Value>, prefixes: &[&str]) {
     if map
         .get("harnx_note")
         .and_then(Value::as_str)
-        .is_some_and(is_note)
+        .is_some_and(|text| is_note(text, prefixes))
     {
         map.shift_remove("harnx_note");
     }
 }
 
-fn strip_note_text(text: &mut String) {
-    let start = NOTE_PREFIXES
+fn strip_note_text(text: &mut String, prefixes: &[&str]) {
+    let start = prefixes
         .iter()
         .filter_map(|prefix| text.rfind(&format!("\n\n{prefix}")))
         .max();
@@ -885,7 +894,7 @@ mod tests {
             let mut noted = original.clone();
             append_note(&mut noted, &note);
             assert_ne!(noted, original);
-            assert_eq!(strip_note(&noted), original);
+            assert_eq!(strip_note("fs_read", &noted), original);
         }
     }
 
@@ -902,7 +911,26 @@ mod tests {
             json!([prefix]),
             Value::Null,
         ] {
-            assert_eq!(strip_note(&unnoted), unnoted);
+            assert_eq!(strip_note("fs_read", &unnoted), unnoted);
         }
+    }
+
+    #[test]
+    fn only_a_history_read_loses_a_history_reread_note() {
+        let block = json!({
+            "type": "text",
+            "text": format!("{}same rows", super::super::result_repeat::HISTORY_REREAD_NOTE_PREFIX),
+        });
+        let original = json!({"content": [{"type": "text", "text": "body"}]});
+        let mut noted = original.clone();
+        noted["content"].as_array_mut().unwrap().push(block);
+        assert_eq!(strip_note(super::super::HISTORY_TOOL, &noted), original);
+        // An ordinary tool's block was hashed live as part of its result.
+        assert_eq!(strip_note("fs_read", &noted), noted);
+        // The ordinary notes still go from both.
+        let mut repeat = original.clone();
+        append_note(&mut repeat, &RepeatNote { count: 3 }.text());
+        assert_eq!(strip_note("fs_read", &repeat), original);
+        assert_eq!(strip_note(super::super::HISTORY_TOOL, &repeat), original);
     }
 }

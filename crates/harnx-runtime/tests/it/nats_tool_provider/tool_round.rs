@@ -11,10 +11,14 @@ use harnx_runtime::tool::{CompletionText, ToolRoundParams, ToolRoundPersistence}
 use harnx_runtime::{AgentLoopContext, LoopResult, PendingToolRound, ToolApprovalDecision};
 use harnx_toolset_server::invocation_journal::InvocationJournal;
 
+#[path = "tool_round/coalesce.rs"]
+mod coalesce;
 #[path = "tool_round/compaction.rs"]
 mod compaction;
 #[path = "tool_round/no_middleware.rs"]
 mod no_middleware;
+#[path = "tool_round/selection.rs"]
+mod selection;
 
 /// A session whose log lives on the broker, and a time tool server registered
 /// under the scope its tool rounds discover.
@@ -68,6 +72,7 @@ impl RoundHarness {
         let sink = Arc::new(generation::fenced_backend(&jetstream, &storage_key).await?)
             as Arc<dyn SessionAppendSink>;
         let mut session = metadata.base_session();
+        session.set_use_tools(Some(vec!["*".into()]));
         session.runtime = Some(Arc::new(sink));
         let config = Arc::new(ConfigLock::new(Config::default()));
         config.write().session = Some(session);
@@ -120,6 +125,16 @@ impl RoundHarness {
         calls: Vec<ToolCall>,
         persistence: ToolRoundPersistence,
     ) -> Result<()> {
+        self.run_guarded_round(calls, persistence, None).await
+    }
+
+    /// [`Self::run_round`] under a turn's loop guard.
+    async fn run_guarded_round(
+        &self,
+        calls: Vec<ToolCall>,
+        persistence: ToolRoundPersistence,
+        tool_loop_guard: Option<harnx_runtime::tool_loop_guard::ToolLoopGuardHandle>,
+    ) -> Result<()> {
         let input = self.input();
         let abort = create_abort_signal();
         harnx_runtime::tool::execute_tool_round_with_persistence(
@@ -136,7 +151,7 @@ impl RoundHarness {
                 prepare_handoff_fn: None,
 
                 pending_async_context: None,
-                tool_loop_guard: None,
+                tool_loop_guard,
             },
             calls,
             persistence,
@@ -174,6 +189,7 @@ impl RoundHarness {
             surface_notes: None,
             working_dir: None,
             tool_loop_guard: Default::default(),
+            pending_input_probe: None,
         }
     }
 
@@ -533,6 +549,56 @@ async fn an_old_round_with_approved_and_denied_calls_completes_and_records_both(
     assert_eq!(denied_res.output["error"], "operator denied call");
     assert_eq!(denied_res.output["blocked_by_hook"], true);
 
+    harness.stop().await;
+    Ok(())
+}
+
+/// Resume can discover tools before another completion prepares its catalog.
+/// Selection still admits only canonical advertised names, not provider aliases.
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_round_selects_discovered_tools_but_rejects_undeclared_aliases() -> Result<()> {
+    let Some(harness) = RoundHarness::start().await? else {
+        return Ok(());
+    };
+    harness
+        .config
+        .write()
+        .session
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec!["time_get_current_time".into()]));
+    let denied = [
+        ("alias", "get_current_time"),
+        ("unselected", "time_convert_time"),
+        ("qualified-alias", "other__time_get_current_time"),
+    ];
+    let mut calls = vec![time_call("selected")];
+    calls.extend(denied.iter().map(|(id, name)| {
+        ToolCall::new(
+            (*name).into(),
+            json!({"timezone": "UTC"}),
+            Some((*id).into()),
+            None,
+        )
+    }));
+    harness
+        .run_round(calls, ToolRoundPersistence::AppendCalls)
+        .await?;
+    assert!(harness.journaled_round("selected").await?.is_some());
+    let entries = harness.log().load_events_async().await?;
+    for (id, _) in denied {
+        assert_eq!(harness.journaled_round(id).await?, None);
+        let result = entries
+            .iter()
+            .find_map(|(_, entry)| match entry {
+                SessionLogEntry::ToolResults { results, .. } => results
+                    .iter()
+                    .find(|result| result.id.as_deref() == Some(id)),
+                _ => None,
+            })
+            .context("denied call has a persisted tool result")?;
+        assert_eq!(result.output["is_error"], true, "{result:?}");
+    }
     harness.stop().await;
     Ok(())
 }

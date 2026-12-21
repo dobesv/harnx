@@ -167,17 +167,10 @@ impl DurableRound {
     }
 }
 
-// qual:allow(dry, boilerplate) reason: "Project only public fields from a borrowed private snapshot; cloning the whole result would include observations."
+/// The public projection of a checkpointed result; the private snapshot's
+/// observations stay out of it.
 pub(crate) fn public_output(result: &ToolResult) -> ToolOutput {
-    ToolOutput {
-        id: result.call.id.clone(),
-        name: result.call.name.clone(),
-        output: result.output.clone(),
-        markdown: result.markdown.clone(),
-        content: result.content.clone(),
-        user_surfaces: result.user_surfaces.clone(),
-        switch_agent: result.switch_agent.clone(),
-    }
+    ToolOutput::from(result)
 }
 
 fn media_parts(content: MessageContent) -> Result<Vec<harnx_core::message::MessageContentPart>> {

@@ -47,6 +47,7 @@ fn outsider_principals() -> UserPrincipals {
 
 fn make_tool_decl(name: &str) -> harnx_core::tool::ToolDeclaration {
     harnx_core::tool::ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: name.to_string(),
         description: format!("tool {name}"),
@@ -505,6 +506,7 @@ fn tool_server(name: &str) -> ToolServerConfig {
         description: None,
         package: None,
         hooks: None,
+        linger: None,
     }
 }
 

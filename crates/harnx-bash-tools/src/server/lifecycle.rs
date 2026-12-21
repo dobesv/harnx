@@ -3,6 +3,9 @@
 use super::*;
 use anyhow::Context as _;
 
+#[cfg(unix)]
+const PRIVATE_CAPTURE_DIR_MODE: u32 = 0o700;
+
 fn register_tool_templates(
     tool_templates: Vec<ToolTemplate>,
 ) -> anyhow::Result<BTreeMap<String, RegisteredToolTemplate>> {
@@ -81,9 +84,11 @@ fn expand_template_grant_paths(
     }
 
     let expand_grant = |kind: &str, path: &str| {
-        command::expand_path(path).with_context(|| {
-            format!("failed to expand {kind} grant `{path}` for tool `{template_name}`")
-        })
+        command::expand_path(path)
+            .and_then(|path| std::path::absolute(path).map_err(Into::into))
+            .with_context(|| {
+                format!("failed to expand {kind} grant `{path}` for tool `{template_name}`")
+            })
     };
     let read_paths = sandbox
         .read
@@ -164,8 +169,14 @@ impl BashServer {
         sandbox_config: SandboxConfig,
         tool_templates: Vec<ToolTemplate>,
     ) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        let sandbox_config = SandboxConfig {
+            sandbox_run_path: command::trusted_helper_path(&sandbox_config.sandbox_run_path)?,
+            ..sandbox_config
+        };
         let allowlist = sandbox_config.allowlist.clone();
-        let log_dir = std::env::temp_dir().join(format!("harnx-bash-tools-{}", Uuid::new_v4()));
+        let log_dir = std::path::absolute(std::env::temp_dir())?
+            .join(format!("harnx-bash-tools-{}", Uuid::new_v4()));
         let templates = register_tool_templates(tool_templates)?;
         Ok(Self {
             inner: Arc::new(BashServerInner {
@@ -205,19 +216,30 @@ impl BashServer {
             })?;
         }
 
-        tokio::fs::create_dir_all(&self.inner.log_dir)
-            .await
-            .map_err(|err| {
-                internal_error(format!(
-                    "failed to create log directory '{}': {err}",
-                    self.inner.log_dir.display()
-                ))
-            })
+        let mut directory = tokio::fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        directory.mode(PRIVATE_CAPTURE_DIR_MODE);
+        directory.create(&self.inner.log_dir).await.map_err(|err| {
+            internal_error(format!(
+                "failed to create log directory '{}': {err}",
+                self.inner.log_dir.display()
+            ))
+        })
     }
 
     pub(crate) fn next_exec_dir(&self) -> Result<tempfile::TempDir, ErrorData> {
-        tempfile::Builder::new()
-            .prefix("exec-")
+        let mut directory = tempfile::Builder::new();
+        directory.prefix("exec-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Captures can contain authenticated private data even when a
+            // template omits log hints. Establish the traversal barrier at
+            // mkdir, before opening either stream, not with a later chmod.
+            directory.permissions(std::fs::Permissions::from_mode(PRIVATE_CAPTURE_DIR_MODE));
+        }
+        directory
             .tempdir_in(&self.inner.log_dir)
             .map_err(|err| internal_error(format!("failed to create exec directory: {err}")))
     }

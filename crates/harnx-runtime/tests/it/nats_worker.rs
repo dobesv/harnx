@@ -43,6 +43,8 @@ use worker::{
 mod abort_signal;
 #[path = "nats_worker/compaction_continuity.rs"]
 mod compaction_continuity;
+#[path = "nats_worker/compaction_limit.rs"]
+mod compaction_limit;
 #[path = "nats_worker/dispatch_and_fencing.rs"]
 mod dispatch_and_fencing;
 #[path = "nats_worker/event_hook_seam.rs"]

@@ -100,7 +100,7 @@ async fn deleted_or_purged_transcript_is_not_empty_admission_and_never_recreated
     let Some(server) = spawn_nats_server().await? else {
         anyhow::bail!("nats-server required")
     };
-    let session = open(server.url(), "deleted-log").await?;
+    let session = open_legacy(server.url(), "deleted-log").await?;
     let ticket = ticket(&session).await?;
     session.close_fixed_admission(&ticket).await?;
     let client = async_nats::connect(server.url()).await?;

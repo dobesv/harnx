@@ -122,5 +122,6 @@ fn row(summary: PendingInteractionSummary) -> TranscriptItem {
             title: None,
             tool_call_id: None,
         })),
+        tool_call_id: None,
     }
 }

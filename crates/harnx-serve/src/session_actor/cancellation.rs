@@ -187,11 +187,15 @@ impl SessionActor {
     /// activation addressed to a worker that is gone was dropped and nothing
     /// will retry it. A frontend attaching to the session republishes it, which
     /// is how an interrupted turn still winds up after this server restarted.
+    /// `current` says this attach's refresh read the observer. Recovery
+    /// decides from a cut it captures itself and reads only what follows the
+    /// actor's plan; when this attach's refresh failed, it is left to the
+    /// next attach.
     // qual:allow(iosp) — Pinned observer chooses bounded recovery; other callers retain the standalone compatibility reader.
-    pub(super) async fn republish_pending_activation(&self) {
+    pub(super) async fn republish_pending_activation(&self, current: bool) {
         // A promptless subscription must not create metadata with defaults before
         // the first prompt supplies its request identity.
-        if self.actor_config.call_fn.is_some() || self.observer.is_none() {
+        if !current || self.actor_config.call_fn.is_some() || self.observer.is_none() {
             return;
         }
         match self.publish_pending_activation().await {
@@ -210,15 +214,22 @@ impl SessionActor {
 
     // qual:allow(iosp) — Activation selection keeps cancellation wind-up ahead of resumable prompt work.
     async fn publish_pending_activation(&self) -> anyhow::Result<bool> {
+        let Some(observer) = &self.observer else {
+            return Ok(false);
+        };
+        // Most attaches find an idle session. Deciding that from the plan the
+        // refresh just read spares them the control session recovery needs.
+        if !harnx_runtime::nats_session::observed_activation_may_be_pending(&observer.replay)
+            .await?
+        {
+            return Ok(false);
+        }
         match self.control_session().await? {
-            Some(session) => match &self.observer {
-                Some(observer) => {
-                    session
-                        .republish_observed_activation(observer.replay.cut())
-                        .await
-                }
-                None => Ok(false),
-            },
+            Some(session) => {
+                session
+                    .republish_observed_activation(&observer.replay)
+                    .await
+            }
             None => Ok(false),
         }
     }

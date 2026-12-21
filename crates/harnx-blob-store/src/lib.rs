@@ -4,6 +4,7 @@
 //! - Media object store operations
 //! - Plans document models and revision-CAS KV operations
 //! - Plan document markdown rendering (`render`)
+//! - GitHub pull request watch records (`pr_watches`)
 //! - Unified resolution (`resolve`) for canonical `cid:media:` and `cid:plan:` URLs
 //! - Activity touch (rate-limited)
 //! - Owner deletion
@@ -19,9 +20,11 @@
 
 mod activity;
 mod delete;
+mod kv_bucket;
 mod limits;
 pub mod media;
 pub mod plans;
+pub mod pr_watches;
 mod resolve;
 
 pub use activity::{touch_activity, ActivityGuard};

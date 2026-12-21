@@ -41,8 +41,8 @@ Delegation results omit a leading `<think>...</think>` block from the child's re
 
 #### Result Envelope on Limit Reached
 
-When a sub-agent invocation reaches a timeout or repetition limit:
-1. The child session turn is cancelled through the worker cancellation path.
+When a sub-agent invocation reaches a timeout, repetition or compaction limit:
+1. The child session turn ends. A timeout cancels it through the worker cancellation path; repetition and compaction-limit stops end it with a terminal error entry instead, so no cancel is logged.
 2. The sub-agent tool completes as a normal `Ok` tool result (not an unhandled tool error).
 3. The returned JSON object includes a synthesized explanation in `response`, terminal progress in `sub_agent_progress`, and structured metadata in `termination`:
 
@@ -94,7 +94,7 @@ When a sub-agent invocation reaches a timeout or repetition limit:
 ```
 
 Field reference for `termination`:
-- `kind`: `"timeout"` or `"repetition"` (or `"budget_exceeded"` in CLI contexts).
+- `kind`: `"timeout"`, `"repetition"` or `"compaction_limit"` (or `"budget_exceeded"` in CLI contexts).
 - `session_id`: Session ID of the stopped turn.
 - `usage`: Token metrics for the turn (`input_uncached`, `cache_write`, `output`, `budgeted`).
 - `scope`: Timeout scope derived from the worker's frozen record:
@@ -112,10 +112,41 @@ Field reference for `termination`:
 - `thinking_excerpt`: Always `null` in sub-agent delegation results. Child reasoning is not returned to the parent; the child session's own log and events retain it. CLI termination diagnostics can still include a bounded thinking excerpt.
 - `retry_hint`: Guidance describing continuation rules based on termination scope.
 - For `"repetition"` stops: `source` (`"tool_calls"`, `"answer"`, or `"thinking"`), and for tool calls `tool` and `count`.
+- For `"compaction_limit"` stops there are no extra fields. The limit and the number of compactions are in `retry_hint` and `response`.
+
+#### Compaction Limit Stops
+
+An agent that keeps compacting its context without any new input is stopped once it reaches `max_compactions_without_input`. [Compaction limit](../configuration/behavior.md#compaction-limit) describes the key, how compactions are counted and when the limit is checked.
+
+A synchronous `{agent}_session_prompt` returns the stop as an ordinary result, like a timeout. `termination.kind` is `"compaction_limit"` and `sub_agent_progress.status` is `"done"`, because the child stopped cleanly with its session intact. For example, with a limit of 20 (`response` abridged: it also carries the public progress, thinking and usage sections that every synthesized stop has):
+
+```json
+{
+  "session_id": "01948a3f-7b1c-7123-8901-abcdef123456",
+  "response": "The invocation was stopped because the session compacted its context 20 times since the last outside input (limit 20).\n\n…\n\nThe agent paused after 20 compactions without new input (limit 20). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context.\n\n…",
+  "termination": {
+    "kind": "compaction_limit",
+    "session_id": "01948a3f-7b1c-7123-8901-abcdef123456",
+    "usage": { "input_uncached": 120, "cache_write": 0, "output": 45, "budgeted": 165 },
+    "thinking_excerpt": null,
+    "retry_hint": "The agent paused after 20 compactions without new input (limit 20). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context."
+  }
+}
+```
+
+To resume, send another message to the same session. The message resets the count and the agent continues from its saved summary. Before sending the same task again, read what the agent produced and say what to change, because an unchanged retry tends to compact the same way.
+
+The asynchronous `{agent}_session_send` and `{agent}_session_wait` don't synthesize this result yet. A settled `session_wait` for a stopped turn reports a failed prompt whose `failure` is the worker's raw error text, which ends with the machine-readable marker:
+
+```text
+Stopped: the session compacted 20 times without new input (limit 20); send another message to continue. harnx:compaction_limit {"limit":20,"compactions":20}
+```
+
+The same resume rule applies: send another message to that `session_id` with `session_send` or `session_prompt`.
 
 #### Tool-Local Continuation Advice
 
-The tool's `response` and `termination.retry_hint` explain each stop. An expired inherited or outer deadline says not to retry and to return to the user to confirm continuation with a new external instruction. A local timeout allows revised instructions to the same `session_id` only while the ancestor run remains live; local scope alone doesn't guarantee it is still live when the reply arrives. Repetition stops ask for a changed approach. Available durable public output and artifact references accompany the advice; missing output is reported as unavailable.
+The tool's `response` and `termination.retry_hint` explain each stop. An expired inherited or outer deadline says not to retry and to return to the user to confirm continuation with a new external instruction. A local timeout allows revised instructions to the same `session_id` only while the ancestor run remains live; local scope alone doesn't guarantee it is still live when the reply arrives. Repetition stops ask for a changed approach. A compaction-limit stop asks for another message to the same `session_id`. Available durable public output and artifact references accompany the advice; missing output is reported as unavailable.
 
 Expired admission or pre-dispatch failures also identify the exhausted scope and explain continuation, even when returned through an error envelope rather than a completed worker result. They don't claim that new tool output was produced. These are tool-local responses, not policies to copy into every agent prompt.
 

@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+max_compactions_without_input: 50
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -15,7 +16,21 @@ use_tools:
 - bash_wait
 - bash_status
 - bash_terminate
-- bash_wait_for_pr_stable
+- reviews_link
+- reviews_reply
+- reviews_resolve
+- reviews_feedback
+- github_pr_watch_pull_request
+- github_pr_unwatch_pull_request
+- github_pr_list_pull_request_watches
+- github_pr_get_pull_request
+- github_pr_list_pull_request_files
+- github_pr_get_pull_request_diff
+- github_pr_get_pull_request_checks
+- github_pr_list_pull_request_comments
+- github_pr_list_pull_request_artifacts
+- github_pr_get_pull_request_artifact
+- github_pr_read_pull_request_artifact_attachment
 - fs_read
 - fs_ls
 - fs_grep
@@ -128,7 +143,7 @@ use_tools:
 description: "Task executor \u2014 handles tasks from users. For complex work,\
   \ creates local plans and executes them directly or delegates to Pantheon specialists.\
   \ Writes code directly in the project directory. Named after Sisyphus (SIS-ih-fus).\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -143,14 +158,26 @@ variables:
   description: Guide for structural code search with ast-grep
   path: shared/ast-grep-search.md
 - name: quality_review
-  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
+  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR watch)
   path: shared/quality-review.md
+- name: review_feedback_reviews
+  description: Review feedback through the harnx-review `reviews_*` tools
+  path: shared/review-feedback-reviews.md
+- name: pr_watch
+  description: Watching the delivered branch and its pull request with the github_pr tools
+  path: shared/pr-watch.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
 - name: sisyphus_core
   description: Core identity and instructions for Sisyphus
   path: shared/sisyphus.md
+- name: gh_pr_lookup
+  description: Pull request lookups through the gh CLI
+  path: shared/gh-pr-lookup.md
+- name: pr_artifacts
+  description: Finding and reading reviews and reports published on a pull request
+  path: shared/pr-artifacts.md
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
@@ -171,6 +198,8 @@ variables:
 
 {{issue_tracker_lookup}}
 
+{{gh_pr_lookup}}
+
 {{repo_docs}}
 
 {{learnings_search}}
@@ -180,6 +209,18 @@ variables:
 {{ast_grep_rewrite}}
 
 {{quality_review}}
+
+{% set has_reviews_tools = (tools | selectattr('name', 'equalto', 'reviews_link') | list | length) > 0 %}
+{% if has_reviews_tools %}
+{{review_feedback_reviews}}
+{% endif %}
+
+{% set has_pr_artifacts = (tools | selectattr('name', 'equalto', 'github_pr_list_pull_request_artifacts') | list | length) > 0 %}
+{% if has_pr_artifacts %}
+{{pr_artifacts}}
+{% endif %}
+
+{{pr_watch}}
 
 {{natural_writing}}
 

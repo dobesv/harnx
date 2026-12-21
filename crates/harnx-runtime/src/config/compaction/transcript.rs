@@ -356,6 +356,7 @@ fn traced_result(output: &ToolOutput, cap: usize) -> String {
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     };
     traced_text(&render_redacted_tool_output(&redacted, cap))
 }
@@ -381,15 +382,7 @@ fn tool_sections(
             trace.then(|| traced_arguments(&result.call.arguments)),
         );
         sections.push(call);
-        let output = ToolOutput {
-            id: result.call.id.clone(),
-            name: result.call.name.clone(),
-            output: result.output.clone(),
-            markdown: result.markdown.clone(),
-            content: result.content.clone(),
-            user_surfaces: result.user_surfaces.clone(),
-            switch_agent: result.switch_agent.clone(),
-        };
+        let output = ToolOutput::from(result);
         // A placeholder replay made up for a lost or pending result has no
         // log entry to read back, so it gets no call_id.
         let durable = !crate::config::session::is_synthetic_tool_result(result);

@@ -11,6 +11,7 @@ use crate::nats_session_metadata::{
     activity_key, metadata_key, SessionInitializer, SessionMetadata, SessionMetadataStore,
 };
 use crate::nats_test_common::spawn_nats_server;
+use crate::session_log_layout::SessionLogLayout;
 use anyhow::{ensure, Context as _, Result};
 use async_nats::jetstream;
 use async_nats::jetstream::kv;
@@ -23,8 +24,11 @@ use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::session::SessionLogEntry;
 use std::time::Duration as StdDuration;
 
-/// One named session's canonical metadata, backdated activity and a session
-/// stream with one user event. Returns the storage key.
+/// One named legacy-layout session's canonical metadata, activity and, with
+/// `with_stream`, its own `SESSION_` stream holding one user event. Returns
+/// the storage key. Legacy streams and cohort logs are reported in separate
+/// fields, so the tests built on this seed count `SESSION_` streams; the
+/// cohort cases seed through `cohort_test_support`.
 async fn seed_session(
     js: &jetstream::Context,
     store: &SessionMetadataStore,
@@ -34,7 +38,8 @@ async fn seed_session(
 ) -> Result<String> {
     let metadata = SessionMetadata::new(
         session_id,
-        SessionInitializer::named(agent, AgentVariables::default()),
+        SessionInitializer::named(agent, AgentVariables::default())
+            .with_log_layout(SessionLogLayout::Legacy)?,
     );
     store.create(&metadata).await?;
     let storage_key = metadata.storage_key();
@@ -156,23 +161,27 @@ async fn create_filler_streams(js: &jetstream::Context, fillers: usize) -> Resul
     Ok(())
 }
 
-/// Subscribe to the JetStream API and direct-get request subjects. The pair
-/// must exist before the collector runs; `collect_request_subjects` drains
-/// them once it has finished.
-async fn subscribe_requests(
-    client: &async_nats::Client,
-) -> Result<(async_nats::Subscriber, async_nats::Subscriber)> {
-    let api = client.subscribe("$JS.API.>").await?;
-    let direct = client.subscribe("$JS.DIRECT.>").await?;
-    client.flush().await?;
-    Ok((api, direct))
-}
+/// The subject of `query_account`, the round trip [`snapshot_with_requests`]
+/// makes twice on the subscriber's connection. Both reach the subscription.
+const ROUND_TRIP_SUBJECT: &str = "$JS.API.INFO";
 
-/// Drain both request subscriptions once the collector has finished.
-async fn collect_request_subjects(
-    mut api: async_nats::Subscriber,
-    mut direct: async_nats::Subscriber,
-) -> Result<Vec<String>> {
+/// One cluster snapshot through `js`, and the JetStream API and direct-get
+/// request subjects it made, seen from `client`'s connection. A flush only
+/// writes the client's buffer, so a round trip on that connection makes sure
+/// the broker has registered both subscriptions before the snapshot's first
+/// request, and another that every request it made has been routed to them
+/// before they are drained. The round trips' own requests are dropped; any
+/// the snapshot made itself are kept.
+async fn snapshot_with_requests(
+    client: &async_nats::Client,
+    js: &jetstream::Context,
+) -> Result<(snapshot::ClusterInputs, Vec<String>)> {
+    let mut api = client.subscribe("$JS.API.>").await?;
+    let mut direct = client.subscribe("$JS.DIRECT.>").await?;
+    let subscriber = jetstream::new(client.clone());
+    subscriber.query_account().await?;
+    let inputs = snapshot::read_cluster_inputs(js).await?;
+    subscriber.query_account().await?;
     let mut subjects = Vec::new();
     for subscription in [&mut api, &mut direct] {
         while let Ok(Some(message)) =
@@ -181,7 +190,13 @@ async fn collect_request_subjects(
             subjects.push(message.subject.to_string());
         }
     }
-    Ok(subjects)
+    for _ in 0..2 {
+        let round_trip = subjects
+            .iter()
+            .position(|subject| subject == ROUND_TRIP_SUBJECT);
+        subjects.remove(round_trip.context("a round trip's request was not seen")?);
+    }
+    Ok((inputs, subjects))
 }
 
 /// Two live journal rows plus one deleted row whose marker must not count.
@@ -268,9 +283,7 @@ async fn nats_cluster_stats_snapshot_requests_scale_with_pages_not_sessions() ->
     }
     create_filler_streams(&js, fillers).await?;
 
-    let (api, direct) = subscribe_requests(&client).await?;
-    let inputs = snapshot::read_cluster_inputs(&js).await?;
-    let subjects = collect_request_subjects(api, direct).await?;
+    let (inputs, subjects) = snapshot_with_requests(&client, &js).await?;
 
     assert_snapshot_scope(&inputs, sessions, streamed);
     let scope = aggregate::ReportScope::from_inputs(&inputs, Utc::now(), Some(30));
@@ -378,6 +391,62 @@ fn assert_request_shape(subjects: &[String], sessions: usize, streamed: usize, f
         "requests must stay bounded far below the session/stream count: {} requests for {sessions} sessions",
         subjects.len()
     );
+}
+
+/// The cohort twin of the test above: sessions sharing one cohort stream are
+/// read from the same record snapshot and the same stream listing, so the
+/// snapshot makes as many requests for thirty such sessions as for three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_cluster_stats_snapshot_requests_do_not_grow_with_cohort_sessions() -> Result<()> {
+    let Some(few) = cohort_snapshot_requests(3).await? else {
+        return Ok(());
+    };
+    let Some(many) = cohort_snapshot_requests(30).await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        few.len(),
+        many.len(),
+        "the snapshot's requests grew with the cohort sessions: \
+         3 sessions {few:#?}, 30 sessions {many:#?}"
+    );
+    Ok(())
+}
+
+/// On a broker of its own, seed `sessions` cohort sessions of one agent,
+/// created at one instant so they share a stream even across midnight, each
+/// holding one entry. The request subjects one cluster snapshot makes;
+/// `None` when no `nats-server` binary is available.
+async fn cohort_snapshot_requests(sessions: usize) -> Result<Option<Vec<String>>> {
+    use crate::nats_session_log::cohort_test_support::{
+        new_id, record, store_session, with_location, AGENT,
+    };
+    use crate::session_log_layout::CohortLocation;
+    harnx_core::require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(None);
+    };
+    let client = async_nats::connect(server.url()).await?;
+    let js = jetstream::new(client.clone());
+    let created_at = Utc::now();
+    for _ in 0..sessions {
+        let mut metadata = record(AGENT, &new_id(), SessionLogLayout::Cohort);
+        metadata.created_at = created_at;
+        let location = CohortLocation::mint(Some(AGENT), &metadata.storage_key(), created_at)?;
+        store_session(&js, with_location(&metadata, &location), 1).await;
+    }
+
+    let (inputs, subjects) = snapshot_with_requests(&client, &js).await?;
+
+    assert_eq!(
+        inputs.sessions.len(),
+        sessions,
+        "every session snapshot-read"
+    );
+    assert_eq!(inputs.cohort_streams.len(), 1, "one shared cohort stream");
+    assert!(inputs.streams.is_empty(), "no stream of a session's own");
+    drop(server);
+    Ok(Some(subjects))
 }
 
 /// An empty cluster is a valid, read-only state: every shared bucket reports
@@ -611,14 +680,16 @@ async fn nats_public_collectors_report_cluster_agent_and_session() -> Result<()>
     let streamed = seed_session(&js, &store, "alpha", "s1", true).await?;
     seed_session(&js, &store, "alpha", "s2", false).await?;
     // An inline session: metadata-only, and never part of a named agent's
-    // scope.
+    // scope. Legacy, like the seeds: a cohort record names its log's stream
+    // and is counted with the cohort sessions, never as metadata-only.
     let inline = SessionMetadata::new(
         "inline-1",
         SessionInitializer::inline(
             "instructions",
             AgentVariables::default(),
             crate::nats_session_metadata::SessionOverrides::default(),
-        ),
+        )
+        .with_log_layout(SessionLogLayout::Legacy)?,
     );
     store.create(&inline).await?;
     store.touch_activity(&inline.storage_key()).await?;
@@ -1069,7 +1140,6 @@ async fn nats_session_stats_detail_reports_a_cohort_log() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nats_session_stats_detail_survives_an_unreadable_log_location() -> Result<()> {
     use crate::nats_session_log::cohort_test_support::{new_id, put_record, record, AGENT};
-    use crate::session_log_layout::SessionLogLayout;
     harnx_core::require_nextest();
     let Some(server) = spawn_nats_server().await? else {
         return Ok(());
@@ -1095,7 +1165,6 @@ async fn nats_session_stats_detail_survives_an_unreadable_log_location() -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nats_session_stats_detail_reports_a_cohort_log_with_no_stream() -> Result<()> {
     use crate::nats_session_log::cohort_test_support::{create_record, new_id, record, AGENT};
-    use crate::session_log_layout::SessionLogLayout;
     harnx_core::require_nextest();
     let Some(server) = spawn_nats_server().await? else {
         return Ok(());

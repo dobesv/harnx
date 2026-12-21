@@ -103,6 +103,7 @@ pub(super) async fn run_repair(
             after_seq_observer: None,
             session_metadata: Some(metadata_store),
             on_tool_round: None,
+            pending_input_probe: None,
             working_dir: None,
         }),
     )

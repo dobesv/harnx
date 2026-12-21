@@ -4,6 +4,7 @@ use crate::subagent_sessions::CidOpenResult;
 use crate::types::{App, TranscriptItem, Tui};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 impl Tui {
@@ -127,6 +128,10 @@ impl Tui {
     }
 
     async fn handle_root_detail_view_key(&mut self, key: KeyEvent) -> Result<()> {
+        // A run can grow while the view is open (the reading view under a
+        // pending interaction never draws the main transcript), so move a focus
+        // the run just folded away before copy, delete or rewind act on it.
+        self.refold_transcript();
         if self.handle_detail_scroll_key(key) {
             return Ok(());
         }
@@ -288,13 +293,25 @@ fn scroll_detail(app: &mut App, up: bool) {
 
 fn selected_transcript_detail_content(app: &App) -> (Vec<Vec<Line<'static>>>, String) {
     let (from, to) = app.selected_transcript_range();
+    let fold = crate::tool_fold::TranscriptFold::compute(&app.transcript);
     let mut entries = Vec::new();
+    // Rows a folded run in the selection already listed under its call.
+    let mut listed = std::collections::HashSet::new();
     for index in from..=to {
+        // Hidden run members are shown under their run's latest call.
+        if fold.is_hidden(index) || listed.contains(&index) {
+            continue;
+        }
         let Some(entry) = app.transcript.get(index) else {
             continue;
         };
-        entries.push(Tui::render_entry_detail(entry));
-        append_paired_tool_result(app, index, to, &mut entries);
+        if let Some(members) = fold.members_at(index) {
+            listed.extend(fold.run_rows_at(index));
+            append_folded_run(app, members, &mut entries);
+        } else {
+            entries.push(Tui::render_entry_detail(entry));
+            append_paired_tool_result(app, index, to, &mut entries);
+        }
         if index < to {
             entries.push(vec![Line::from("")]);
         }
@@ -305,6 +322,57 @@ fn selected_transcript_detail_content(app: &App) -> (Vec<Vec<Line<'static>>>, St
         format!("Detail ({from}–{to})")
     };
     (entries, title)
+}
+
+/// Every call of a folded run, each followed by its own result rows.
+fn append_folded_run(
+    app: &App,
+    members: &[harnx_core::coalesce::RunMember],
+    entries: &mut Vec<Vec<Line<'static>>>,
+) {
+    entries.extend(
+        members.iter().enumerate().flat_map(|(position, member)| {
+            folded_member_detail(app, member, position, members.len())
+        }),
+    );
+}
+
+fn folded_member_detail(
+    app: &App,
+    member: &harnx_core::coalesce::RunMember,
+    position: usize,
+    total: usize,
+) -> Vec<Vec<Line<'static>>> {
+    let mut entries = folded_member_label(position, total);
+    entries.extend(
+        folded_member_items(app, member)
+            .into_iter()
+            .map(Tui::render_entry_detail),
+    );
+    entries
+}
+
+/// `── call i of N ──`, preceded by a blank line after the first member.
+fn folded_member_label(position: usize, total: usize) -> Vec<Vec<Line<'static>>> {
+    let label = Line::from(Span::styled(
+        format!("── call {} of {total} ──", position + 1),
+        Style::default().fg(Color::Magenta),
+    ));
+    let separator = (position > 0).then(|| vec![Line::from("")]);
+    separator.into_iter().chain([vec![label]]).collect()
+}
+
+/// A member's call row and owned rows. Links are skipped: they repeat text
+/// already in the call or result detail.
+fn folded_member_items<'a>(
+    app: &'a App,
+    member: &harnx_core::coalesce::RunMember,
+) -> Vec<&'a TranscriptItem> {
+    std::iter::once(member.call_index)
+        .chain(member.owned_indices.iter().copied())
+        .filter_map(|row| app.transcript.get(row))
+        .filter(|item| !matches!(item, TranscriptItem::MarkdownLink { .. }))
+        .collect()
 }
 
 fn append_paired_tool_result(
@@ -331,7 +399,11 @@ fn append_paired_tool_result(
     let Some(next) = app.transcript.get(next_idx) else {
         return;
     };
-    if next_idx > selection_end && matches!(next, TranscriptItem::ToolResultMarkdown { .. }) {
+    let paired = matches!(
+        next,
+        TranscriptItem::ToolResultMarkdown { .. } | TranscriptItem::ToolFailure { .. }
+    );
+    if next_idx > selection_end && paired {
         entries.push(vec![Line::from("")]);
         entries.push(Tui::render_entry_detail(next));
     }

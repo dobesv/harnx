@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-dev
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -45,7 +46,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Peitho (PY-thoh) - Goddess of Persuasion. She turns technical jargon into eloquent, human-readable documentation. Specialist in documentation, release notes, and user communication.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

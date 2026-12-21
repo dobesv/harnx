@@ -1,0 +1,54 @@
+agent: daedalus
+cases:
+  - name: plan review server available
+    tool_inventory: fixtures/reviews.yaml
+    expect:
+      tools_include:
+        - reviews_link_plan
+        - reviews_feedback
+        - reviews_reply
+        - reviews_resolve
+      tools_exclude:
+        - reviews_link
+      prompt_contains:
+        - "## Plan Review Feedback"
+        - "`reviews_link_plan`"
+        - "`reviews_feedback`"
+        - "`plan_url`"
+        - "`generation`"
+        - "`revision`"
+        - "`byte_offset: 0`"
+        - "`format: submitted_review_json`"
+        - "`next_byte_offset`"
+        - "`feedback_changed`"
+        - "`reviews_reply`"
+        - "`reviews_resolve`"
+      prompt_excludes:
+        - "{{"
+        - "{%"
+  - name: plan review server absent
+    expect:
+      tools_exclude:
+        - reviews_link
+        - reviews_link_plan
+        - reviews_feedback
+        - reviews_reply
+        - reviews_resolve
+      prompt_excludes:
+        - "## Plan Review Feedback"
+        - "reviews_feedback"
+        - "reviews_link_plan"
+        - "`reviews_reply`"
+        - "`reviews_resolve`"
+        - "{{"
+        - "{%"
+  - name: research and hand off a plan
+    tool_inventory: fixtures/planning.yaml
+    expect:
+      tools_include:
+        - metis_session_prompt
+        - pytheas_session_prompt
+        - momus_session_prompt
+        - plans_add_plan
+        - atlas_session_handoff
+      tools_exclude: [bash_publish_plan]

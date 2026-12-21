@@ -6,7 +6,7 @@ Configure native tools, OpenAPI tools, MCP bridges, and tool listings.
 
 ## Tool Servers (`tool_servers/`)
 
-Tool servers provide external tools to Harnx. Native toolset servers (such as `harnx-attachment-tools`, `harnx-fs-tools`, `harnx-bash-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-openapi-tools`, and `harnx-claude-hook-tools`) run directly without a bridge wrapper, as does `harnx-mcp-remote` for remote HTTP MCP servers, while external stdio MCP servers run via `harnx-mcp-bridge`. Each server is defined in a file under `tool_servers/` (such as `tool_servers/fs.yaml` or `tool_servers/exa.yaml`).
+Tool servers provide external tools to Harnx. Native toolset servers (such as `harnx-attachment-tools`, `harnx-fs-tools`, `harnx-bash-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-openapi-tools`, `harnx-github-pr-tools`, and `harnx-claude-hook-tools`) run directly without a bridge wrapper, as does `harnx-mcp-remote` for remote HTTP MCP servers, while external stdio MCP servers run via `harnx-mcp-bridge`. Each server is defined in a file under `tool_servers/` (such as `tool_servers/fs.yaml` or `tool_servers/exa.yaml`).
 
 The **filename** (without `.yaml`) is used as the server name.
 
@@ -76,6 +76,39 @@ description: "Filesystem access tools"
 ```
 
 Filesystem and bash tool servers deny filesystem access when no allow inputs are configured. Use `--allow-read`, `--allow-write`, `--allow-exec`, or `--allow-rwx` for explicit paths, or opt into `--allow-common-default`, `--allow-dev-tools`, `--allow-repo-work`, or `--allow-all`. Filesystem tools enforce read and write access separately. See [Allowlist migration](../migration-allowlist.md) for removed settings.
+
+### Idle Lifetime (`linger`)
+
+A worker started with `--manage-servers` launches a tool server when the first
+turn that needs it starts, and stops it once nothing is using it. "Using" means
+an executing turn, a tool reservation or an operator command. An open but idle
+session doesn't count. After the last user is released, the server keeps running
+for a linger window (60 seconds by default) so back-to-back turns reuse the
+process, then the worker stops it.
+
+Set `linger` in the server's YAML file to change the window for that server:
+
+```yaml
+command: harnx-example-tools
+linger: 300      # stop 300 seconds after the last user is released
+```
+
+```yaml
+command: harnx-example-tools
+linger: never    # never stop for idleness
+```
+
+`linger` is a whole number of seconds (`0` stops it as soon as the last user is
+released) or the word `never`. A `never` server starts on first use and keeps
+running until its worker shuts down; the worker's own exit also ends the
+process. A `never` server that crashes isn't respawned: the crash path removes
+its registrations, but its reconciler slot never expires, so it stays down until
+the worker restarts. The worker reads tool-server YAML once at startup, and a
+server it starts later uses that copy, so restart the worker after editing
+`linger`; a server that lingers out and starts again keeps the old value. Leave `linger` out, or set it to `null`/`~`, to use the worker-wide
+default. Any other value fails to load the config. The setting only applies to
+servers the worker launches itself; independently deployed servers run for as
+long as you run them.
 
 ### OpenAPI / Swagger Tool Servers (`harnx-openapi-tools`)
 

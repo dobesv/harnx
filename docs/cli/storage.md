@@ -35,18 +35,22 @@ the retired execution-control bucket's absence is normal.
 
 A session whose metadata names a location in a shared cohort stream
 (`SESSIONS_<yyyymmdd>_<label>`) keeps its log there instead of in a `SESSION_`
-stream. Cohort streams are counted apart from the session-stream totals, and
-the text report prints them only when the cluster has a `SESSIONS_` stream or a
-session names one:
+stream. New sessions are created this way on nats-server 2.15 or newer, while
+older sessions keep their `SESSION_` streams (see
+[storage](../nats/storage.md#jetstream-resources)). Cohort streams are counted
+apart from the session-stream totals, and the text report prints them only when
+the cluster has a `SESSIONS_` stream or a session names one. A count of one
+session reads `1 session` in these lines, the agent lines and the agent view's
+stream lines:
 
 - `cohort streams: <count>, <bytes>, <messages> msgs, named by <n> sessions`
-  counts the streams that read as cohort streams and the sessions whose
+  (`named by 1 session` for one) counts the streams that read as cohort streams and the sessions whose
   metadata names a cohort location. Those sessions are not metadata-only.
 - `not readable as cohort streams: ...` counts `SESSIONS_` streams whose name,
   subjects or settings are not a cohort stream's. It appears only when there are
   some.
 - An agent's line gains `; <count> cohort streams, <bytes>, <messages> msgs,
-  <n> sessions` when it has any. A cohort stream belongs to the agent whose
+  <n> sessions` when it has any (`1 cohort stream` and `1 session` for one). A cohort stream belongs to the agent whose
   label its name carries (the lowercased agent name with `/` as `__`, or
   `inline`); two agent names with the same label each count the same streams.
   A cohort stream whose label matches no agent with sessions is in the cluster
@@ -73,7 +77,13 @@ When the agent has cohort streams, or its sessions name one, a
 `cohort streams: ...` line follows the session-stream line, with one line per
 stream, newest date first: its name, bytes, messages and how many of the
 agent's sessions name it. Cohort sessions are left out of the largest-sessions
-list, since they have no size of their own.
+list, since they have no size of their own, so its heading,
+`largest sessions (top <n> of <m>):`, counts only the sessions it can rank,
+and when the agent has cohort sessions a line after the list says how many
+are not ranked:
+`<count> sessions in shared streams are not ranked: their sizes can't be read
+without scanning the streams`. In `--json`, `largest_sessions` leaves them
+out and `cohort_sessions` counts them.
 
 ### `harnx info sessions --cluster <cluster> --agent <agent> <session-id> [--json]`
 

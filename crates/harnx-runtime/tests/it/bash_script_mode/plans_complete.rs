@@ -301,6 +301,12 @@ async fn nats_complete_intermediate_keeps_independent_final_output_cap() -> Resu
     f.config
         .write()
         .set_script_tool_definitions(&[definition])?;
+    f.config
+        .write()
+        .agent
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec!["print_large".into()]));
     let out = f.call("print_large").await?;
     assert!(out.get("error").is_none(), "{out}");
     assert_ne!(out["isError"], true, "{out}");

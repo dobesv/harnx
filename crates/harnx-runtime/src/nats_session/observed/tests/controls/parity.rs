@@ -117,6 +117,7 @@ fn selected_handoff() -> SessionLogEntry {
                 session_id: None,
                 tool_call_id: Some("handoff".into()),
             }),
+            coalesce_key: None,
         }],
         handoff_selection: Some("handoff".into()),
         timestamp: None,

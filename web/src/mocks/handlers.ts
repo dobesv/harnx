@@ -19,11 +19,32 @@ import {
   getSpecialSnapshot,
   getSpecialSnapshotReasoning,
 } from './thinkingFixtures';
+import { getToolCoalesceSnapshot, getToolCoalesceKeys } from './toolCoalesceFixtures';
+import {
+  getRuntimeNotesSnapshot,
+  getRuntimeNotesMap,
+  getRuntimeNotesCompaction,
+  getRuntimeNotesHistoryPage,
+} from './runtimeNoteFixtures';
 
 const SUB_AGENT_SESSION_ID = 'child-session-0001';
 const activeSessions = new Set<string>();
+const pendingStreamAfterNote = new Set<string>();
+const extraRuntimeNoteMaps = new Map<string, Record<string, string>>();
 const openRunControllers = new Map<string, Set<any>>();
 let subAgentExchangeId = 0;
+
+export function pushRuntimeNote(
+  session: string,
+  note: { id: string; label: string; content: string },
+): void {
+  const persisted = [...additionalSnapshot(session)];
+  persisted.push({ id: note.id, role: 'user', content: note.content });
+  snapshots.set(session, persisted);
+  const currentMap = extraRuntimeNoteMaps.get(session) ?? {};
+  extraRuntimeNoteMaps.set(session, { ...currentMap, [note.id]: note.label });
+  notify(session);
+}
 
 function subAgentProgress(
   invocationId: string,
@@ -99,7 +120,13 @@ const HANDOFF_TARGET_SNAPSHOT = [
 ];
 
 function buildSnapshot(session: string) {
-  const special = getSpecialSnapshot(session);
+  const runtimeNotesSnap = getRuntimeNotesSnapshot(session);
+  if (runtimeNotesSnap) {
+    return [...runtimeNotesSnap, ...additionalSnapshot(session)];
+  }
+  const special =
+    getSpecialSnapshot(session) ??
+    getToolCoalesceSnapshot(session);
   if (special) return special;
   if (session === 'handoff-target') return HANDOFF_TARGET_SNAPSHOT;
   if (session === SUB_AGENT_SESSION_ID) {
@@ -172,6 +199,8 @@ function emitSnapshot(
   threadId: string,
   runId: string,
   includeHistoryReasoning: boolean,
+  includeToolCoalesce: boolean,
+  includeRuntimeNotes: boolean,
 ) {
   controller.enqueue(encodeSseEvent({
     type: 'CUSTOM',
@@ -180,10 +209,37 @@ function emitSnapshot(
     name: 'session_attach_boundary',
     value: { attached_seq: MOCK_ATTACH_BOUNDARY_SEQ },
   }));
+  const compaction = getRuntimeNotesCompaction(session);
+  if (includeRuntimeNotes) {
+    const companions = ['session_compaction'];
+    if (includeHistoryReasoning && session !== 'session-thinking-legacy') {
+      companions.push('history_reasoning');
+    }
+    if (includeToolCoalesce) {
+      companions.push('history_tool_coalesce');
+    }
+    companions.push('history_runtime_notes');
+    controller.enqueue(encodeSseEvent({
+      type: 'CUSTOM',
+      threadId,
+      runId,
+      name: 'history_snapshot_start',
+      value: { companions },
+    }));
+  }
   controller.enqueue(encodeSseEvent({
     type: 'MESSAGES_SNAPSHOT',
     messages: buildSnapshot(session),
   }));
+  if (includeRuntimeNotes) {
+    controller.enqueue(encodeSseEvent({
+      type: 'CUSTOM',
+      threadId,
+      runId,
+      name: 'session_compaction',
+      value: { compaction },
+    }));
+  }
   if (includeHistoryReasoning && session !== 'session-thinking-legacy') {
     controller.enqueue(encodeSseEvent({
       type: 'CUSTOM',
@@ -191,6 +247,28 @@ function emitSnapshot(
       runId,
       name: 'history_reasoning',
       value: buildSnapshotReasoning(session),
+    }));
+  }
+  if (includeToolCoalesce) {
+    // Like the server, the companion follows every snapshot, even when empty.
+    controller.enqueue(encodeSseEvent({
+      type: 'CUSTOM',
+      threadId,
+      runId,
+      name: 'history_tool_coalesce',
+      value: getToolCoalesceKeys(session),
+    }));
+  }
+  if (includeRuntimeNotes) {
+    controller.enqueue(encodeSseEvent({
+      type: 'CUSTOM',
+      threadId,
+      runId,
+      name: 'history_runtime_notes',
+      value: {
+        ...getRuntimeNotesMap(session),
+        ...(extraRuntimeNoteMaps.get(session) ?? {}),
+      },
     }));
   }
   const states = controlStates.get(session) || [];
@@ -432,10 +510,14 @@ function createAgUiStream({
   session,
   body,
   includeHistoryReasoning,
+  includeToolCoalesce = false,
+  includeRuntimeNotes = false,
 }: {
   session: string;
   body: any;
   includeHistoryReasoning: boolean;
+  includeToolCoalesce?: boolean;
+  includeRuntimeNotes?: boolean;
 }) {
   const threadId = body?.threadId ?? `thread-${session}`;
   const runId = body?.runId ?? 'r-1';
@@ -515,7 +597,80 @@ function createAgUiStream({
         // RUN_STARTED -> MESSAGES_SNAPSHOT -> RUN_FINISHED). A prompted run below
         // is a pure delta and must NOT emit MESSAGES_SNAPSHOT — applying an empty/
         // stale snapshot mid-run would wipe the optimistic user message + reply.
-        emitSnapshot(controller, session, threadId, runId, includeHistoryReasoning);
+        emitSnapshot(
+          controller,
+          session,
+          threadId,
+          runId,
+          includeHistoryReasoning,
+          includeToolCoalesce,
+          includeRuntimeNotes,
+        );
+        if (pendingStreamAfterNote.delete(session)) {
+          const msgId = `assistant-stream-${Date.now()}`;
+          controller.enqueue(encodeSseEvent({
+            type: 'TEXT_MESSAGE_START',
+            messageId: msgId,
+            role: 'assistant',
+          }));
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          controller.enqueue(encodeSseEvent({
+            type: 'TEXT_MESSAGE_CONTENT',
+            messageId: msgId,
+            delta: 'First streamed chunk. ',
+          }));
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          controller.enqueue(encodeSseEvent({
+            type: 'TEXT_MESSAGE_CONTENT',
+            messageId: msgId,
+            delta: 'Second streamed chunk.',
+          }));
+          controller.enqueue(encodeSseEvent({
+            type: 'TEXT_MESSAGE_END',
+            messageId: msgId,
+          }));
+          activeSessions.delete(session);
+          const persisted = [...additionalSnapshot(session)];
+          persisted.push({
+            id: msgId,
+            role: 'assistant',
+            content: 'First streamed chunk. Second streamed chunk.',
+          });
+          snapshots.set(session, persisted);
+          finishOpenRuns(session);
+        }
+        return;
+      }
+
+      if (userText === 'stream after note') {
+        const msgId = `assistant-stream-${Date.now()}`;
+        controller.enqueue(encodeSseEvent({
+          type: 'TEXT_MESSAGE_START',
+          messageId: msgId,
+          role: 'assistant',
+        }));
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        controller.enqueue(encodeSseEvent({
+          type: 'TEXT_MESSAGE_CONTENT',
+          messageId: msgId,
+          delta: 'First streamed chunk. ',
+        }));
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        controller.enqueue(encodeSseEvent({
+          type: 'TEXT_MESSAGE_CONTENT',
+          messageId: msgId,
+          delta: 'Second streamed chunk.',
+        }));
+        controller.enqueue(encodeSseEvent({
+          type: 'TEXT_MESSAGE_END',
+          messageId: msgId,
+        }));
+        controller.enqueue(encodeSseEvent({
+          type: 'RUN_FINISHED',
+          threadId,
+          runId,
+        }));
+        controller.close();
         return;
       }
 
@@ -653,6 +808,12 @@ export const happyPathHandlers = [
       const body = await request.clone().json() as any;
       const cancellationResponse = cancellationRpcResponse(body);
       if (cancellationResponse) return HttpResponse.json(cancellationResponse);
+      if (body.method === 'session/history') {
+        const historyResult = getRuntimeNotesHistoryPage(String(params.session), body.params);
+        if (historyResult) {
+          return HttpResponse.json({ jsonrpc: '2.0', result: historyResult, id: body.id });
+        }
+      }
       if (body.method === 'session/prompt') {
         const text = body.params?.text || '';
         const session = String(params.session);
@@ -764,6 +925,13 @@ export const happyPathHandlers = [
             finishOpenRuns(session);
           }, 1500);
           
+        } else if (text === 'stream after note') {
+          activeSessions.add(session);
+          pendingStreamAfterNote.add(session);
+          const persisted = [...additionalSnapshot(session)];
+          persisted.push({ id: `mock-user-stream-${Date.now()}`, role: 'user', content: text });
+          snapshots.set(session, persisted);
+          notify(session);
         } else {
           persistExchange(session, text, `Mock streamed reply to: ${text || 'empty prompt'}`);
         }
@@ -786,6 +954,8 @@ export const happyPathHandlers = [
       session: String(params.session),
       body,
       includeHistoryReasoning,
+      includeToolCoalesce: hasSnapshotFeature(request, 'tool-coalesce'),
+      includeRuntimeNotes: hasSnapshotFeature(request, 'runtime-notes'),
     });
 
     return new HttpResponse(stream, {
@@ -838,6 +1008,8 @@ export const sendFailHandlers = [
       session: String(params.session),
       body,
       includeHistoryReasoning: hasSnapshotFeature(request, 'history-reasoning'),
+      includeToolCoalesce: hasSnapshotFeature(request, 'tool-coalesce'),
+      includeRuntimeNotes: hasSnapshotFeature(request, 'runtime-notes'),
     }), {
       headers: {
         'Content-Type': 'text/event-stream'

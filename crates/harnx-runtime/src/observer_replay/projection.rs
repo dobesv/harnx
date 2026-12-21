@@ -34,6 +34,9 @@ pub struct ProjectedGroup {
     pub message: Message,
     pub generated: GeneratedIds,
     pub source: EntrySource,
+    /// Classified from the original Message identity or a durable synthesized
+    /// note variant, before ID normalization. Display only, never admission.
+    pub is_runtime_note: bool,
 }
 
 impl ProjectionPlan {
@@ -156,6 +159,7 @@ impl ProjectionPlan {
             }
             message
         };
+        let is_runtime_note = descriptor.is_display_runtime_note(&message.content);
         // ID-less ordinary messages use the assigned cut identity. Successful
         // tool rounds keep None so their existing seq-based call IDs stay intact.
         if message.id.is_none() && !matches!(group, MessageGroup::Round { .. }) {
@@ -165,6 +169,7 @@ impl ProjectionPlan {
             message,
             generated: descriptor.generated.clone(),
             source: descriptor.source,
+            is_runtime_note,
         })
     }
 
@@ -211,5 +216,22 @@ impl ProjectionPlan {
             .find(|entry| entry.source == source)
             .context("Unknown observer source")?;
         reader.read_descriptor(descriptor).await
+    }
+}
+
+impl EntryDescriptor {
+    /// Web-only presentation provenance, independent of generated message IDs
+    /// and the broader `is_context` admission/ordering classification.
+    pub(super) fn is_display_runtime_note(
+        &self,
+        content: &harnx_core::message::MessageContent,
+    ) -> bool {
+        match &self.kind {
+            EntryKind::Message { id, role, .. } => {
+                harnx_core::runtime_note::is_display_runtime_note(id.as_deref(), role, content)
+            }
+            EntryKind::Cancel | EntryKind::SubAgentStarted => true,
+            _ => false,
+        }
     }
 }

@@ -103,6 +103,12 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 [target.'cfg(not(any(target_os = "linux", target_os = "android", target_os = "emscripten")))'.dependencies]
 arboard = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["termios"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["termios", "pty"] }
+
 [dev-dependencies]
 async-nats = { workspace = true }
 harnx-test-bins = { path = "../harnx-test-bins" }

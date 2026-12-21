@@ -224,3 +224,18 @@ fn send_result_handles_errors_and_missing_envelopes() {
         assert_eq!(render_send_result(&result), "dispatched");
     }
 }
+
+#[test]
+fn wait_declares_session_and_prompt_coalesce_rule() {
+    assert_eq!(
+        session_wait_spec("pkg/helper").coalesce_rule(),
+        Ok(Some(harnx_toolset::CoalesceRule::new([
+            "session_id",
+            "prompt_id"
+        ])))
+    );
+    assert_eq!(
+        session_send_spec("pkg/helper", None).coalesce_rule(),
+        Ok(None)
+    );
+}

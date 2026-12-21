@@ -11,6 +11,22 @@ use harnx_core::tool::{JsonSchema, ToolDeclaration};
 /// Distinct from `bash_exec`, which shells out to a real host shell.
 pub const BASH_TOOL_NAME: &str = "bash";
 
+const BASH_PROMPT_SERVER: &str = "builtin:bash-code-mode";
+
+/// Recover the exact inner catalog captured when a model's synthetic Bash
+/// declaration was selected. Its presence reserves dispatch even on a cold
+/// resume whose live config has not discovered those helpers yet.
+pub(crate) fn synthesized_bash_inner_tools(
+    tools: &[ToolDeclaration],
+) -> Option<Vec<ToolDeclaration>> {
+    tools
+        .iter()
+        .find(|tool| tool.name == BASH_TOOL_NAME)
+        .and_then(|tool| tool.prompt.as_ref())
+        .filter(|prompt| prompt.server == BASH_PROMPT_SERVER)
+        .map(|prompt| prompt.inner_tools.clone())
+}
+
 /// The call row shows the script, and only each env variable's name and size:
 /// env carries long text such as a delegation prompt, which would otherwise
 /// fill the transcript the way the YAML fallback prints every argument.
@@ -20,8 +36,9 @@ pub(crate) const BASH_CALL_TEMPLATE: &str = "```bash\n{{ args.script }}\n```{% i
 /// already exclude control tools (see `tool_selection::select_bash_inner_tools`).
 pub(crate) fn synthesize_bash_declaration(inner_tools: &[ToolDeclaration]) -> ToolDeclaration {
     ToolDeclaration {
+        coalesce: None,
         prompt: Some(harnx_core::tool_prompt::ToolPrompt {
-            server: "builtin:bash-code-mode".into(),
+            server: BASH_PROMPT_SERVER.into(),
             template: "{{ server_tools[0].description }}".into(),
             model_description: Some("Run Bash or Python scripts using the available tool commands. See the Bash code mode instructions in the system prompt.".into()),
             inner_tools: inner_tools.to_vec(),

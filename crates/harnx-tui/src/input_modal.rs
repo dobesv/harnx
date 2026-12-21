@@ -20,7 +20,7 @@ impl Tui {
     pub(super) async fn check_picker_modal(&mut self) {
         let (no_agent, no_session) = {
             let cfg = self.config.read();
-            (cfg.agent.is_none(), cfg.session.is_none())
+            (cfg.active_agent_ref().is_none(), cfg.session.is_none())
         };
         if no_agent {
             // Agent discovery is a local config read; no broker wait.

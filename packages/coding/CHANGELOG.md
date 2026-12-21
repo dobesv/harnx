@@ -1,6 +1,45 @@
 # Changelog
 
 All notable changes to the `coding` agent package will be documented here.
+## 0.6.2 (2026-12-19)
+
+### Features
+
+- watch branches before pull requests open (#3532)
+- run offline agent tests from package checkouts (#3541)
+- add the Coeus product discovery agents (#3540)
+- interview and review feature specs with Techne (#3551)
+- let Techne hand feature specs to Daedalus (#3563)
+
+### Fixes
+
+- wrap and copy transcript code blocks (#3513)
+- withhold stalled comment cursor; name redirects (#3521)
+- reuse committed prompts during attach recovery (#3520)
+- ground Coeus and Daedalus plans in interviews (#3546)
+- start Coeus interviews with problem discovery (#3549)
+- Add a per-server `linger` setting to worker-managed tool servers. In a `tool_servers/*.yaml` file, `linger: <seconds>` overrides the worker-wide 60-second idle window for that server, and `linger: never` prevents idle shutdown until the worker shuts down. A crashed `never` server stays down until the worker restarts. Leaving `linger` unset keeps today's behavior. Edits to `linger` take effect after a worker restart. A server whose first start was abandoned, for example by a timed-out tool reservation, is now started by the next request instead of staying unavailable.
+
+## 0.6.1 (2026-12-15)
+
+### Features
+
+- keep new sessions' logs in shared cohort streams (#3441)
+- extend self-compaction to Pytheas and Atlas (#3487)
+- Stop a turn that keeps compacting without new input. A new `max_compactions_without_input` setting (global, per agent front matter, or `HARNX_MAX_COMPACTIONS_WITHOUT_INPUT`) ends the turn with the new termination kind `compaction_limit` after that many compactions since the last user prompt or steering message; one-shot runs exit with code 2, and sending another message to the session resumes it from the saved summary. Compaction summaries now also include a progress check that says whether the agent is progressing, stalled or looping. The shipped Pantheon agents, `coder` and the example agent set the limit (10 for `iris`, `hephaestus`, `sisyphus`, `atlas` and `coder`, 5 for the rest).
+
+### Fixes
+
+- update assistant-ui (#3438)
+- update dependency @assistant-ui/react-markdown to v0.14.27 (#3442)
+- bind actor requests to the authorized session incarnation (#3450)
+- update rust crate nkeys to 0.6.0 (#3473)
+- recover an invocation's reservation after a failed own-stream lookup (#3463)
+- track repeated history reads in ResultRepeatGuard (#3478)
+- align loop-guard replay with live withheld markers (#3484)
+- Raise the shipped `max_compactions_without_input` limits so they only stop turns that have clearly gone wrong. The old values (10 and 5) were close to what healthy turns reach: productive implementer turns in saved sessions hit 5–6 compactions without new input, and orchestrators run for many hours without any. Looping sessions reached 22–28. The limits are now 50 for `atlas`, `sisyphus` and `daedalus`, 30 for `iris`, `hephaestus`, `plato` and `coder`, and 20 for every other agent.
+- Keep review and GitHub credentials out of generic Bash subprocesses; authenticate review templates with tool-scoped environment inheritance in both sandbox modes and keep environment values out of sandbox launcher arguments.
+
 ## 0.6.0 (2026-12-12)
 
 ### Breaking Changes

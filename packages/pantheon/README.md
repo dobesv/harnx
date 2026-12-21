@@ -15,6 +15,65 @@ results, and a multi-agent code review pipeline.
 | `daedalus` | claude-opus-5-5 | Strategic planner — interviews users, researches codebases, produces implementation plans, then hands off to Atlas. |
 | `atlas` | claude-opus-5-5 | Plan execution orchestrator — takes Daedalus plans and drives them to completion via specialist delegation. |
 
+### Product Discovery and Design
+
+Coeus interviews you about a product idea, then validates the problem or opportunity
+and writes a decision brief to support prioritization. It delegates customer feedback
+analysis to Pendo, competitive research to Scout, prior work and market context
+to Pytheas and Librarian, and brief review to Elenchus. Five Chorus personas
+simulate feedback from a teacher, administrator, student, curriculum lead, and
+IT administrator. If you accept the handoff, Techne turns the validated problem into a
+feature specification with acceptance criteria and designs from Iris for Aporia to review.
+Techne interviews you about unresolved design choices and asks you to review the saved spec.
+It uses repository research to check feasibility and leaves implementation choices open.
+Once you confirm the spec or waive review, you can choose either path.
+
+- Ask **Daedalus** for a separate implementation plan. A planning-only request ends with the
+  reviewed plan. If you also ask for execution, Daedalus requests approval to hand it to **Atlas**.
+- Ask **Sisyphus** to plan and implement the feature directly.
+
+To iterate from a checkout, run these commands from the repository root with the
+workspace binaries on `PATH` and a configured model provider. Harnx starts its
+local worker and broker when no remote NATS server is selected.
+
+```sh
+harnx validate --package packages/pantheon --tools skip
+export HARNX_CONFIG_DIR="$(mktemp -d)"
+mkdir -p "$HARNX_CONFIG_DIR/packages"
+ln -s "$PWD/packages/pantheon" "$HARNX_CONFIG_DIR/packages/pantheon"
+env -u HARNX_CONFIG_FILE -u HARNX_NATS_SERVER harnx --agent pantheon/coeus
+```
+
+The validation command runs the [offline agent cases](../../docs/configuration/validation.md#offline-package-agent-tests)
+with fixture tool inventories. Starting an interactive session uses the local broker.
+
+For a fixture-only run, try this prompt:
+
+> Assess printable exit tickets for middle-school math teachers. F1 and F2 are
+> synthetic reports from teachers who need a paper backup when devices fail. F3
+> is a synthetic report from a teacher who wants to avoid grading by hand. Use
+> these records for demand, gather simulated Chorus feedback, and ask Elenchus
+> to review the saved brief. Skip live research for this run.
+
+Live web search needs `EXA_API_KEY`. A local checkout gives Pytheas a source for
+feasibility research. With the bundled [local review server](../../docs/deployment/review.md),
+Coeus can invite review of its brief, Techne of its feature spec, and Daedalus of its plan.
+Submit comments in the browser to send them back to the agent as part of the interview.
+
+Pendo can analyze supplied text or Harnx attachments. For live Listen access,
+configure a read-only MCP bridge as the top-level server `pendomcp` and append
+the tools it exposes to Pendo's grants in `packages/pantheon.patch.yaml` under
+`HARNX_CONFIG_DIR`. Set the bridge's credentials separately and supply the
+subscription ID when the bridge requires it.
+
+```yaml
+agents:
+  - >-
+    if .name == "pendo" then
+      .use_tools += ["pendomcp_getIdeas", "pendomcp_getFeedbackItems", "pendomcp_getFeedbackInsights"]
+    end
+```
+
 ### Specialist Workers
 
 | Agent | Model | Best For |
@@ -29,7 +88,7 @@ results, and a multi-agent code review pipeline.
 
 `hermes`, `arachne`, `hephaestus` and `plato` share the core engineering tools
 and differ in model strength and cost, cheapest first (`hephaestus`, like
-`iris`, also enables self-compaction via `harnx_agent_session_compact`). The
+`iris`, `pytheas` and `atlas`, also enables self-compaction via `harnx_agent_session_compact`). The
 orchestrators pick the lowest one that fits the task and default to `hephaestus`.
 
 ### Research & Quality
@@ -71,7 +130,7 @@ for retention priorities, research sources, and evaluation guidance.
 Install from GHCR (replace `v0.1.0` with the current release):
 
 ```sh
-harnx-pkg add ghcr.io/dobesv/harnx-packages/pantheon v0.6.0
+harnx-pkg add ghcr.io/dobesv/harnx-packages/pantheon v0.6.2
 ```
 
 Use a harnx build containing the model and client updates accompanying this package refresh.
@@ -195,10 +254,25 @@ descriptions: the bash tools, the `<agent>_session_*` tools (which also carry
 each target agent's `description:`) and the `bash_tools/` templates describe
 their own parameters and results. A fragment should hold only policy the tools
 can't express, such as when to prefer one tool or how long to keep waiting.
-`crates/harnx-runtime/tests/it/agent_prompt_rendering.rs` pins some phrases with
-plain substring matches, so a line break inside a pinned phrase fails the test.
+The shipped-agent tests exercise package loading, prompt assembly and branches,
+and tool selection.
+
+Use cases in `agent_tests/` to check which tools an agent receives and how its
+prompt changes when a server advertises different tools. Share inventories
+under `agent_tests/fixtures/` across agents with different grants. Prefer a
+short marker that distinguishes two branches over a quotation from a shared
+fragment.
 
 ---
+
+## Pushed-commit reviews
+
+`tool_servers/reviews.yaml` runs `harnx-review` in local mode (no `--auth-config`) as the `reviews` tool server.
+Atlas and Sisyphus open a review page for a pushed commit with `reviews_link`; a submitted
+review arrives in the session as a new message, and they answer it with `reviews_reply` and
+`reviews_resolve`. Use `reviews_feedback` to retrieve complete submitted feedback, including
+large reviews that need revision-pinned pages. The server needs `HARNX_REVIEW_GITHUB_TOKEN_FILE` in the worker's
+environment. See [Deploying harnx-review](../../docs/deployment/review.md#local-mode-single-user-tool-server).
 
 ## Plan publishing
 
@@ -229,7 +303,7 @@ The package includes ready-to-use tool server configs in `tool_servers/`. Bundle
 
 | Server | Namespace | Requires | Notes |
 |--------|-----------|----------|-------|
-| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution, the PR-stability waiter, and the `publish_plan` tool for publishing plans on delivery. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware: `proxy-auth` injects GitHub/Atlassian credentials before exec/spawn, and `github-attribution` appends an attribution footer (harness, agent, `client:model`, short session ID) to comments posted through `bash_gh_issue_comment`, `bash_gh_pr_comment` and `bash_gh_pr_reply`. Those tools need ambient `gh` credentials; raw `gh`/`curl` posts get no footer. Opt out per agent with `- name: github-attribution` / `enabled: false` in front matter `middleware:`; see [GitHub comment attribution footer](../../docs/middleware/github-attribution.md). |
+| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution and the `publish_plan` tool for publishing plans on delivery. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware: `proxy-auth` injects GitHub/Atlassian credentials before exec/spawn, and `github-attribution` appends an attribution footer (harness, agent, `client:model`, short session ID) to comments posted through `bash_gh_issue_comment`, `bash_gh_pr_comment` and `bash_gh_pr_reply`. Those tools need ambient `gh` credentials; raw `gh`/`curl` posts get no footer. Opt out per agent with `- name: github-attribution` / `enabled: false` in front matter `middleware:`; see [GitHub comment attribution footer](../../docs/middleware/github-attribution.md). |
 | `proxy_auth.yaml` | `proxy_auth_*` | None (bundled binary) | Long-lived GitHub/Atlassian auth proxy tool service. Provides `proxy_auth_environment` used by bash middleware. |
 | `fs.yaml` | `fs_*` | None (bundled binary) | Filesystem read/write. Opts into repository and development-tool allow batches. |
 | `plans.yaml` | `plans_*` | None (bundled binary) | NATS-backed plan/task/note management using canonical `cid:plan:` URLs. |
@@ -239,6 +313,7 @@ The package includes ready-to-use tool server configs in `tool_servers/`. Bundle
 | `context7.yaml` | `context7_*` | Node.js / npx | Library docs lookup. No API key. |
 | `grep.yaml` | `grep_*` | None (bundled binary) | GitHub code search via grep.app. No API key. |
 | `attachments.yaml` | `attachments_*` | None (bundled binary) | NATS-backed attachment storage using canonical `cid:media:` URLs. |
+| `github_pr.yaml` | `github_pr_*` | GitHub credentials (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`) | Watches, reads and writes GitHub pull requests via `harnx-github-pr-tools` with `linger: never`. Uses `github-pr-attribution` middleware (`middleware/github-attribution.py`) to append the attribution footer to `github_pr_comment_on_pull_request` (opt out with `- name: github-pr-attribution` / `enabled: false`). See [GitHub pull request tools](../../docs/github-pr-tools.md). |
 
 ### Optional credential tool servers (`example_config/credential-tools/`)
 
@@ -277,6 +352,7 @@ Available fields you can set per server with jq:
 | `.args` | Replace the args list entirely |
 | `.args += [...]` | Append args after the existing args |
 | `.env.KEY = "value"` | Set an environment variable on the server process |
+| `.linger` | Set idle timeout in seconds or `"never"`; `null` uses worker default |
 
 
 ---

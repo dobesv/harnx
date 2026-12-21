@@ -145,18 +145,22 @@ fn decode_location(value: Option<&Value>) -> Result<Option<CohortLocation>> {
         .context("decode dev.harnx.session_log extension")
 }
 
-/// Stamp a freshly minted cohort location on a new record. Creation stays
-/// infallible because `SessionInitializer::with_log_layout` has already
-/// rejected agent names that cannot form a stream name, and a record's
-/// storage key is a hex digest, always one subject token.
-// qual:allow(complexity, error_handling) reason: "The only failures are an agent name with_log_layout already rejected and a storage key that is not one subject token, which a hex digest always is; serializing a struct of strings cannot fail; propagating would make SessionMetadata::new fallible for every caller."
+/// Stamp a freshly minted cohort location on a new record, or nothing when
+/// the agent's name can't form a stream name. A first record is stored only
+/// when built from `SessionMetadataStore::creation_initializer`'s answer,
+/// which has already refused such a name; the sub-agent path also builds a
+/// throwaway record from an unresolved initializer to check extension
+/// limits, which must not panic. A record's storage key is a hex digest,
+/// always one subject token.
+// qual:allow(complexity, error_handling) reason: "Serializing a struct of strings cannot fail; propagating would make SessionMetadata::new fallible for every caller."
 pub(super) fn record_cohort_location(metadata: &mut SessionMetadata) {
-    let location = CohortLocation::mint(
+    let Ok(location) = CohortLocation::mint(
         metadata.agent.name(),
         &metadata.storage_key(),
         metadata.created_at,
-    )
-    .expect("with_log_layout validated the agent name, and the storage key is a hex digest");
+    ) else {
+        return;
+    };
     metadata.extensions.insert(
         SESSION_LOG_NAMESPACE.to_string(),
         serde_json::to_value(&location).expect("cohort location is JSON-serializable"),
@@ -170,11 +174,21 @@ mod tests {
     use crate::session_log_layout::SessionLogLayout;
 
     #[test]
-    fn legacy_is_the_default_and_records_nothing() {
-        let m = SessionMetadata::new(
-            "s1",
-            SessionInitializer::named("pantheon/atlas", Default::default()),
+    fn cohort_is_the_default_and_records_a_location() {
+        let m = SessionMetadata::new("s1", SessionInitializer::named("alpha", Default::default()));
+        let loc = session_log_location(&m).unwrap().unwrap();
+        assert_eq!(
+            loc.stream,
+            format!("SESSIONS_{}_alpha", m.created_at.format("%Y%m%d"))
         );
+    }
+
+    #[test]
+    fn a_legacy_request_records_nothing() {
+        let init = SessionInitializer::named("pantheon/atlas", Default::default())
+            .with_log_layout(SessionLogLayout::Legacy)
+            .unwrap();
+        let m = SessionMetadata::new("s1", init);
         assert!(!m.extensions.contains_key(SESSION_LOG_NAMESPACE));
         assert_eq!(session_log_location(&m).unwrap(), None);
     }
@@ -206,14 +220,20 @@ mod tests {
         assert!(loc.stream.ends_with("_inline"));
     }
 
+    /// The name is checked where a session's first record is created, not
+    /// when the layout is asked for: a record is also built from an
+    /// unresolved initializer to check extension limits, and must not panic.
     #[test]
-    fn a_bad_agent_name_fails_when_the_layout_is_chosen() {
-        assert!(SessionInitializer::named("bad.name", Default::default())
-            .with_log_layout(SessionLogLayout::Cohort)
-            .is_err());
-        assert!(SessionInitializer::named("bad.name", Default::default())
-            .with_log_layout(SessionLogLayout::Legacy)
-            .is_ok());
+    fn a_name_that_cannot_form_a_stream_name_records_no_location() {
+        for name in ["a".repeat(101), "bad.name".to_string()] {
+            let init = SessionInitializer::named(name.as_str(), Default::default())
+                .with_log_layout(SessionLogLayout::Cohort)
+                .unwrap();
+            assert_eq!(init.log_layout(), SessionLogLayout::Cohort);
+            let m = SessionMetadata::new("s1", init);
+            assert!(!m.extensions.contains_key(SESSION_LOG_NAMESPACE), "{name}");
+            assert_eq!(session_log_location(&m).unwrap(), None);
+        }
     }
 
     fn cohort_metadata() -> SessionMetadata {
@@ -343,8 +363,10 @@ mod tests {
 
     #[test]
     fn a_legacy_record_has_no_log_to_close() {
-        let legacy =
-            SessionMetadata::new("s1", SessionInitializer::named("alpha", Default::default()));
+        let init = SessionInitializer::named("alpha", Default::default())
+            .with_log_layout(SessionLogLayout::Legacy)
+            .unwrap();
+        let legacy = SessionMetadata::new("s1", init);
         let record = serde_json::to_vec(&legacy).unwrap();
         assert!(recorded_log_to_close(&record, &legacy.storage_key())
             .unwrap()

@@ -17,7 +17,12 @@ Harnx NATS mode decouples the execution of an agent from the user interface:
 
 ## Prerequisites
 
-- **NATS Server 2.11+**: Requires JetStream and Key-Value support.
+- **NATS Server 2.15+**: Requires JetStream and Key-Value support. New sessions
+  keep their logs in streams shared by an agent's sessions of the same day,
+  which need 2.15 on every server of the cluster. On 2.11 to 2.14 harnx still
+  runs, logs a warning once per process and keeps creating a stream per
+  session; a later release removes that fallback. See
+  [Upgrading to shared session streams](storage.md#upgrading-to-shared-session-streams).
 - **Configuration**: A NATS cluster configuration file in your `nats_servers/` directory.
 
 ## Standing up NATS
@@ -54,6 +59,8 @@ tls_cert: "/etc/harnx/client-cert.pem"
 tls_key: "/etc/harnx/client-key.pem"
 # Note: tls_ca + client cert is NOT supported; use trusted certs or drop tls_ca.
 ```
+Restart `harnx-serve` after replacing the TLS files in place: serve keeps one NATS client per cluster and builds its TLS config once. A changed `url` or token takes effect at the next connect, but the old connection stays open until serve restarts.
+
 *Note: Environment variable expansion `${ENV_VAR}` is supported in all fields.*
 
 ### Session User Identity

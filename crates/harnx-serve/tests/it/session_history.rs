@@ -1,6 +1,8 @@
 //! Backend browse-back contract through real HTTP dispatch and JetStream.
 mod reasoning;
+mod runtime_notes;
 mod support;
+mod tool_coalesce;
 
 use anyhow::Result;
 use harnx_core::session::SessionLogEntry;
@@ -233,6 +235,9 @@ async fn assert_hidden(f: &Fixture, user: &str, cursor: &Value) -> Result<()> {
             .send()
             .await?;
         assert_eq!(response.status(), expected);
+        let body = response.text().await?;
+        assert!(!body.contains("history_runtime_notes"), "{body}");
+        assert!(!body.contains("PRIVATE"), "{body}");
     }
     let response = f
         .request(
@@ -243,6 +248,9 @@ async fn assert_hidden(f: &Fixture, user: &str, cursor: &Value) -> Result<()> {
         .send()
         .await?;
     assert_eq!(response.status(), expected);
+    let body = response.text().await?;
+    assert!(!body.contains("history_runtime_notes"), "{body}");
+    assert!(!body.contains("PRIVATE"), "{body}");
     Ok(())
 }
 
@@ -472,5 +480,76 @@ async fn assert_terminal_cursor_roundtrip(f: &Fixture, second: &Value) -> Result
     let previous = f.history(json!({"cursor":terminal["prev_cursor"]})).await?;
     assert_eq!(terminal["next_cursor"], Value::Null);
     assert_eq!(previous, *second);
+    Ok(())
+}
+
+#[tokio::test]
+async fn warmed_history_cache_invalidates_on_deletion_and_recreation() -> Result<()> {
+    let Some(f) = fixture_with_entries(true, runtime_notes::noted_entries()).await? else {
+        return Ok(());
+    };
+    let first = f
+        .history(json!({"from_seq":1,"to_seq":4,"limit":1}))
+        .await?;
+    let cursor = first["next_cursor"].clone();
+    let warm = f.history(json!({"cursor":cursor})).await?;
+    assert_eq!(warm["history_runtime_notes"], json!({}));
+    f.rpc("session/get", json!({})).await?;
+    // Delete through the remote CLI path, leaving this server's actor/cache alive.
+    delete_history(&f).await?;
+    assert_hidden(&f, "alice", &cursor).await?;
+    f.store
+        .create(&harnx_runtime::nats_session_metadata::SessionMetadata::new(
+            "history",
+            harnx_runtime::nats_session_metadata::SessionInitializer::named(
+                "allowed",
+                Default::default(),
+            )
+            .with_user_id("bob"),
+        ))
+        .await?;
+    f.log
+        .append_event_async(&runtime_notes::message(
+            "runtime-note-v1-new",
+            harnx_core::message::MessageRole::User,
+            "[Runtime note] NEW owner's note",
+        ))
+        .await?;
+    f.log
+        .append_event_async(&runtime_notes::message(
+            "new-ordinary",
+            harnx_core::message::MessageRole::User,
+            "new user text",
+        ))
+        .await?;
+    assert_hidden(&f, "alice", &cursor).await?;
+    for user in ["bob", "admin"] {
+        let stale = f.request(Method::POST, "history", user).json(&json!({"jsonrpc":"2.0","id":1,"method":"session/history","params":{"cursor":cursor}})).send().await?;
+        let stale: Value = stale.json().await?;
+        assert_eq!(stale["error"]["code"], -32602, "{stale}");
+        for method in ["session/get", "session/history"] {
+            let params = if method == "session/get" {
+                json!({})
+            } else {
+                json!({"from_seq":1,"to_seq":2})
+            };
+            let fresh = f
+                .request(Method::POST, "history", user)
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+                .send()
+                .await?;
+            assert_eq!(fresh.status(), StatusCode::OK);
+            let fresh: Value = fresh.json().await?;
+            assert_eq!(
+                fresh["result"]["history_runtime_notes"],
+                json!({fresh["result"]["history_snapshot"][0]["id"].as_str().unwrap():"Runtime note"})
+            );
+            assert!(!fresh.to_string().contains("PRIVATE"), "{fresh}");
+            assert!(
+                !fresh.to_string().contains("runtime-note-v1-old"),
+                "{fresh}"
+            );
+        }
+    }
     Ok(())
 }

@@ -12,7 +12,7 @@ use harnx_core::event::{
 };
 
 use crate::handoff::{committed_target, fallback_update};
-use crate::{HARNX_ERROR_META, HARNX_MARKDOWN_META, HARNX_USAGE_META};
+use crate::{HARNX_COALESCE_KEY_META, HARNX_ERROR_META, HARNX_MARKDOWN_META, HARNX_USAGE_META};
 
 struct ToolStart {
     id: String,
@@ -21,6 +21,7 @@ struct ToolStart {
     markdown: Option<String>,
     input: serde_json::Value,
     locations: Vec<harnx_core::event::ToolLocation>,
+    coalesce_key: Option<String>,
 }
 
 struct ToolPatch {
@@ -104,6 +105,7 @@ fn model_event_to_update(event: ModelEvent) -> Option<SessionUpdate> {
     }
 }
 
+// qual:allow(complexity, max_function_lines=65) reason: "exhaustive ToolEvent destructure; one field per line"
 fn tool_event_to_update(event: ToolEvent) -> SessionUpdate {
     match event {
         ToolEvent::Started {
@@ -113,6 +115,7 @@ fn tool_event_to_update(event: ToolEvent) -> SessionUpdate {
             markdown,
             input,
             locations,
+            coalesce_key,
         } => SessionUpdate::ToolCall(tool_call_started(ToolStart {
             id,
             name,
@@ -120,6 +123,7 @@ fn tool_event_to_update(event: ToolEvent) -> SessionUpdate {
             markdown,
             input,
             locations,
+            coalesce_key,
         })),
         ToolEvent::Progress { id, text } => SessionUpdate::ToolCallUpdate(tool_call_update(
             id,
@@ -183,7 +187,14 @@ fn tool_call_started(start: ToolStart) -> ToolCall {
                 .map(|location| ToolCallLocation::new(location.path).line(location.line))
                 .collect(),
         );
-    if let Some(meta) = markdown_meta(start.markdown) {
+    let mut meta = markdown_meta(start.markdown).unwrap_or_default();
+    if let Some(key) = start.coalesce_key {
+        meta.insert(
+            HARNX_COALESCE_KEY_META.to_string(),
+            serde_json::Value::String(key),
+        );
+    }
+    if !meta.is_empty() {
         call = call.meta(meta);
     }
     call

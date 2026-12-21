@@ -184,6 +184,7 @@ fn tool_round() -> [SessionLogEntry; 2] {
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

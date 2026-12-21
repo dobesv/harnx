@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    test_support::{seed_nats_session, NatsSessionSeed, TestConfigSandbox},
+    test_support::{
+        create_legacy_session, ensure_test_nats, seed_nats_session, NatsSessionSeed,
+        TestConfigSandbox,
+    },
     transcript_snapshot::SnapshotFeatures,
     Config,
 };
@@ -18,23 +21,38 @@ struct Fixture {
 
 impl Fixture {
     async fn new(entries: &[SessionLogEntry]) -> Result<Self> {
+        Self::create(entries, false).await
+    }
+
+    /// A session on the legacy layout, for tests that delete one message
+    /// from the middle of the log, which a cohort stream refuses.
+    async fn legacy(entries: &[SessionLogEntry]) -> Result<Self> {
+        Self::create(entries, true).await
+    }
+
+    async fn create(entries: &[SessionLogEntry], legacy: bool) -> Result<Self> {
         harnx_core::require_nextest();
         let sandbox = TestConfigSandbox::new();
         sandbox.write_agent("plain", "Observe legacy control tickets.");
         let config = sandbox.config();
         let key = SessionKey::local("plain", uuid::Uuid::new_v4().to_string());
-        assert!(
-            seed_nats_session(
-                &config,
-                NatsSessionSeed {
-                    agent: "plain",
-                    session_id: key.session(),
-                    messages: &[],
-                },
-            )
-            .await,
-            "legacy adapter coverage requires nats-server"
-        );
+        if legacy {
+            assert!(
+                ensure_test_nats().await,
+                "legacy adapter coverage requires nats-server"
+            );
+            create_legacy_session(&config, "plain", key.session()).await?;
+        } else {
+            let seed = NatsSessionSeed {
+                agent: "plain",
+                session_id: key.session(),
+                messages: &[],
+            };
+            assert!(
+                seed_nats_session(&config, seed).await,
+                "legacy adapter coverage requires nats-server"
+            );
+        }
         let log = NatsSessionLog::new(
             config.nats_jetstream(LOCAL_CLUSTER_KEY).await?,
             key.storage_key(),
@@ -150,7 +168,7 @@ async fn nats_legacy_attachments_text_only_emits_nothing() -> Result<()> {
 
 #[tokio::test]
 async fn nats_legacy_attachments_missing_record_emits_nothing() -> Result<()> {
-    let fixture = Fixture::new(&[image_message()]).await?;
+    let fixture = Fixture::legacy(&[image_message()]).await?;
     let read = fixture.observer().await?;
     fixture.delete(1).await?;
     assert!(read.materialize().await.is_err());
@@ -204,7 +222,7 @@ async fn nats_legacy_interaction_empty_manifest_emits_null_to_clear_card() -> Re
 async fn nats_legacy_interaction_missing_request_emits_nothing_not_null() -> Result<()> {
     let mut entries = interaction_entries();
     entries.push(ready(&["second", "first"]));
-    let fixture = Fixture::new(&entries).await?;
+    let fixture = Fixture::legacy(&entries).await?;
     let read = fixture.observer().await?;
     assert!(read.pending_event().await?.is_some());
     fixture.delete(3).await?;

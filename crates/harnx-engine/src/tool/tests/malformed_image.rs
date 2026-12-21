@@ -24,7 +24,7 @@ fn assert_malformed_result(result: &ToolResult) {
 #[tokio::test]
 async fn malformed_image_is_recoverable_and_keeps_valid_batch_siblings() {
     for names in [["bad", "good"], ["good", "bad"]] {
-        let ctx = test_context(vec![
+        let mut ctx = test_context(vec![
             Arc::new(MockToolProvider::ok(
                 "bad",
                 Duration::ZERO,
@@ -38,6 +38,7 @@ async fn malformed_image_is_recoverable_and_keeps_valid_batch_siblings() {
                 }),
             )),
         ]);
+        ctx.allowed_tool_names.extend(["bad".into(), "good".into()]);
         let results = eval_tool_calls(
             &ctx,
             names.into_iter().map(test_call).collect(),

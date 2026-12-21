@@ -64,7 +64,8 @@ impl ToolProvider for CompactingProvider {
 }
 
 async fn run(kind: &str, target: &str) -> ToolResult {
-    let ctx = test_context(vec![Arc::new(CompactingProvider)]);
+    let mut ctx = test_context(vec![Arc::new(CompactingProvider)]);
+    ctx.allowed_tool_names.insert("compacting_tool".into());
     let call = ToolCall::new(
         "compacting_tool".into(),
         json!({"kind": kind, "for": target}),

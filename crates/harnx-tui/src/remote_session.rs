@@ -108,8 +108,8 @@ async fn target_initializer(
         .await?
         .context("session target no longer exists")?
         .metadata;
-    // A reload never creates a log, so the legacy layout `for_agent` gives
-    // is never used.
+    // A reload never creates a record, so the layout `for_agent` asks for
+    // doesn't matter: the session keeps the log its record already names.
     let mut initializer = harnx_runtime::SessionInitializer::for_agent(
         metadata.agent.clone(),
         metadata.variables.clone(),

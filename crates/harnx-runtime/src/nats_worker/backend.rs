@@ -1267,6 +1267,7 @@ mod tests {
                     markdown: None,
                     content: Vec::new(),
                     switch_agent: None,
+                    coalesce_key: None,
                 })
                 .collect(),
             timestamp: chrono::DateTime::from_timestamp(stamp, 0),

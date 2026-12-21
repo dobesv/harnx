@@ -1,8 +1,13 @@
 //! Test-only JetStream API proxy that fails selected requests.
 //!
 //! Reads through the proxy's `context` reach the real broker unless `fail`
-//! returns true for the API suffix (for example `STREAM.INFO.<name>`) and the
-//! request payload, in which case the caller gets a JetStream 503 error.
+//! returns true for the API suffix (for example `STREAM.MSG.GET.<name>`) and
+//! the request payload, in which case the caller gets a JetStream error. Its
+//! code, 10999, is one no session log reader retries: a cohort log's reads
+//! retry the transient 10008 for many seconds, which would hide the fault.
+//! A consumer's pull is never failed: it goes on to the broker with the
+//! puller's own reply subject, where the broker delivers the pulled
+//! messages one by one under their stored subjects.
 
 use harnx_runtime::nats_event_sink::JetstreamContext;
 use std::sync::Arc;
@@ -39,14 +44,25 @@ impl FaultProxy {
                     .strip_prefix(&prefix)
                     .unwrap()
                     .to_owned();
+                if suffix.starts_with(".CONSUMER.MSG.NEXT.") {
+                    client
+                        .publish_with_reply(
+                            format!("$JS.API{suffix}"),
+                            request.reply.unwrap(),
+                            request.payload,
+                        )
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 // Decide in arrival order; only the broker round trip runs concurrently.
                 let injected = fail(suffix.trim_start_matches('.'), &request.payload);
                 tokio::spawn(async move {
                     let payload = if injected {
                         serde_json::to_vec(&serde_json::json!({
                             "error": {
-                                "code": 503,
-                                "err_code": 10008,
+                                "code": 500,
+                                "err_code": 10999,
                                 "description": "injected jetstream failure"
                             }
                         }))

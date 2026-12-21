@@ -41,9 +41,11 @@ impl SnapshotSource {
         unit_end: bool,
         compaction: Option<crate::transcript_snapshot::SessionCompaction>,
     ) -> Result<()> {
-        writer
-            .event(compaction_event(compaction.as_ref()), false, false)
-            .await?;
+        if !features.runtime_notes {
+            writer
+                .event(compaction_event(compaction.as_ref()), false, false)
+                .await?;
+        }
         if let Some(guard) = guard {
             writer.delivered().await?;
             let closes = guard
@@ -52,25 +54,54 @@ impl SnapshotSource {
                 .reset_after_snapshot();
             writer.framed(closes, false, false).await?;
         }
+        if features.runtime_notes {
+            writer.event(features.start_event(), false, false).await?;
+        }
         writer
             .raw(b"data: {\"type\":\"MESSAGES_SNAPSHOT\",\"messages\":[")
             .await?;
-        let mut first = true;
-        if let Some(compaction) = compaction {
-            writer.json(compaction.message()).await?;
-            first = false;
+        let first = match &compaction {
+            Some(compaction) => {
+                writer.json(compaction.message()).await?;
+                false
+            }
+            None => true,
+        };
+        let companions = self.write_snapshot_rows(writer, features, first).await?;
+        writer.raw(b"]}").await?;
+        // The unit completes on its final frame: the last enabled companion.
+        writer
+            .end_event(false, unit_end && !features.has_companions())
+            .await?;
+        if features.runtime_notes {
+            writer
+                .event(compaction_event(compaction.as_ref()), false, false)
+                .await?;
         }
-        let mut reasoning = BTreeMap::<String, usize>::new();
+        self.write_companions(writer, features, companions, unit_end)
+            .await
+    }
+
+    /// Stream every projected row, collecting what the enabled companions
+    /// need: reasoning group indexes and the tool call coalescing map.
+    async fn write_snapshot_rows(
+        &self,
+        writer: &SseWriter,
+        features: SnapshotFeatures,
+        mut first: bool,
+    ) -> Result<SnapshotCompanions> {
+        let mut companions = SnapshotCompanions::default();
         let mut reader = self.projection.reader();
         for (index, group) in self.projection.groups().iter().enumerate() {
             let group = self.projection.read_group(*group, &mut reader).await?;
-            let projected = project_message_with_ids(&group.message, index, Some(&group.generated));
+            let projected = project_message_with_ids(
+                &group.message,
+                index,
+                Some(&group.generated),
+                group.is_runtime_note,
+            );
             drop(group);
-            if features.history_reasoning {
-                if let Some((id, _)) = &projected.reasoning {
-                    reasoning.insert(id.clone(), index);
-                }
-            }
+            companions.collect(features, index, &projected);
             for row in projected.rows {
                 if !first {
                     writer.raw(b",").await?;
@@ -81,12 +112,46 @@ impl SnapshotSource {
         }
         reader.clear();
         self.projection.replay().cut().validate().await?;
-        writer.raw(b"]}").await?;
-        writer
-            .end_event(false, unit_end && !features.history_reasoning)
-            .await?;
+        Ok(companions)
+    }
+
+    async fn write_companions(
+        &self,
+        writer: &SseWriter,
+        features: SnapshotFeatures,
+        companions: SnapshotCompanions,
+        unit_end: bool,
+    ) -> Result<()> {
+        let SnapshotCompanions {
+            reasoning,
+            tool_coalesce,
+            runtime_notes,
+        } = companions;
         if features.history_reasoning {
-            self.write_reasoning(writer, reasoning, unit_end).await?;
+            self.write_reasoning(
+                writer,
+                reasoning,
+                unit_end && !features.tool_coalesce && !features.runtime_notes,
+            )
+            .await?;
+        }
+        if features.tool_coalesce {
+            writer
+                .event(
+                    crate::transcript_snapshot::tool_coalesce_event(&tool_coalesce),
+                    false,
+                    unit_end && !features.runtime_notes,
+                )
+                .await?;
+        }
+        if features.runtime_notes {
+            writer
+                .event(
+                    crate::transcript_snapshot::runtime_notes_event(&runtime_notes),
+                    false,
+                    unit_end,
+                )
+                .await?;
         }
         Ok(())
     }
@@ -100,13 +165,19 @@ impl SnapshotSource {
         writer
             .raw(b"data: {\"type\":\"CUSTOM\",\"name\":\"history_reasoning\",\"value\":{")
             .await?;
+        let read_log = !reasoning.is_empty();
         let mut reader = self.projection.reader();
         for (ordinal, (id, index)) in reasoning.into_iter().enumerate() {
             let group = self
                 .projection
                 .read_group(self.projection.groups()[index], &mut reader)
                 .await?;
-            let projected = project_message_with_ids(&group.message, index, Some(&group.generated));
+            let projected = project_message_with_ids(
+                &group.message,
+                index,
+                Some(&group.generated),
+                group.is_runtime_note,
+            );
             let (_, thoughts) = projected.reasoning.context("Missing fixed-cut reasoning")?;
             if ordinal > 0 {
                 writer.raw(b",").await?;
@@ -115,7 +186,11 @@ impl SnapshotSource {
             writer.raw(b":").await?;
             writer.json(thoughts).await?;
         }
-        self.projection.replay().cut().validate().await?;
+        // With no reasoning read, the check after the rows was the last one
+        // needed.
+        if read_log {
+            self.projection.replay().cut().validate().await?;
+        }
         writer.raw(b"}}").await?;
         writer.end_event(false, unit_end).await?;
         Ok(())
@@ -150,7 +225,12 @@ impl SnapshotSource {
         }
         for (index, group) in self.projection.groups().iter().enumerate() {
             let group = self.projection.read_group(*group, &mut reader).await?;
-            let projected = project_message_with_ids(&group.message, index, Some(&group.generated));
+            let projected = project_message_with_ids(
+                &group.message,
+                index,
+                Some(&group.generated),
+                group.is_runtime_note,
+            );
             drop(group);
             for row in projected.rows {
                 self.write_row_attachment(writer, row.id(), &last, &mut reader)
@@ -177,5 +257,37 @@ impl SnapshotSource {
             }
         }
         Ok(())
+    }
+}
+
+/// Companion data gathered while snapshot rows stream. Coalescing keys are
+/// short bounded digests, so the map grows only with the number of keyed calls.
+#[derive(Default)]
+struct SnapshotCompanions {
+    reasoning: BTreeMap<String, usize>,
+    tool_coalesce: crate::history_projection::HistoryToolCoalesce,
+    runtime_notes: crate::history_projection::HistoryRuntimeNotes,
+}
+
+impl SnapshotCompanions {
+    fn collect(
+        &mut self,
+        features: SnapshotFeatures,
+        index: usize,
+        projected: &crate::history_projection::ProjectedMessage,
+    ) {
+        if features.history_reasoning {
+            if let Some((id, _)) = &projected.reasoning {
+                self.reasoning.insert(id.clone(), index);
+            }
+        }
+        if features.runtime_notes {
+            self.runtime_notes
+                .extend(projected.runtime_note.iter().cloned());
+        }
+        if features.tool_coalesce {
+            self.tool_coalesce
+                .extend(projected.tool_coalesce.iter().cloned());
+        }
     }
 }

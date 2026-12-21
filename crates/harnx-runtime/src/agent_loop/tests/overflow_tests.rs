@@ -394,3 +394,42 @@ async fn overflow_recovery_rejects_compaction_already_in_progress() {
         "the existing compactor still owns the flag"
     );
 }
+
+/// (#319 g) An overflow-recovery compaction that reaches
+/// `max_compactions_without_input` stops before the retry; one below the
+/// limit retries as usual. The round carries no new outside input (a
+/// delivery round would be exempt for that round).
+#[tokio::test]
+async fn overflow_compaction_reaching_the_limit_stops_before_the_retry() {
+    for (limit, retried) in [(1, false), (2, true)] {
+        let config = config_with_old_history();
+        config.write().max_compactions_without_input = limit;
+        let mock = client(MockTurn::with_text("all done"));
+        let _mock = crate::client::TestStateGuard::new(Some(mock.clone())).await;
+        let ctx = context(config.clone());
+        let mut input = crate::config::input::from_str(&config, "Current question", None);
+        input.outside_input = Some(false);
+        prepare_round_input(&ctx, &mut input, false).await.unwrap();
+
+        let result = super::super::overflow::call(&ctx, &mut input).await;
+
+        let requests = mock.conversation_history().conversation_history.len();
+        if retried {
+            result.unwrap_or_else(|error| panic!("limit={limit}: {error:#}"));
+            assert_eq!(requests, 3, "limit={limit}");
+        } else {
+            let error = match result {
+                Ok(_) => panic!("the retry is refused"),
+                Err(error) => error,
+            };
+            let stop =
+                crate::terminated_result::parse_compaction_limit_terminal(&format!("{error:#}"))
+                    .unwrap_or_else(|| panic!("not a compaction-limit stop: {error:#}"));
+            assert_eq!((stop.limit, stop.compactions), (1, 1));
+            assert_eq!(requests, 2, "the failed request and the summarizer only");
+        }
+        let guard = config.read();
+        let session = guard.session.as_ref().unwrap();
+        assert_eq!(session.compactions_since_prompt, 1, "limit={limit}");
+    }
+}

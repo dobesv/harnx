@@ -56,6 +56,7 @@ fn tool_results(results: &[(&str, &str, &str)]) -> SessionLogEntry {
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             })
             .collect(),
         timestamp: None,

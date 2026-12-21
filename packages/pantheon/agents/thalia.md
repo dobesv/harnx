@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-reviewer
+max_compactions_without_input: 20
 compress_threshold: 800000
 use_tools:
 - bash_exec
@@ -28,7 +29,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "Testing adequacy specialist — evaluates test coverage, edge case handling, assertion quality, test isolation, and identifies untested code paths. Named after Thalia (thuh-LY-uh), the Muse of comedy — finding what's absurdly untested.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

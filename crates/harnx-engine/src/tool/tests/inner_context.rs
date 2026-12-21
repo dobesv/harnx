@@ -23,6 +23,7 @@ fn context_with_metadata() -> ToolEvalContext {
     outer.tool_round = Some(1);
     outer.render = Some(ToolEvalRenderContext {
         decl_map: Arc::new(HashMap::new()),
+        started_coalesce_keys: Default::default(),
     });
     outer.current_agent_package = Some("pantheon".into());
     outer

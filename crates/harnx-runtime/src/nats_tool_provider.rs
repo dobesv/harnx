@@ -886,6 +886,7 @@ fn registered_tool(
     let result_template = template("result_template");
     // Extract kind before moving spec
     let kind = spec.kind().map(|k| k.into());
+    let coalesce = declared_coalesce(registration, &spec);
     let stop_on_new_message = spec.stops_on_new_message();
     let requests_input = spec.requests_input();
     let script_output = spec.script_output();
@@ -929,8 +930,26 @@ fn registered_tool(
         idempotent_hint: Some(spec.idempotent_hint),
         read_only_hint: Some(spec.read_only_hint),
         kind,
+        coalesce,
     };
     Some((name, route, declaration))
+}
+
+/// The tool's `harnx:coalesce` rule. A malformed rule is ignored with a
+/// warning that names the tool but not the value, which a tool server controls.
+fn declared_coalesce(
+    registration: &Registration,
+    spec: &ToolSpec,
+) -> Option<harnx_core::tool::CoalesceRule> {
+    spec.coalesce_rule().unwrap_or_else(|reason| {
+        log::warn!(
+            "ignoring invalid `{}` metadata for NATS tool '{}.{}': {reason}",
+            harnx_toolset::COALESCE_META_KEY,
+            registration.server,
+            spec.name
+        );
+        None
+    })
 }
 
 fn registered_tool_prompt(
@@ -1668,6 +1687,122 @@ mod tests {
                 .with_output_schema(json!({"type": "object", "properties": {"text": {}}}));
         }
         global_registration(server, vec![spec])
+    }
+
+    fn register_with_meta(
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> harnx_core::tool::ToolDeclaration {
+        let mut registration = read_registration("fs", false);
+        registration.tools[0].meta = meta;
+        let spec = registration.tools[0].clone();
+        let scope = ServerScope::from_string("provider-tests");
+        let (_, _, declaration) =
+            super::registered_tool(&scope, None, &registration, spec).expect("registers");
+        declaration
+    }
+
+    #[test]
+    fn registered_tool_keeps_a_valid_coalesce_rule() {
+        harnx_core::require_nextest();
+        let mut registration = read_registration("fs", false);
+        registration.tools[0] = registration.tools[0]
+            .clone()
+            .with_coalesce(harnx_core::tool::CoalesceRule::new(["path"]).with_group("reads"));
+        let spec = registration.tools[0].clone();
+        let scope = ServerScope::from_string("provider-tests");
+        let (_, _, declaration) =
+            super::registered_tool(&scope, None, &registration, spec).expect("registers");
+        assert_eq!(
+            declaration.coalesce,
+            Some(harnx_core::tool::CoalesceRule::new(["path"]).with_group("reads"))
+        );
+        // LLM-facing serialization doesn't carry the rule.
+        assert!(serde_json::to_value(&declaration)
+            .unwrap()
+            .get("coalesce")
+            .is_none());
+    }
+
+    #[test]
+    fn registered_tool_reads_a_coalesce_rule_from_mcp_style_meta() {
+        harnx_core::require_nextest();
+        // What `harnx-mcp-bridge` copies from a third-party server's `_meta`.
+        let meta = json!({
+            "harnx:coalesce": {"key_args": ["job_id", "stream"]},
+            "unrelated": 1
+        })
+        .as_object()
+        .cloned();
+        let declaration = register_with_meta(meta);
+        assert_eq!(
+            declaration.coalesce,
+            Some(harnx_core::tool::CoalesceRule::new(["job_id", "stream"]))
+        );
+    }
+
+    #[test]
+    fn registered_tool_without_coalesce_meta_has_no_rule() {
+        harnx_core::require_nextest();
+        assert_eq!(register_with_meta(None).coalesce, None);
+        let meta = json!({"call_template": "x"}).as_object().cloned();
+        assert_eq!(register_with_meta(meta).coalesce, None);
+    }
+
+    #[test]
+    fn registered_tool_ignores_malformed_coalesce_rules_and_still_registers() {
+        harnx_core::require_nextest();
+        for bad in [
+            json!("job_id"),
+            json!({"group": "g"}),
+            json!({"key_args": "job_id"}),
+            json!({"key_args": ["job_id", 7]}),
+            json!({"key_args": ["job_id"], "bogus": true}),
+            json!({"key_args": ["__harnx_tool_call_id"]}),
+        ] {
+            let meta = json!({"harnx:coalesce": bad, "call_template": "kept"})
+                .as_object()
+                .cloned();
+            let declaration = register_with_meta(meta);
+            assert_eq!(declaration.coalesce, None, "accepted {bad}");
+            assert_eq!(declaration.call_template.as_deref(), Some("kept"));
+        }
+    }
+
+    #[test]
+    fn a_malformed_coalesce_rule_warns_without_echoing_its_value() {
+        use std::sync::Mutex;
+
+        struct Capture(Mutex<Vec<(log::Level, String)>>);
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((record.level(), record.args().to_string()));
+            }
+            fn flush(&self) {}
+        }
+        static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
+
+        harnx_core::require_nextest();
+        log::set_logger(&CAPTURE).expect("one logger per test process");
+        log::set_max_level(log::LevelFilter::Warn);
+        let meta = json!({"harnx:coalesce": {"key_args": ["secret-value-7"], "bogus": 1}})
+            .as_object()
+            .cloned();
+        assert_eq!(register_with_meta(meta).coalesce, None);
+        let records = CAPTURE.0.lock().unwrap();
+        let warning = records
+            .iter()
+            .find(|(level, message)| {
+                *level == log::Level::Warn && message.contains("harnx:coalesce")
+            })
+            .expect("a warning names the metadata key");
+        assert!(warning.1.contains("fs.read"), "{}", warning.1);
+        assert!(!warning.1.contains("secret-value-7"), "{}", warning.1);
     }
 
     #[test]

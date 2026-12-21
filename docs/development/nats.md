@@ -102,6 +102,36 @@ every stream, and a single-server test shows only one of the answers:
 against a real server, the replicated ones on a three-node cluster. Add to it
 before relying on another publish answer.
 
+### A lookup racing a stream's creation can go unanswered
+
+On a cluster, once the meta leader has accepted a stream's creation, only the
+stream's leader or its preferred replica answers a `STREAM.INFO` for it. Until
+that replica has applied the assignment, a few milliseconds later, neither
+exists, and a lookup arriving in that gap gets no answer at all, not "stream
+not found". The client waits its full request timeout: a JetStream context
+that sets none uses the connection's request timeout, 10 seconds by default.
+`STREAM.CREATE` is always answered, for an equal create racing the first one
+too.
+
+`get_or_create_stream` looks the stream up before creating it, so several
+processes creating the same new cohort stream through different servers hit
+this often (3 of 9 in one measurement on nats-server 2.15). The cohort layer
+(`RequestTimeouts` in `crates/harnx-runtime/src/nats_session_log/cohort.rs`)
+bounds the first lookup and create at 2 seconds and retries, doubling the
+bound after each attempt that timed out, up to 8 seconds, all within the
+15-second recovery window. The retry's lookup is answered because the stream
+has a leader by then; the growing bound keeps a cluster that is slow to
+answer, but does answer, from failing. A failure that comes back at once,
+such as no responders while the cluster starts or fails over, leaves the
+bound where it was, so a lookup dropped after it is still cut off at 2
+seconds. Sending the create first would avoid the lookup, but the server
+re-proposes the assignment to the meta group for every equal create, which
+would make every session start a write to the meta log.
+
+Any other `STREAM.INFO` that races a stream's creation has the same gap and
+waits the client's full timeout. Bound it the same way if it can run while
+another process creates the stream.
+
 ### Reading KV state that was just written
 
 async-nats creates every KV bucket with `allow_direct`, so `kv::Store::get`
@@ -114,7 +144,7 @@ inside `leader_reads::retry_transient` so a leader election isn't a failure.
 
 ### Following a session's log
 
-Open a consumer on one session's log only through
+Open a long-lived consumer on one session's log only through
 `NatsSessionLog::follow_after` (`nats_session_log/follow.rs`), never by
 stream name. It is an ordered push consumer. For a legacy session it sits on
 the `SESSION_<hash>` stream, filtered to `sessions.<storage key>.log`, and an
@@ -180,6 +210,57 @@ An ordered push consumer still needs a deliver subject of its own: one built
 from `OrderedConfig::default()` has none, and the server refuses it for
 carrying an idle heartbeat.
 
+The rule above covers long-lived consumers. The other sanctioned path, for
+bounded reads, is `ObserverCut::read_forward`
+(`nats_session_log/observer/forward.rs`): a short-lived ephemeral pull
+consumer, with no acknowledgements and one in-memory replica, that reads a
+session's log forward to a cut. It is not an ordered consumer: async-nats
+sends an ordered consumer's pulls with no byte limit and offers no way to set
+one, and a lost ordered consumer is recreated where this read should fail.
+
+The read pulls one batch at a time, at most `FORWARD_BATCH_MESSAGES` (512)
+messages and `FORWARD_BATCH_BYTES` (1 MiB), and asks for the next only once
+it has handed out the last. So the client never holds more than one batch:
+1 MiB, or one larger entry. Each pull doesn't wait (`no_wait`), so the broker
+answers at once. NATS 2.15.3 answers a byte-capped pull in four ways:
+
+- `409 Message Size Exceeds MaxBytes` once the next message doesn't fit what
+  is left of the cap. That message stays for the next pull.
+- The same `409`, with nothing delivered, when the next message alone is
+  larger than the cap. Every capped pull is refused the same way, so the read
+  then asks for that message alone with no byte cap.
+- `409 Batch Completed` after a pull that delivered all it asked for. It can
+  arrive after the read has moved on, so each pull is answered on its own
+  inbox subject and a status for an earlier pull is ignored.
+- `404 No Messages` when nothing more is there. Before the cut's bound, that
+  means entries went away after the consumer was opened: a legacy read steps
+  over them as holes and ends at the bound, and a cohort read fails with
+  `ObserverIdentityLost`, as for any purged prefix.
+
+`503` (no responders) means the consumer is gone. The read fails then, as it
+does when the broker doesn't answer within the read timeout; it never
+recreates the consumer.
+
+A pull in flight belongs to the read, not to the `next()` call that sent it,
+so a cancelled `next()` leaves it for the next call to finish before another
+pull goes out.
+
+The read deletes its consumer in the background when it reaches the cut,
+fails, or is dropped, so the last entry is handed out without waiting for the
+delete. The read names its consumer and holds the handle that deletes it
+before asking the broker to create it, so one cancelled while it opens leaves
+none behind either. The broker may handle that delete before the create it
+followed, so a delete that fails for a consumer whose create was never
+answered is tried again after 100 ms, 500 ms and 2 s. That needs a Tokio
+runtime; a read dropped outside one leaves its consumer for the server to
+remove after five minutes without a pull. The threshold is that long so a pass
+held up by a slow client keeps its consumer.
+
+A cohort window of three entries or fewer, which is what a live-follow or
+interrupt poll mostly finds, is read by number instead
+(`ObserverCut::read_window`): three lookups cost less than a consumer's four
+requests.
+
 ### Changing a JetStream consumer's configuration
 
 `Stream::get_or_create_consumer` returns an existing consumer unchanged, so a
@@ -210,6 +291,34 @@ To see a NAK in a test, subscribe to
 Consumer info's `num_redelivered` won't show it reliably: it counts redelivered
 messages not yet acknowledged, so it falls back when one is acked, and an
 earlier message's ack can hide a later redelivery.
+
+### `Client::drain()` only queues connection shutdown
+
+In async-nats 0.53, `async_nats::Client::drain()` queues the drain command on
+the background connection task and returns `Ok(())` before the socket closes (a
+drained client never reconnects). When a test or caller needs the connection
+closed before running its next NATS check — rather than racing a half-open
+socket — poll `client.flush().await` until it returns `Err`
+(`a_failed_lease_lookup_is_unavailable_not_a_missing_lease` in
+`crates/harnx-review/tests/it/local_mode/tools.rs`).
+
+### Opening KV buckets read-only and stream squatting
+
+`jetstream.get_key_value(bucket)` wraps every `get_stream` failure — a broker
+outage, permissions error, timeout, or `STREAM_NOT_FOUND` — in
+`KeyValueErrorKind::GetBucket`. Never treat `GetBucket` alone as "bucket does
+not exist": inspect the inner `GetStreamError` for `ErrorCode::STREAM_NOT_FOUND`
+via `harnx_runtime::nats_admin::kv_bucket_missing`, or check
+`get_stream("KV_<bucket>")` first (`open_registry_store` in
+`crates/harnx-runtime/src/nats_tool_provider.rs`).
+
+If a plain stream without KV settings (such as default
+`max_messages_per_subject: -1`) squats at `KV_<bucket>`, `get_key_value` rejects
+it with `KeyValueErrorKind::InvalidStoreName` rather than `GetBucket`. Tests can
+create such a plain stream to trigger an unreadable-bucket error
+deterministically without a mocking proxy
+(`an_unreadable_session_metadata_bucket_is_unavailable_not_a_missing_session` in
+`crates/harnx-review/tests/it/local_mode/tools.rs`).
 
 ### `kv::Store::status()` serves cached stream info
 
@@ -253,3 +362,29 @@ Workers must not use their own `HARNX_NATS_SERVER` as the Web UI's display
 default when recording `web_session_url`: the UI may use a different default.
 Qualify non-`__local__` agent names with their cluster. Never call
 `apply_frontend_nats_routing()` in a worker process.
+
+### harnx-serve shares one client per named cluster
+
+`harnx-serve` calls `share_nats_clients()`
+(`crates/harnx-runtime/src/config/shared_nats_clients.rs`), so every resolve of
+a named cluster returns the same `async_nats::Client`. The cache is keyed by
+the settings that shape the socket (url, token, TLS settings,
+`ignore_discovered_servers`) and never evicts: the client reconnects without
+limit. Two cases follow from that:
+
+- `tls_cert`, `tls_key` and `tls_ca` files rotated in place keep the same key,
+  and the client's TLS config was built once, so serve picks them up only
+  after a restart.
+- A config that names a different `url` or token for the cluster is a
+  different key, so the next connect opens a new client. The old client stays
+  open, reconnecting, until serve restarts.
+
+Racing first connects share one attempt, which runs on its own task so a
+caller that gives up doesn't stall it; a failed attempt is not cached. A hit on
+a client that is reconnecting waits for it within the 15-second recovery
+budget a fresh connect would have had. A cached client that never reconnects,
+because the broker stays down or now refuses its credentials, is never
+evicted either: until serve restarts, every attach that uses it waits the full
+15 seconds and then fails, as a fresh connect to that broker would. The
+managed local broker is not shared.
+Workers, the CLI and the TUI still connect per call.

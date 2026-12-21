@@ -136,11 +136,14 @@ fetched with a different length limit still matches. It has three parts.
   to search inside it first when a `call_id` is available, or read the bounded
   entry. An agent without `harnx_agent_session_history_read` in its
   `use_tools` could not follow a pointer, so it always gets the body and the
-  note.
-- **A stop.** The first pointer to a result tells the agent where it is. If
-  three responses in a row only ask again for results harnx has already
-  pointed to, harnx ends the turn. A parent agent receives a `termination` of
-  kind `"repetition"` with `source` set to `"repeated_results"`.
+  note. Repeated `harnx_agent_session_history_read` results are withheld with
+  a short note instead of a pointer, so pointers never nest into other history
+  reads.
+- **A stop.** The first pointer to a result (or first withholding of a history
+  read) tells the agent where it is. If three responses in a row only ask again
+  for results harnx has already pointed to or withheld, harnx ends the turn. A
+  parent agent receives a `termination` of kind `"repetition"` with `source`
+  set to `"repeated_results"`.
 
 Only results of 8 KiB or more are tracked, so a status poll is never touched,
 and a call whose result changed is returned in full. The record covers one
@@ -195,6 +198,60 @@ loop_detection:
 
 The `--check-loop-detection` replay described above also reports the saved
 replies this guard would have stopped.
+
+### Compaction limit
+
+An agent that works on its own for a long time keeps compacting its context. If
+it isn't getting anywhere, it can summarize, re-read the same files and
+compact again indefinitely, with no one watching. `max_compactions_without_input`
+stops a turn after that many compactions with no new input from outside the
+turn. This is the one place the limit's behavior is described; other pages link
+here.
+
+```yaml
+# config.yaml
+max_compactions_without_input: 8
+```
+
+An agent can set its own value in its front matter, which wins over the global
+one in both directions, so `0` in an agent turns the limit off for it. An unset
+key or `0` means no limit. `HARNX_MAX_COMPACTIONS_WITHOUT_INPUT` sets the
+global value and takes precedence over `config.yaml`. Every shipped agent that
+compacts, through a `compaction_agent` or by compacting itself, sets a limit:
+`50` for the orchestrators `atlas`, `sisyphus` and `daedalus`; `30` for the
+long-running implementers `iris`, `hephaestus`, `plato` and `coder`; and `20`
+for the rest.
+
+How the count works:
+
+- **What counts.** Every compaction adds one: threshold compactions, overflow
+  recovery, a manual compact, post-turn maintenance, and an agent compacting
+  itself with `harnx_agent_session_compact`.
+- **What resets it.** A new user prompt, or a message sent while the turn runs
+  that the turn picks up. Compacting never resets it, and neither does a
+  stop-hook or pending-context resume of the same turn.
+- **When it is checked.** At the start of each round, before each model call,
+  and before the retry that follows an overflow compaction. A turn stops before
+  the model call that follows the Nth compaction. It does not stop after the
+  (N-1)th.
+- **Input always gets a response.** A round that delivers new input to the
+  model is exempt from the check, even when the count is at the limit. If a
+  message has been admitted but the turn hasn't picked it up yet, the stop waits
+  one round so the turn can.
+- **Restarts.** The count is rebuilt from the session log when a session is
+  loaded, so a crash, an approval or a stop-hook resume doesn't give the turn a
+  fresh allowance.
+
+The limit ends the turn with the termination kind `compaction_limit`. The
+[run limits](../agents/run-limits.md#compaction-limit-stops) page describes what
+a parent agent receives, and a one-shot `harnx prompt` exits with code 2 (see
+[Limit Exhaustion Behavior](../cli/run-limits.md#limit-exhaustion-behavior)).
+The saved summary and the session stay intact. To continue, send another message
+to the same session, which resets the count. The summarizer also compares each
+compaction with the previous summary and says whether the agent is
+progressing, stalled or looping; see the [progress check](../agents/prompts.md#progress-check).
+The limit is the backstop for the case where that judgment doesn't stop the
+agent.
 
 ### Session Titles
 

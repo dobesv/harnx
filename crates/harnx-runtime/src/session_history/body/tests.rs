@@ -15,6 +15,7 @@ fn result(output: Value) -> ToolOutput {
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 

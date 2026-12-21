@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reliability
+max_compactions_without_input: 20
 compress_threshold: 800000
 use_tools:
 - bash_exec
@@ -31,7 +32,7 @@ description: "Reliability specialist \u2014 reviews error handling, retry logic,
   \ breakers, timeouts, health checks, graceful degradation, and async handler safety.\
   \ Named after Nemesis (NEM-uh-sis), goddess of retribution who ensures hubris does\
   \ not go unpunished.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

@@ -17,6 +17,7 @@ Harnx can load environment variables from a `.env` file located in the data dire
 - **HARNX_WRAP_CODE**: Whether to wrap code blocks (boolean).
 - **HARNX_SAVE_SESSION**: Whether to save the session (boolean).
 - **HARNX_COMPRESS_THRESHOLD**: The configured threshold for compressing session history (default `150000` tokens). When the model reports an input-token limit, the effective threshold is capped at 90% of that limit.
+- **HARNX_MAX_COMPACTIONS_WITHOUT_INPUT**: Global limit on compactions in a turn with no new outside input (integer). Unset or `0` means no limit, and an agent's `max_compactions_without_input` front matter wins over it. A turn that reaches the limit stops with the termination kind `compaction_limit`. See [Configuration Guide](configuration/behavior.md#compaction-limit).
 - **HARNX_TOOL_USE**: Enable or disable tool use (boolean). Note: renamed from `AICHAT_FUNCTION_CALLING`.
 - **HARNX_USE_TOOLS**: Specify which tools to use.
 - **HARNX_RAG_EMBEDDING_MODEL**: The model used for embeddings in RAG.
@@ -148,14 +149,14 @@ OpenTelemetry distributed tracing is off unless an OTLP endpoint environment var
 - **OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT**: Older name for the standard master switch, read only when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` is unset or empty. Accepts the same values.
 - **HARNX_OTEL_CAPTURE_LLM_INPUT**, **HARNX_OTEL_CAPTURE_LLM_OUTPUT**, **HARNX_OTEL_CAPTURE_TOOL_CONTENT**: Per-kind overrides for `chat` input (`gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.tool.definitions`), `chat` output (`gen_ai.output.messages`), and `execute_tool` payloads (`gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`). Case-insensitive `1`/`true`/`yes`/`on` enables and `0`/`false`/`no`/`off` disables, overriding the master switch; unset or empty follows the master switch; unrecognized values log a warning and disable that kind. Forwarded to trusted children; removed from untrusted children.
 - **HARNX_OTEL_CAPTURE_MAX_BYTES**: Per-attribute JSON byte cap for captured content. Default `65536` (64 KiB), clamped to `[1024, 262144]`. Non-numeric or `0` falls back to `65536` with a warning; out-of-range values clamp with a warning. For every capture variable, a value that isn't valid Unicode is treated as unrecognized and fails closed with a warning.
-- **HARNX_OTEL_CAPTURE_EXCLUDE_TOOLS**: Comma-separated list of tool-name suffixes added to the built-in credential exclusion list (`proxy_auth_environment`, `aws_creds_environment`, `k8s_creds_environment`, `_connect`, `_disconnect`, `_credential_status`, plus the exact name `environment`, the raw alias credential tool servers register). Matched tools record `"[excluded]"` across all capture paths; tools renamed to drop their suffix must be listed here explicitly. A value that isn't valid Unicode (or contains U+FFFD) turns off all content capture with a warning, since the intended names can't be matched.
+- **HARNX_OTEL_CAPTURE_EXCLUDE_TOOLS**: Comma-separated list of tool-name suffixes added to the built-in credential exclusion list (`proxy_auth_environment`, `aws_creds_environment`, `k8s_creds_environment`, `_connect`, `_disconnect`, `_credential_status`, `reviews_link_plan`, plus the exact names `environment` and `link_plan`, the raw aliases the credential tool servers and the review server register). Matched tools record `"[excluded]"` across all capture paths; tools renamed to drop their suffix must be listed here explicitly. A value that isn't valid Unicode (or contains U+FFFD) turns off all content capture with a warning, since the intended names can't be matched.
 - **OTEL_BSP_MAX_EXPORT_BATCH_SIZE**: OpenTelemetry SDK batch export size. When any content capture kind is enabled and this variable is unset, unparseable, or `0`, harnx sets the batch size to `clamp(2 MiB / (4 × max_bytes), 1, 512)` (`8` at the default 64 KiB cap) to stay under the 4 MiB default gRPC limit. Only a positive integer here bypasses that sizing and leaves batch sizing to the operator; `0` and values the SDK can't parse (it accepts plain non-negative integers) keep the safe size, and other `OTEL_BSP_*` variables don't affect it. With capture on, a full export queue (`OTEL_BSP_MAX_QUEUE_SIZE`, default 2048 spans) can hold up to 2048 × 4 × `HARNX_OTEL_CAPTURE_MAX_BYTES` of content (about 512 MiB at the default cap). Captured content is sent unencrypted to `http://` collectors; use `https://` for any collector not on the same host.
 
 ## Prometheus Metrics Envs
 
 Prometheus metrics serving is off unless `--metrics-addr` or `HARNX_METRICS_ADDR` is set. See [Prometheus Metrics](metrics.md) for full documentation.
 
-- **HARNX_METRICS_ADDR**: Environment variable fallback for `--metrics-addr` on shared-entrypoint binaries (`harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-plans-tools`, `harnx-mcp-remote`, `harnx-mcp-bridge`). Address format is `IP:PORT` or `:PORT` (blank host binds `0.0.0.0`).
+- **HARNX_METRICS_ADDR**: Environment variable fallback for `--metrics-addr` on shared-entrypoint binaries (`harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-github-pr-tools`, `harnx-plans-tools`, `harnx-mcp-remote`, `harnx-mcp-bridge`). Address format is `IP:PORT` or `:PORT` (blank host binds `0.0.0.0`).
 
 ## Tool filesystem allowlist envs
 
@@ -173,6 +174,21 @@ Prometheus metrics serving is off unless `--metrics-addr` or `HARNX_METRICS_ADDR
 No allow variables or CLI options means deny-all for filesystem and bash tool servers. See [Allowlist migration](migration-allowlist.md) for removed variables.
 
 `HARNX_BASH_ENV_PASSTHROUGH` remains a comma-separated list of host environment variable names forwarded into bash or sandbox-run child processes. Example: `HARNX_BASH_ENV_PASSTHROUGH=GITHUB_TOKEN,SSH_AUTH_SOCK`.
+
+## GitHub PR tool server envs
+
+Read by `harnx-github-pr-tools` at startup. See [GitHub pull request tools](github-pr-tools.md) for how watches are polled and delivered.
+
+- **HARNX_GITHUB_PR_WATCH_POLL_SECONDS**: Seconds between polls of an active watch. Default `900` (15 minutes), minimum `60`.
+- **HARNX_GITHUB_PR_WATCH_IDLE_AFTER_SECONDS**: A watch whose pull request hasn't changed for this long drops to the idle interval. Default `3600`.
+- **HARNX_GITHUB_PR_WATCH_IDLE_POLL_SECONDS**: Seconds between polls of an idle watch. Default `3600`; never shorter than the active interval.
+- **HARNX_GITHUB_PR_WATCH_TTL_SECONDS**: How long a watch lives after it was last registered. Default `259200` (3 days). Calling `watch_pull_request` again renews it; activity on the pull request doesn't.
+- **HARNX_GITHUB_PR_WATCH_MIN_RATE_REMAINING**: Pause polling with a credential once GitHub reports fewer requests left than this, until the limit resets. Default `500`.
+- **HARNX_GITHUB_API_URL**: GitHub REST API base, same as `--github-api-url`. Default `https://api.github.com`. Use `https://<host>/api/v3` for GitHub Enterprise Server, or a caching proxy such as `http://ghproxy` (plain `http` is allowed for in-cluster proxies). Credentials are sent there, so point it only at a proxy you run.
+- **HARNX_GITHUB_WEB_URL**: GitHub web origin for artifact attachment downloads, same as `--github-web-url`. HTTPS, no path. Defaults to `https://github.com` only when `HARNX_GITHUB_API_URL` is the default; otherwise attachment downloads are unavailable until it's set.
+- **HARNX_GITHUB_PR_SESSION_CLUSTER**: Worker cluster that watch messages are delivered through, same as `--session-cluster`. Set it to the workers' `--cluster` when sessions run on cluster workers; without it, registering from such a session returns `session_cluster_unset`. Sessions held by a local frontend don't need it.
+- **GITHUB_APP_ID**, **GITHUB_APP_PRIVATE_KEY**, **GITHUB_APP_INSTALLATION_ID**: GitHub App credentials, preferred when set. `GITHUB_APP_PRIVATE_KEY` is the path to the PEM file. Without an installation ID the server looks up the installation for each repository.
+- **GH_TOKEN**, **GITHUB_TOKEN**: Token credentials, tried in this order after the App. With neither, the server falls back to `gh auth token`; with no credential at all it still starts and its tools return `github_credentials_missing`.
 
 ## MCP Server Envs
 

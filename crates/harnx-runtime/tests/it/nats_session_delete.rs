@@ -44,7 +44,11 @@ impl TestSessionSetup {
             .metadata_store
             .create(&SessionMetadata::new(
                 session_id,
-                SessionInitializer::named("oracle", Default::default()),
+                // The log above went to the session's own stream, so the record
+                // is legacy too. The cohort case is
+                // `cohort_session_delete_removes_log_lease_and_record_and_is_idempotent`.
+                SessionInitializer::named("oracle", Default::default())
+                    .with_log_layout(SessionLogLayout::Legacy)?,
             ))
             .await?;
         Ok(setup)
@@ -347,6 +351,10 @@ struct PlanCleanupFailure {
 }
 
 impl PlanCleanupFailure {
+    /// A legacy-layout session, backdated after creation: a cohort record's
+    /// location is minted from its creation time, so backdating would leave
+    /// it naming another day's stream. The partial state it asserts is the
+    /// legacy one, the session's own stream gone while its record stays.
     // qual:test_helper
     async fn seed() -> Result<Option<Self>> {
         let Some(server) = spawn_nats_server().await? else {
@@ -357,7 +365,9 @@ impl PlanCleanupFailure {
         let store = SessionMetadataStore::ensure(&js, 1).await?;
         let mut metadata = SessionMetadata::new(
             "partial-deletion",
-            SessionInitializer::named("oracle", Default::default()).with_user_id("alice"),
+            SessionInitializer::named("oracle", Default::default())
+                .with_user_id("alice")
+                .with_log_layout(SessionLogLayout::Legacy)?,
         );
         metadata.created_at = chrono::DateTime::UNIX_EPOCH;
         let key = metadata.storage_key();

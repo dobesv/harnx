@@ -14,16 +14,6 @@ pub(super) async fn hydrate(
         read.source().map_err(io::Error::other)?;
     }
     if let Ok(source) = read.source() {
-        let usage = if completion {
-            Some(
-                source
-                    .context_usage(&read.base.model)
-                    .await
-                    .map_err(io::Error::other)?,
-            )
-        } else {
-            None
-        };
         source
             .write_replacement(writer, run.features, guard, false)
             .await
@@ -35,6 +25,22 @@ pub(super) async fn hydrate(
             .write_attachments(writer)
             .await
             .map_err(io::Error::other)?;
+        // Counted after the snapshot rows so the pass doesn't delay them.
+        let usage = if completion {
+            let usage = source
+                .context_usage(&read.base.model)
+                .await
+                .map_err(io::Error::other)?;
+            // The token pass read the log after the rows were checked.
+            read.replay
+                .cut()
+                .validate()
+                .await
+                .map_err(io::Error::other)?;
+            Some(usage)
+        } else {
+            None
+        };
         source
             .write_controls(writer, usage.as_ref())
             .await
@@ -45,7 +51,7 @@ pub(super) async fn hydrate(
             if let Some(guard) = &guard {
                 forward(writer, event, guard, &mut None).await?;
             } else {
-                writer.event(event, false, false).await?;
+                writer.ag_ui_event(event, false, false).await?;
             }
         }
         if !completion {

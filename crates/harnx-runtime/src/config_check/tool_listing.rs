@@ -31,11 +31,13 @@ pub const KNOWN_TOOLSET_NAMES: &[(&str, &str)] = &[
     ("harnx-exa-tools", "exa"),
     ("harnx-fetch-tools", "fetch"),
     ("harnx-fs-tools", "fs"),
+    ("harnx-github-pr-tools", "github_pr"),
     ("harnx-grep-tools", "grep"),
     ("harnx-k8s-creds", "k8s_creds"),
     ("harnx-openapi-tools", "openapi"),
     ("harnx-plans-tools", "plans"),
     ("harnx-proxy-auth", "proxy_auth"),
+    ("harnx-review", "reviews"),
     ("harnx-time-tools", "time"),
 ];
 

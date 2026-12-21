@@ -14,19 +14,51 @@ use std::collections::BTreeMap;
 
 pub type HistoryReasoning = BTreeMap<String, Vec<String>>;
 
+/// Persisted coalesce keys by projected AG-UI tool call ID. Only settled calls
+/// whose stored result carries a key appear; keys are never recomputed here.
+pub type HistoryToolCoalesce = BTreeMap<String, String>;
+
+/// Safe Web labels keyed only by user row IDs in the corresponding projection.
+/// Derived presentation data; never persist or use for prompt classification.
+pub type HistoryRuntimeNotes = BTreeMap<String, String>;
+
+fn runtime_note_label(text: &str) -> String {
+    const MAX_SCALARS: usize = 120;
+    let label =
+        harnx_core::runtime_note::known_summary(text).unwrap_or_else(|| "Runtime note".to_owned());
+    if label.chars().count() <= MAX_SCALARS {
+        label
+    } else {
+        label.chars().take(MAX_SCALARS - 1).chain(['…']).collect()
+    }
+}
+
+pub(crate) fn is_runtime_note(message: &Message) -> bool {
+    harnx_core::runtime_note::is_display_runtime_note(
+        message.id.as_deref(),
+        &message.role,
+        &message.content,
+    )
+}
+
+#[derive(Default)]
 pub(crate) struct ProjectedMessage {
     pub rows: Vec<AgUiMessage>,
     pub reasoning: Option<(String, Vec<String>)>,
+    /// `(tool_call_id, coalesce_key)` for this message's keyed tool calls.
+    pub tool_coalesce: Vec<(String, String)>,
+    pub runtime_note: Option<(String, String)>,
 }
 
 pub(crate) fn project_message(message: &Message, ordinal: usize) -> ProjectedMessage {
-    project_message_with_ids(message, ordinal, None)
+    project_message_with_ids(message, ordinal, None, is_runtime_note(message))
 }
 
 pub(crate) fn project_message_with_ids(
     message: &Message,
     ordinal: usize,
     generated: Option<&harnx_runtime::observer_replay::GeneratedIds>,
+    is_runtime_note: bool,
 ) -> ProjectedMessage {
     let id = message
         .id
@@ -41,13 +73,17 @@ pub(crate) fn project_message_with_ids(
             split_history_reasoning(text)
         }
         _ => {
+            let text = message.content.to_text();
+            let runtime_note = (is_runtime_note && message.role.is_user())
+                .then(|| (id.to_string(), runtime_note_label(&text)));
             return ProjectedMessage {
                 rows: vec![AgUiMessage::new(
                     ag_ui_role_for_history(message.role),
                     id,
-                    message.content.to_text(),
+                    text,
                 )],
-                reasoning: None,
+                runtime_note,
+                ..ProjectedMessage::default()
             };
         }
     };
@@ -57,7 +93,7 @@ pub(crate) fn project_message_with_ids(
             thoughts.into_iter().map(str::to_owned).collect(),
         )
     });
-    let rows = match &message.content {
+    let (rows, tool_coalesce) = match &message.content {
         MessageContent::ToolCalls(calls) => tool_rows(
             id,
             text,
@@ -67,9 +103,14 @@ pub(crate) fn project_message_with_ids(
         ),
         // The generic AG-UI constructor discards assistant text. Keep Some("")
         // even when reasoning accounted for the entire stored message.
-        _ => vec![assistant_row(id, text, None)],
+        _ => (vec![assistant_row(id, text, None)], Vec::new()),
     };
-    ProjectedMessage { rows, reasoning }
+    ProjectedMessage {
+        rows,
+        reasoning,
+        tool_coalesce,
+        runtime_note: None,
+    }
 }
 
 fn assistant_row(id: MessageId, text: &str, tool_calls: Option<Vec<ToolCall>>) -> AgUiMessage {
@@ -87,11 +128,20 @@ fn tool_rows(
     results: &[ToolResult],
     base: &str,
     generated: Option<&harnx_runtime::observer_replay::GeneratedIds>,
-) -> Vec<AgUiMessage> {
+) -> (Vec<AgUiMessage>, Vec<(String, String)>) {
     let calls: Vec<_> = results
         .iter()
         .enumerate()
         .map(|(index, result)| history_tool_call(base, index, result))
+        .collect();
+    let tool_coalesce = results
+        .iter()
+        .zip(&calls)
+        .filter(|(result, _)| !harnx_runtime::config::session::is_pending_tool_result(result))
+        .filter_map(|(result, call)| {
+            let key = result.coalesce_key.clone()?;
+            Some((call.id.to_string(), key))
+        })
         .collect();
     let completed = results
         .iter()
@@ -107,7 +157,7 @@ fn tool_rows(
         .collect::<Vec<_>>();
     let mut rows = vec![assistant_row(id, text, Some(calls))];
     rows.extend(completed);
-    rows
+    (rows, tool_coalesce)
 }
 
 fn history_tool_call(base: &str, index: usize, result: &ToolResult) -> ToolCall {

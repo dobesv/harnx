@@ -6,8 +6,7 @@ pub(super) async fn set_stream_limit(
     key: &str,
     max_message_size: i32,
 ) -> Result<()> {
-    let name = harnx_runtime::nats_session_log::stream_name_for_session(key);
-    let mut config = js.get_stream(name).await?.get_info().await?.config;
+    let mut config = log_stream(js, key).await?.get_info().await?.config;
     config.max_message_size = max_message_size;
     js.update_stream(config).await?;
     Ok(())

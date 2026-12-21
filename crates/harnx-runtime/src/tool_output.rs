@@ -39,6 +39,7 @@ pub fn tool_declaration_value(tool: &ToolDeclaration) -> Value {
         idempotent_hint,
         read_only_hint,
         kind,
+        coalesce,
     } = tool;
     json!({
         "name": name,
@@ -51,6 +52,7 @@ pub fn tool_declaration_value(tool: &ToolDeclaration) -> Value {
         "idempotent_hint": idempotent_hint,
         "read_only_hint": read_only_hint,
         "kind": kind,
+        "coalesce": coalesce,
     })
 }
 
@@ -112,6 +114,7 @@ mod tests {
 
     fn declaration() -> ToolDeclaration {
         ToolDeclaration {
+            coalesce: Some(harnx_core::tool::CoalesceRule::new(["path"])),
             prompt: None,
             name: "fs.inspect".into(),
             description: "Inspect nested input.\nKeeps the complete schema.".into(),
@@ -161,14 +164,19 @@ mod tests {
                 "result_template": "{{ result | tojson }}",
                 "idempotent_hint": true,
                 "read_only_hint": false,
-                "kind": "Read"
+                "kind": "Read",
+                "coalesce": {"key_args": ["path"]}
             })
         );
         // Inspection must not change persistence serialization or the source schema.
-        assert!(serde_json::to_value(&tool)
-            .unwrap()
-            .get("mcp_tool_name")
-            .is_none());
+        let persisted = serde_json::to_value(&tool).unwrap();
+        assert!(persisted.get("mcp_tool_name").is_none());
+        // The coalescing rule is display metadata, never sent to the model.
+        assert!(persisted.get("coalesce").is_none());
+        assert_eq!(
+            persisted.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["name", "description", "parameters"]
+        );
         assert_eq!(&value["parameters"], tool.parameters.as_value());
     }
 
@@ -185,7 +193,8 @@ mod tests {
             json!({
                 "mcp_tool_name": "inspect", "mcp_server_name": "fs",
                 "call_template": "{{ args | tojson }}", "result_template": "{{ result | tojson }}",
-                "idempotent_hint": true, "read_only_hint": false, "kind": "Read"
+                "idempotent_hint": true, "read_only_hint": false, "kind": "Read",
+                "coalesce": {"key_args": ["path"]}
             })
         );
         assert_eq!(
@@ -226,6 +235,7 @@ mod tests {
         tool.idempotent_hint = None;
         tool.read_only_hint = None;
         tool.kind = None;
+        tool.coalesce = None;
         tool.parameters = JsonSchema::new(json!(false));
         let value = tool_declaration_value(&tool);
         for field in [
@@ -236,6 +246,7 @@ mod tests {
             "idempotent_hint",
             "read_only_hint",
             "kind",
+            "coalesce",
         ] {
             assert_eq!(value[field], Value::Null);
         }

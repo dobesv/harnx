@@ -11,6 +11,7 @@ fn output(value: Value) -> ToolOutput {
         markdown: None,
         content: vec![],
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 

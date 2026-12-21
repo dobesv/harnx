@@ -12,6 +12,7 @@ members = [
     "crates/harnx-credentials",
     "crates/harnx-engine",
     "crates/harnx-session",
+    "crates/harnx-session-delivery",
     "crates/harnx-aws-creds",
     "crates/harnx-k8s-creds",
     "crates/harnx-k8s-sandbox-tools",
@@ -34,10 +35,13 @@ members = [
     "crates/harnx-jaq-patch",
     "crates/harnx-plans-tools",
     "crates/harnx-git-history",
+    "crates/harnx-github",
+    "crates/harnx-github-pr-tools",
     "crates/harnx-nats-common",
     "crates/harnx-pkg",
     "crates/harnx-rag",
     "crates/harnx-render",
+    "crates/harnx-review",
     "crates/harnx-runtime",
     "crates/harnx-telemetry",
     "crates/harnx-serve",
@@ -56,7 +60,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.37.0"
+version = "0.37.2"
 edition = "2021"
 authors = ["sigoden <sigoden@gmail.com>"]
 description = "All-in-one LLM CLI Tool"
@@ -112,6 +116,7 @@ thiserror = "2"
 bashkit = { version = "=0.23.0", default-features = false, features = ["jq"] }
 anyhow = "1.0.69"
 bytes = "1.4.0"
+cap-std = "3"
 axum = "0.8"
 clap = { version = "4.4.8", features = ["derive"] }
 dirs = "7.0.0"
@@ -158,6 +163,7 @@ wiremock = "0.6"
 registry-testkit = "0.1"
 shell-words = "1.1.0"
 sha2 = "0.11.0"
+sha1 = "0.10.6"
 tree-sitter = "0.27.0"
 tree-sitter-md = { version = "0.5.3", default-features = false }
 tree-sitter-rust = "0.24.0"
@@ -204,7 +210,9 @@ kube = { version = "5.1.0", features = ["client", "config"] }
 k8s-openapi = { version = "0.29.0", features = ["v1_35"] }
 secrecy = { version = "0.10" }
 urlencoding = "2.1.3"
+url = "2"
 unicode-segmentation = "1.11.0"
+unicode-general-category = "1.1.0"
 bitflags = "2.5.0"
 path-absolutize = "4.0.0"
 hnsw_rs = "0.3.0"
@@ -226,7 +234,9 @@ ring = "0.17.14"
 oauth2 = { version = "5", default-features = false }
 rmcp = { version = "3.0", features = ["auth", "client", "server", "transport-child-process", "transport-io", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
 process-wrap = { version = "11", features = ["tokio1"] }
+windows = { version = "0.101", features = ["Win32_System_JobObjects", "Win32_System_Threading"] }
 libc = "0.2"
+rustix = { version = "1.1.4", features = ["stdio"] }
 async-nats = { version = "0.53", default-features = false, features = ["server_2_10", "server_2_11", "ring", "jetstream", "kv", "object-store", "websockets"] }
 glob = "0.3"
 globset = "0.4"
@@ -256,6 +266,7 @@ minijinja = { version = "3.0.0", default-features = false, features = ["builtins
 mime_guess = "2"
 open = "5"
 harnx-git-history = { path = "crates/harnx-git-history" }
+harnx-github = { path = "crates/harnx-github" }
 harnx-sandbox-common = { path = "crates/harnx-sandbox-common" }
 harnx-tool-allow = { path = "crates/harnx-tool-allow" }
 harnx-metrics = { path = "crates/harnx-metrics" }

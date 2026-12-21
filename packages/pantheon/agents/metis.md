@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-planner
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -36,7 +37,7 @@ description: "Pre-planning consultant \u2014 analyzes user requests before Daeda
   \ generates plans, identifying hidden intentions, ambiguities, and AI failure points.\
   \ Produces directives that guide the planner. Named after Metis (MEE-tis), the Greek\
   \ goddess of wisdom, prudence, and deep counsel.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

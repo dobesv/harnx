@@ -44,7 +44,7 @@ pub(super) async fn subscribe(
 /// the registry, which hands out the new incarnation's actor. Either way the
 /// attached incarnation must be the one the access guard authorized: a
 /// session recreated after the guard may belong to someone else.
-pub(super) async fn subscribe_current(
+pub(crate) async fn subscribe_current(
     registry: &SessionRegistry,
     key: &SessionKey,
     authorized: Option<DateTime<Utc>>,

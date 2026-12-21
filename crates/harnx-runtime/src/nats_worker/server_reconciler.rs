@@ -10,15 +10,20 @@
 
 use super::daemon::WorkerDaemonConfig;
 use super::daemon_background::should_start_tool_servers;
-use super::tool_supervisor::{ToolServerStartConfig, ToolServerSupervisor};
+use super::tool_supervisor::ToolServerStartConfig;
 use crate::config::{resolve_local_nats_server_config, GlobalConfig, ToolServerConfig};
 use anyhow::Context;
 use async_trait::async_trait;
 use harnx_core::instance::ServerScope;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{watch, Mutex};
+// tokio's clock, not std's, so tests can pause and advance time.
+use tokio::time::Instant;
+
+mod supervisor_launcher;
+pub use supervisor_launcher::SupervisorLauncher;
 
 /// Starting and stopping the actual processes, behind a trait so the
 /// reference-counting rules can be tested without a broker or child
@@ -37,9 +42,14 @@ enum Slot {
     Running {
         users: HashSet<String>,
         idle_since: Option<Instant>,
+        /// How long after `idle_since` the server is stopped, resolved from
+        /// the server's own `linger` setting when its entry was created.
+        /// `None` means never stop it for idleness.
+        linger: Option<Duration>,
         /// Turns `true` once the session that claimed this entry first has
         /// started the process. If that start fails or is abandoned, the
-        /// sender is dropped instead; either way, waiters stop waiting.
+        /// sender is dropped instead; either way, waiters stop waiting. The
+        /// next claim on an abandoned slot starts it (see `start_abandoned`).
         started: watch::Receiver<bool>,
     },
     /// `sweep` has begun tearing this name down and is awaiting
@@ -93,7 +103,9 @@ enum Claim {
 
 /// Reference-counts tool servers by [`ToolServerConfig::name`] across the
 /// sessions that requested them, starting a server on its first user and
-/// stopping it `linger` after its last user goes away.
+/// stopping it `linger` after its last user goes away. A server's own
+/// [`ToolServerConfig::linger`] replaces the worker-wide `linger`; `never`
+/// leaves it running until the worker shuts down.
 pub struct ServerReconciler {
     launcher: Arc<dyn ServerLauncher>,
     state: Mutex<HashMap<String, Slot>>,
@@ -206,11 +218,26 @@ impl ServerReconciler {
                         users,
                         idle_since,
                         started,
+                        ..
                     }) => {
                         users.insert(session_id.to_string());
                         *idle_since = None;
                         if *started.borrow() {
                             return Claim::Ready;
+                        }
+                        if start_abandoned(started) {
+                            // Nobody is starting it and no process exists,
+                            // so this session takes over the first start.
+                            // Waiting out linger instead would strand the
+                            // name forever under `linger: never`, and for as
+                            // long as any user stays joined otherwise.
+                            log::info!(
+                                "tool server '{}': earlier start was abandoned; starting it for session {session_id}",
+                                server.name
+                            );
+                            let (started_tx, fresh) = watch::channel(false);
+                            *started = fresh;
+                            return Claim::Start(Box::new(server), started_tx);
                         }
                         return Claim::Wait(server.name, started.clone());
                     }
@@ -222,6 +249,7 @@ impl ServerReconciler {
                             Slot::Running {
                                 users: HashSet::from([session_id.to_string()]),
                                 idle_since: None,
+                                linger: server.idle_linger(self.linger),
                                 started,
                             },
                         );
@@ -288,7 +316,9 @@ impl ServerReconciler {
         }
     }
 
-    /// Stop servers whose linger window has passed with no users left.
+    /// Stop servers whose linger window has passed with no users left. A
+    /// server whose start is still in flight waits for a later sweep (see
+    /// `start_in_flight`).
     ///
     /// Moves each expired entry to `Slot::Stopping` before releasing the
     /// lock and awaiting `stop`, rather than leaving the `Running` entry in
@@ -305,8 +335,13 @@ impl ServerReconciler {
                 .filter_map(|(name, slot)| match slot {
                     // `>=` rather than `>`: with `linger` at zero this must
                     // fire on the same call that dropped the last user.
-                    Slot::Running { idle_since, .. }
-                        if idle_since.is_some_and(|since| since.elapsed() >= self.linger) =>
+                    Slot::Running {
+                        idle_since,
+                        linger: Some(linger),
+                        started,
+                        ..
+                    } if !start_in_flight(started)
+                        && idle_since.is_some_and(|since| since.elapsed() >= *linger) =>
                     {
                         Some(name.clone())
                     }
@@ -353,63 +388,29 @@ impl ServerReconciler {
     }
 }
 
-/// Production [`ServerLauncher`]: wraps [`ToolServerSupervisor`]. `stop`
-/// explicitly calls `ToolServerSupervisor::shutdown` rather than relying on a
-/// bare drop, so the child's registration and any co-located hook
-/// registrations are actually removed before the process is gone.
-pub struct SupervisorLauncher {
-    start: ToolServerStartConfig,
-    running: Mutex<HashMap<String, ToolServerSupervisor>>,
+/// Whether the session that created this slot is still inside
+/// `ServerLauncher::start`. `sweep` must leave such a slot alone even if its
+/// users are gone and its linger has passed: `stop` would find no process to
+/// stop yet, and the start finishing afterwards would leave a process no slot
+/// tracks. Once the start succeeds (`true`) the next sweep can expire it; a
+/// failed start removes the slot itself, and an abandoned one drops the
+/// sender, which closes the channel.
+fn start_in_flight(started: &watch::Receiver<bool>) -> bool {
+    !*started.borrow() && started.has_changed().is_ok()
 }
 
-impl SupervisorLauncher {
-    pub fn new(start: ToolServerStartConfig) -> Self {
-        Self {
-            start,
-            running: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl ServerLauncher for SupervisorLauncher {
-    async fn start(&self, server: &ToolServerConfig) -> anyhow::Result<()> {
-        let supervisor =
-            ToolServerSupervisor::start_local(self.start.clone(), std::slice::from_ref(server))
-                .await?;
-        // `start_local` treats a server that never registers as a soft
-        // failure (it logs and returns `Ok` with the server recorded as
-        // unregistered) so a batch of many servers isn't all-or-nothing. That
-        // collapsing is wrong here: the reconciler needs to know this one
-        // server failed so it doesn't count it as running.
-        let unregistered = supervisor.unregistered_servers();
-        if !unregistered.is_empty() {
-            // Dropping the supervisor kills whatever child it did spawn.
-            anyhow::bail!(
-                "tool server '{}' did not register: {}",
-                server.name,
-                unregistered.join(", ")
-            );
-        }
-        self.running
-            .lock()
-            .await
-            .insert(server.name.clone(), supervisor);
-        Ok(())
-    }
-
-    async fn stop(&self, config_name: &str) {
-        // `shutdown` (not a bare drop) is what actually deregisters: it waits
-        // for each child to exit and lets its monitor's own exit path remove
-        // the tool registration, then shuts down co-located hook supervisors,
-        // which have no `Drop` at all.
-        // Drop the map lock before shutdown so unrelated starts/stops don't
-        // wait behind this child's exit and deregistration.
-        let supervisor = self.running.lock().await.remove(config_name);
-        if let Some(supervisor) = supervisor {
-            supervisor.shutdown().await;
-        }
-    }
+/// Whether this slot's first start was abandoned: its future was dropped
+/// before `ServerLauncher::start` returned (a reservation setup timeout, an
+/// aborted activation), closing the channel while still `false`. A failed
+/// start removes its slot, so only abandonment leaves one in this state.
+///
+/// Closure is checked before the value, never after: a successful start
+/// sends `true` and then drops the sender outside the `state` lock, so
+/// reading `false` first and closure second could mistake that start for an
+/// abandoned one and launch the server twice. Once the sender is gone the
+/// value can't change, so reading it after closure is final.
+fn start_abandoned(started: &watch::Receiver<bool>) -> bool {
+    started.has_changed().is_err() && !*started.borrow()
 }
 
 /// Every enabled tool server across the whole config, regardless of which

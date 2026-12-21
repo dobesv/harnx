@@ -190,6 +190,7 @@ fn final_after_a_tool_round_still_emits_reasoning() {
         markdown: None,
         input: json!({}),
         locations: vec![],
+        coalesce_key: None,
     }));
     sink.emit(AgentEvent::Tool(ToolEvent::Completed {
         id: "inspect".into(),

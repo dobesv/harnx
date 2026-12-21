@@ -123,3 +123,39 @@ fn tool_round() -> Message {
     );
     Message::new(MessageRole::Tool, MessageContent::ToolCalls(calls)).with_id("test-round")
 }
+
+#[test]
+fn runtime_note_web_cap_counts_scalars_and_does_not_change_message_or_legacy_display() {
+    for length in [119, 120, 121, 500] {
+        let overhead = "Sub-agent '' started (session child)".chars().count();
+        let agent: String = "雪🦀e\u{301}"
+            .chars()
+            .cycle()
+            .take(length - overhead)
+            .collect();
+        let text = format!("[Runtime note] Started sub-agent '{agent}' in session child.");
+        let message = Message::new(MessageRole::User, MessageContent::Text(text.clone()))
+            .with_id("runtime-note-v1-cap");
+        let projected = project_message(&message, 0);
+        let (_, label) = projected.runtime_note.unwrap();
+        let legacy = harnx_core::runtime_note::compact_display(&text).unwrap();
+        assert_eq!(legacy.chars().count(), length);
+        assert_eq!(label.chars().count(), length.min(120));
+        if length > 120 {
+            assert_eq!(
+                label,
+                legacy.chars().take(119).chain(['…']).collect::<String>()
+            );
+        } else {
+            assert_eq!(label, legacy);
+        }
+        let row = serde_json::to_value(&projected.rows[0]).unwrap();
+        assert_eq!(row["role"], "user");
+        assert_eq!(row["content"], text);
+        assert_eq!(
+            row["id"],
+            crate::ag_ui_sync::wire_message_id("runtime-note-v1-cap").to_string()
+        );
+        assert_eq!(message.content.to_text(), text);
+    }
+}

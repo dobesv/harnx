@@ -220,6 +220,8 @@ interface ToolCallHeaderProps {
   fallbackPreview: React.ReactNode;
   elapsedText?: string | null;
   locations?: ToolCallLocation[];
+  /** Number of calls folded into this card; shown as ×N when 2 or more. */
+  coalescedCount?: number;
 }
 
 function formatLocation(location: ToolCallLocation): string {
@@ -265,6 +267,7 @@ interface ToolCallHeaderTitleProps {
   title?: string | null;
   elapsedText?: string | null;
   locations?: ToolCallLocation[];
+  coalescedCount?: number;
 }
 
 const ToolCallHeaderTitle: React.FC<ToolCallHeaderTitleProps> = ({
@@ -273,6 +276,7 @@ const ToolCallHeaderTitle: React.FC<ToolCallHeaderTitleProps> = ({
   title,
   elapsedText,
   locations,
+  coalescedCount,
 }) => (
   <div className="aui-tool-call-header-title">
     <span className="aui-tool-call-icon">{icon}</span>
@@ -281,6 +285,14 @@ const ToolCallHeaderTitle: React.FC<ToolCallHeaderTitleProps> = ({
       {elapsedText && <span className="aui-tool-call-elapsed"> ({elapsedText})</span>}
       <ToolCallLocations locations={locations} />
     </span>
+    {coalescedCount !== undefined && coalescedCount > 1 && (
+      <>
+        <span className="aui-tool-call-count" title={`${coalescedCount} consecutive calls`} aria-hidden="true">
+          ×{coalescedCount}
+        </span>
+        <span className="aui-visually-hidden">, {coalescedCount} consecutive calls</span>
+      </>
+    )}
   </div>
 );
 
@@ -304,6 +316,7 @@ const ToolCallHeader: React.FC<ToolCallHeaderProps> = ({
   fallbackPreview,
   elapsedText,
   locations,
+  coalescedCount,
 }) => (
   <div
     className="aui-tool-call-header"
@@ -320,6 +333,7 @@ const ToolCallHeader: React.FC<ToolCallHeaderProps> = ({
         title={title}
         elapsedText={elapsedText}
         locations={locations}
+        coalescedCount={coalescedCount}
       />
       <ToolCallSummaryContent
         headerSummaryMarkdown={headerSummaryMarkdown}
@@ -670,11 +684,28 @@ function resolveToolHeaderProps({
 
 export interface ToolCallCardProps extends Partial<ToolCallMessagePartProps> {
   onNavigateSession?: SessionNavigateFn;
+  /**
+   * Set when this card stands in for a folded run of same-key calls: the
+   * header shows ×N and expanding lists every member instead of this call's
+   * details.
+   */
+  coalescedCount?: number;
+  renderCoalescedMembers?: () => React.ReactNode;
+  /**
+   * Controlled expanded state of a folded run. The card moves to each new
+   * latest call, so the owner keeps this; without it the card keeps its own.
+   */
+  groupExpanded?: boolean;
+  onGroupExpandedChange?: (expanded: boolean) => void;
   [key: string]: unknown;
 }
 
 export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
   const { toolName, args, argsText, result, isError, status, toolCallId, onNavigateSession } = props as any;
+  const coalescedCount = typeof props.coalescedCount === 'number' && props.coalescedCount > 1
+    ? props.coalescedCount
+    : undefined;
+  const renderCoalescedMembers = coalescedCount !== undefined ? props.renderCoalescedMembers : undefined;
   const { toolSummaries, toolUpdates } = useContext(UsageContext);
   const contextNavigateSession = useContext(SessionNavigationContext).navigateSession;
   const navigateSession = onNavigateSession ?? contextNavigateSession;
@@ -698,13 +729,19 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
   });
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [viewSource, setViewSource] = useState(false);
+  // A folded group starts collapsed whatever its latest call's default is.
+  const [localGroupExpanded, setLocalGroupExpanded] = useState(false);
+  const groupExpanded = typeof props.groupExpanded === 'boolean' ? props.groupExpanded : localGroupExpanded;
+  const setGroupExpanded = props.onGroupExpandedChange ?? setLocalGroupExpanded;
+  const grouped = renderCoalescedMembers !== undefined;
+  const cardExpanded = grouped ? groupExpanded : expanded;
   const elapsedText = useToolElapsedText(status, toolName);
   const headerProps = resolveToolHeaderProps({
     icon,
     toolName,
     title: liveUpdate?.title,
-    expanded,
-    onToggle: () => setExpanded(!expanded),
+    expanded: cardExpanded,
+    onToggle: grouped ? () => setGroupExpanded(!groupExpanded) : () => setExpanded(!expanded),
     ...content,
     elapsedText,
     locations: liveUpdate?.locations,
@@ -716,16 +753,19 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
 
   return (
     <div className="aui-tool-call" style={{ borderLeft: `4px solid ${borderColor}` }}>
-      <ToolCallHeader {...headerProps} />
+      <ToolCallHeader {...headerProps} coalescedCount={coalescedCount} />
 
-      {surfaces.map((surface) => (
+      {grouped && groupExpanded && renderCoalescedMembers()}
+
+      {/* An expanded group shows the latest call's surfaces in its own card. */}
+      {!(grouped && groupExpanded) && surfaces.map((surface) => (
         <A2uiSurfaceCard
           key={`${surface.surfaceId}:${surface.publishSeq}`}
           surface={surface}
         />
       ))}
 
-      {handoff && (
+      {handoff && !(grouped && groupExpanded) && (
         <HandoffRow
           agent={handoff.agent}
           sessionId={handoff.sessionId}
@@ -733,7 +773,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = (props) => {
         />
       )}
 
-      {expanded && (
+      {!grouped && expanded && (
         <ToolCallDetails
           effectiveId={effectiveId}
           viewSource={viewSource}

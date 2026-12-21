@@ -56,6 +56,14 @@ fn assert_compaction_cleared(event: &Value) {
     );
 }
 
+fn legacy_snapshot_unit(event: Event) -> Event {
+    let mut unit = crate::transcript_snapshot::SnapshotFeatures::default().expand_live_event(event);
+    assert_compaction_cleared(&serde_json::to_value(unit.next().expect("metadata")).unwrap());
+    let snapshot = unit.next().expect("snapshot");
+    assert!(unit.next().is_none());
+    snapshot
+}
+
 fn assert_attach_boundary(event: &Value, attached_seq: u64) {
     assert_eq!(event["name"], "session_attach_boundary");
     assert_eq!(event["value"]["attached_seq"], attached_seq);
@@ -438,6 +446,7 @@ fn ag_ui_sink_closes_thinking_before_tool_events() {
         markdown: None,
         input: json!({"limit": 1}),
         locations: vec![],
+        coalesce_key: None,
     }));
 
     assert!(matches!(
@@ -539,6 +548,7 @@ fn ag_ui_sink_maps_tool_started_completed_to_ag_ui_events() {
         markdown: None,
         input: json!({"limit": 5, "entry_type": "message"}),
         locations: vec![],
+        coalesce_key: None,
     }));
     sink.emit(AgentEvent::Tool(ToolEvent::Completed {
         id: "history-1".to_string(),
@@ -613,6 +623,7 @@ fn ag_ui_sink_segments_text_around_tool_calls() {
         markdown: None,
         input: json!({"limit": 1}),
         locations: vec![],
+        coalesce_key: None,
     }));
     sink.emit(AgentEvent::Tool(ToolEvent::Completed {
         id: "history-3".to_string(),
@@ -704,6 +715,7 @@ fn ag_ui_sink_does_not_emit_orphan_text_end_after_tool_only_tail() {
         markdown: None,
         input: json!({"limit": 1}),
         locations: vec![],
+        coalesce_key: None,
     }));
 
     while let Ok(_event) = rx.try_recv() {}
@@ -724,6 +736,7 @@ fn ag_ui_sink_emits_tool_summary_custom_event_and_preserves_start_args() {
         markdown: Some("### Summary\n- item".to_string()),
         input: json!({"limit": 2}),
         locations: vec![],
+        coalesce_key: None,
     }));
 
     match rx.try_recv().expect("tool start") {
@@ -764,6 +777,63 @@ fn ag_ui_sink_emits_tool_summary_custom_event_and_preserves_start_args() {
     }
 
     assert!(rx.try_recv().is_err());
+}
+
+fn tool_summary_values(markdown: Option<&str>, coalesce_key: Option<String>) -> Vec<Value> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let sink =
+        super::AgUiSink::with_snapshot(tx, MessageId::from(uuid::Uuid::new_v4()), false, None);
+    sink.emit(AgentEvent::Tool(ToolEvent::Started {
+        id: "wait-1".to_string(),
+        name: "metis_session_wait".to_string(),
+        kind: harnx_core::event::ToolKind::Other,
+        markdown: markdown.map(str::to_string),
+        input: json!({"session_id": "s1", "prompt_id": "p1"}),
+        locations: vec![],
+        coalesce_key,
+    }));
+    let mut summaries = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::Custom(CustomEvent { name, value, .. }) = &event {
+            assert_eq!(name, "tool_summary");
+            summaries.push(value.clone());
+        }
+        // The custom event goes through the live stream guard like any other.
+        if matches!(event, Event::Custom(_)) {
+            let mut guard = crate::ag_ui_lifecycle::LiveStreamGuard::default();
+            let framed = crate::ag_ui_events::frame_guarded_live_event(event, &mut guard)
+                .expect("tool_summary passes the live guard");
+            assert!(std::str::from_utf8(&framed)
+                .unwrap()
+                .contains("\"name\":\"tool_summary\""));
+        }
+    }
+    summaries
+}
+
+#[test]
+fn ag_ui_sink_tool_summary_carries_coalesce_key_without_markdown() {
+    // An untemplated tool with a coalesce rule: the runtime sends `markdown:
+    // None` and the key, so the summary must still be emitted with only the key.
+    let rule = harnx_core::coalesce::CoalesceRule {
+        key_args: vec!["session_id".into(), "prompt_id".into()],
+        group: None,
+    };
+    let key = harnx_core::coalesce::coalesce_key(
+        Some(&rule),
+        "metis_session_wait",
+        &json!({"session_id": "s1", "prompt_id": "p1"}),
+    )
+    .expect("keyed call");
+    assert_eq!(
+        tool_summary_values(None, Some(key.clone())),
+        [json!({"tool_call_id": "wait-1", "coalesce_key": key})]
+    );
+    assert_eq!(
+        tool_summary_values(Some("Waiting"), Some(key.clone())),
+        [json!({"tool_call_id": "wait-1", "markdown": "Waiting", "coalesce_key": key})]
+    );
+    assert!(tool_summary_values(None, None).is_empty());
 }
 
 #[test]
@@ -1258,8 +1328,7 @@ fn ag_ui_sink_maps_compaction_completed_to_custom_and_snapshot() {
         }
         other => panic!("expected compaction custom, got: {other:?}"),
     }
-    assert_compaction_cleared(&serde_json::to_value(rx.try_recv().expect("metadata")).unwrap());
-    match rx.try_recv().expect("snapshot") {
+    match legacy_snapshot_unit(rx.try_recv().expect("snapshot unit")) {
         Event::MessagesSnapshot(event) => {
             assert_eq!(event.messages.len(), 1);
             assert!(
@@ -1328,8 +1397,7 @@ fn ag_ui_sink_maps_compaction_events_with_compaction_id_and_outcome() {
         other => panic!("expected completed custom, got: {other:?}"),
     }
     // Snapshot follows completed
-    assert_compaction_cleared(&serde_json::to_value(rx.try_recv().expect("metadata")).unwrap());
-    match rx.try_recv().expect("snapshot") {
+    match legacy_snapshot_unit(rx.try_recv().expect("snapshot unit")) {
         Event::MessagesSnapshot(_) => {}
         other => panic!("expected MessagesSnapshot, got: {other:?}"),
     }

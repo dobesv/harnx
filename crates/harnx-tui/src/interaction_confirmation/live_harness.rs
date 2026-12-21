@@ -56,13 +56,62 @@ impl Drop for LiveHarness {
         if let Some(tool) = &self.tool {
             tool.abort();
         }
-        for (key, prior) in ENV_KEYS.into_iter().zip(&self.prior_env) {
-            match prior {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
+        restore_broker_env(&self.prior_env);
+    }
+}
+
+/// Point the scope and broker variables at `broker`; returns the prior values
+/// for [`restore_broker_env`]. Caller holds `ENV_LOCK`.
+pub(crate) fn set_broker_env(
+    scope: &ServerScope,
+    broker: &SharedNatsServer,
+) -> [Option<OsString>; 3] {
+    let prior = ENV_KEYS.map(std::env::var_os);
+    for (key, value) in ENV_KEYS
+        .into_iter()
+        .zip([scope.as_str(), &broker.url, &broker.token])
+    {
+        std::env::set_var(key, value);
+    }
+    prior
+}
+
+pub(crate) fn restore_broker_env(prior: &[Option<OsString>; 3]) {
+    for (key, prior) in ENV_KEYS.into_iter().zip(prior) {
+        match prior {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
         }
     }
+}
+
+/// Open `session_name` with frontend admission and a TUI attached to it as
+/// the active durable session.
+pub(crate) async fn attached_tui(
+    config: &GlobalConfig,
+    cluster: &str,
+    agent_name: &str,
+    session_name: &str,
+    js: async_nats::jetstream::Context,
+) -> (NatsSession, NatsSessionLog, Tui) {
+    let session = NatsSession::from_global_config(
+        NatsSessionConfig {
+            cluster: cluster.into(),
+            initializer: SessionInitializer::named(agent_name, Default::default()),
+            session_id: Some(session_name.into()),
+            activation_route: SessionActivationRoute::ClusterShared,
+        },
+        config,
+        harnx_runtime::utils::create_abort_signal(),
+    )
+    .await
+    .unwrap()
+    .with_external_admission();
+    let log = NatsSessionLog::new_with_replicas(js, session.storage_key(), 1);
+    let mut tui = Tui::init(config).await.unwrap();
+    tui.app.modal = None;
+    tui.active_remote_session = Some((session.storage_key().into(), cluster.into()));
+    (session, log, tui)
 }
 
 impl LiveHarness {
@@ -85,20 +134,14 @@ impl LiveHarness {
             .unwrap();
         let (config, agent_name, session_name) = configure(root, &broker, kind);
         let scope = ServerScope::new();
-        let prior_env = ENV_KEYS.map(std::env::var_os);
-        for (key, value) in ENV_KEYS
-            .into_iter()
-            .zip([scope.as_str(), &broker.url, &broker.token])
-        {
-            std::env::set_var(key, value);
-        }
+        let prior_env = set_broker_env(&scope, &broker);
         let snapshot = config.read().clone();
         let client = snapshot.nats_client(CLUSTER).await.unwrap();
         let js = snapshot.nats_jetstream(CLUSTER).await.unwrap();
         let (tool, calls) = match kind {
             HarnessKind::Counter => {
                 let calls = Arc::new(AtomicUsize::new(0));
-                let tool = start_tool(&broker, scope, calls.clone(), &js).await;
+                let tool = start_toolset(&broker, scope, Counter(calls.clone()), &js).await;
                 (Some(tool), calls)
             }
             HarnessKind::ShippedDaedalus => (None, Arc::new(AtomicUsize::new(0))),
@@ -118,23 +161,8 @@ impl LiveHarness {
             .await
             .unwrap()
             .unwrap();
-        let session = NatsSession::from_global_config(
-            NatsSessionConfig {
-                cluster: CLUSTER.into(),
-                initializer: SessionInitializer::named(agent_name, Default::default()),
-                session_id: Some(session_name.into()),
-                activation_route: SessionActivationRoute::ClusterShared,
-            },
-            &config,
-            harnx_runtime::utils::create_abort_signal(),
-        )
-        .await
-        .unwrap()
-        .with_external_admission();
-        let log = NatsSessionLog::new_with_replicas(js, session.storage_key(), 1);
-        let mut tui = Tui::init(&config).await.unwrap();
-        tui.app.modal = None;
-        tui.active_remote_session = Some((session.storage_key().into(), CLUSTER.into()));
+        let (session, log, tui) =
+            attached_tui(&config, CLUSTER, agent_name, session_name, js).await;
         Self {
             tui,
             log,
@@ -342,16 +370,17 @@ impl harnx_toolset::Toolset for Counter {
     }
 }
 
-async fn start_tool(
+/// Serve `toolset` on the broker and wait until its registration is visible.
+pub(crate) async fn start_toolset<T: harnx_toolset::Toolset + 'static>(
     broker: &SharedNatsServer,
     scope: ServerScope,
-    calls: Arc<AtomicUsize>,
+    toolset: T,
     js: &async_nats::jetstream::Context,
 ) -> JoinHandle<Result<()>> {
     let (url, token) = (broker.url.clone(), broker.token.clone());
-    let key = harnx_toolset_server::registration_key(&scope, "____counter");
+    let key = harnx_toolset_server::registration_key(&scope, &format!("____{}", toolset.name()));
     let task = tokio::spawn(async move {
-        harnx_toolset_server::serve_over_nats(Counter(calls), scope, &url, &token).await
+        harnx_toolset_server::serve_over_nats(toolset, scope, &url, &token).await
     });
     tokio::time::timeout(WAIT, async {
         loop {
@@ -367,6 +396,6 @@ async fn start_tool(
         }
     })
     .await
-    .expect("counter tool registration");
+    .expect("toolset registration");
     task
 }

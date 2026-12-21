@@ -176,7 +176,7 @@ impl Tui {
         entry
     }
 
-    // qual:allow(complexity, max_function_lines=294) reason: "one arm per transcript item kind; the surface arm delegates to render_surface_row"
+    // qual:allow(complexity, max_function_lines=295) reason: "one arm per transcript item kind (tool calls also pass the fold marker); the surface arm delegates to render_surface_row"
     pub(super) fn render_entry(
         entry: &mut TranscriptItem,
         show_seq: bool,
@@ -293,7 +293,7 @@ impl Tui {
                 }
                 entry
             }
-            TranscriptItem::ErrorText(text) => {
+            TranscriptItem::ErrorText(text) | TranscriptItem::ToolFailure { text, .. } => {
                 let lines = Self::render_text_entry(
                     "error: ",
                     text,
@@ -366,7 +366,7 @@ impl Tui {
                 status,
                 kind,
                 locations,
-                usage: _,
+                ..
             } => {
                 // Determine if we should bypass cache: running tool that may need timer update.
                 let is_running = final_elapsed_ms.is_none();
@@ -376,7 +376,7 @@ impl Tui {
                         >= harnx_toolset::TOOL_TIMER_MIN_ELAPSED_MS as u128;
 
                 // When not running, use cache if parameters match
-                if !is_running {
+                if state.allows_tool_cache(is_running) {
                     if let Some((w, ss, sts, utc, cached)) = rendered_cache.as_ref() {
                         if *w == width && *ss == show_seq && *sts == show_ts && *utc == use_utc {
                             return cached.clone();
@@ -412,6 +412,7 @@ impl Tui {
                         is_running,
                         spinner_index: state.spinner_index,
                         timer: timer_text.as_deref(),
+                        fold_marker: state.fold_marker().as_deref(),
                         width,
                         theme,
                     });
@@ -431,7 +432,7 @@ impl Tui {
                 }
 
                 // Only cache when not running (timer stable)
-                if !is_running && !state.skip_cache {
+                if state.allows_tool_cache(is_running) && !state.skip_cache {
                     *rendered_cache = Some((width, show_seq, show_ts, use_utc, entry.clone()));
                 }
                 entry
@@ -849,20 +850,14 @@ impl Tui {
         let show_seq = self.app.show_sequence_numbers;
         let show_ts = self.app.show_timestamps;
         let use_utc = self.app.use_utc_timestamps;
-        let selected_range = if let Some(f) = self.app.transcript_focus {
-            let start = self.app.transcript_selection_anchor.unwrap_or(f).min(f);
-            let end = self.app.transcript_selection_anchor.unwrap_or(f).max(f);
-            Some(start..=end)
-        } else {
-            None
-        };
+        let selection = self.frame_selection();
 
         let transcript_entries = self.prepare_transcript_entries(
             chunks[0].width,
             show_seq,
             show_ts,
             use_utc,
-            &selected_range,
+            &selection,
         );
 
         self.app
@@ -1409,7 +1404,7 @@ impl Tui {
 
     /// Render the detail view overlay for the selected transcript range.
     /// Called from draw() when self.app.detail_view_open is true.
-    // qual:allow(complexity, max_function_lines=196) reason: "one detail arm per transcript item kind; the surface arm delegates to push_surface_detail_lines"
+    // qual:allow(complexity, max_function_lines=197) reason: "one detail arm per transcript item kind; the surface arm delegates to push_surface_detail_lines"
     pub(super) fn render_entry_detail(entry: &TranscriptItem) -> Vec<Line<'static>> {
         let label_style = Style::default().fg(Color::DarkGray);
         let mut lines = Vec::new();
@@ -1437,6 +1432,7 @@ impl Tui {
                 kind,
                 locations,
                 usage,
+                ..
             } => {
                 lines.push(Line::from(Span::styled("── tool call ──", label_style)));
                 if let Some(s) = seq {
@@ -1544,7 +1540,7 @@ impl Tui {
                 lines.push(Line::from(Span::styled("── system ──", label_style)));
                 push_field!("text", text);
             }
-            TranscriptItem::ErrorText(text) => {
+            TranscriptItem::ErrorText(text) | TranscriptItem::ToolFailure { text, .. } => {
                 lines.push(Line::from(Span::styled("── error ──", label_style)));
                 push_field!("error", text);
             }
@@ -1689,6 +1685,13 @@ impl Tui {
         // Clear the full area first
         frame.render_widget(ratatui::widgets::Clear, size);
 
+        // The root detail view follows the transcript focus. Under a pending
+        // interaction this is the only transcript render, so refold here too:
+        // a run that grew must not leave the focus on a hidden row.
+        if self.app.doc_view.is_none() && self.app.detail_view_entry.is_none() {
+            self.refold_transcript();
+        }
+
         // Split vertically: content area + footer
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1761,6 +1764,35 @@ impl Tui {
         }
     }
 
+    /// Fold the transcript and read the selected range for one frame.
+    fn frame_selection(&mut self) -> FrameSelection {
+        let fold = self.refold_transcript();
+        let range = self.app.transcript_focus.map(|f| {
+            let anchor = self.app.transcript_selection_anchor.unwrap_or(f);
+            anchor.min(f)..=anchor.max(f)
+        });
+        FrameSelection { fold, range }
+    }
+
+    /// Fold the transcript for a frame or keypress. A focus or selection anchor on a
+    /// row that a growing run just folded away moves to the run's folded row,
+    /// so the highlight, footer count, detail view and actions stay on it.
+    pub(super) fn refold_transcript(&mut self) -> crate::tool_fold::TranscriptFold {
+        let fold = crate::tool_fold::TranscriptFold::compute(&self.app.transcript);
+        for index in [
+            &mut self.app.transcript_focus,
+            &mut self.app.transcript_selection_anchor,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(stand_in) = fold.stand_in(*index) {
+                *index = stand_in;
+            }
+        }
+        fold
+    }
+
     /// Build the rendered transcript entries for the given viewport width, applying
     /// cache invalidation, per-item render, and selection highlighting. Called from
     /// both the main view and the browsing view so the logic lives in one place.
@@ -1770,7 +1802,7 @@ impl Tui {
         show_seq: bool,
         show_ts: bool,
         use_utc: bool,
-        selected_range: &Option<std::ops::RangeInclusive<usize>>,
+        selection: &FrameSelection,
     ) -> Vec<RenderedEntry> {
         // Invalidate caches when the viewport width changes.
         if Some(width) != self.app.cache_valid_width {
@@ -1806,16 +1838,22 @@ impl Tui {
             .iter_mut()
             .enumerate()
             .map(|(i, entry)| {
+                // Earlier members of a folded run keep their slot at zero
+                // height so item indices stay aligned with the transcript.
+                if selection.fold.is_hidden(i) {
+                    return RenderedEntry::default();
+                }
                 let mut rendered = Self::render_entry(
                     entry,
                     show_seq,
                     show_ts,
                     use_utc,
                     width,
-                    RenderEntryState::new(Some(i) == streaming_idx, self.app.spinner_index),
+                    RenderEntryState::new(Some(i) == streaming_idx, self.app.spinner_index)
+                        .with_fold_count(selection.fold.count_at(i)),
                     self.code_theme.as_ref(),
                 );
-                if let Some(range) = selected_range {
+                if let Some(range) = &selection.range {
                     if range.contains(&i) {
                         rendered.reverse_style();
                     }
@@ -1842,13 +1880,7 @@ impl Tui {
         let show_seq = self.app.show_sequence_numbers;
         let show_ts = self.app.show_timestamps;
         let use_utc = self.app.use_utc_timestamps;
-        let selected_range = if let Some(f) = self.app.transcript_focus {
-            let start = self.app.transcript_selection_anchor.unwrap_or(f).min(f);
-            let end = self.app.transcript_selection_anchor.unwrap_or(f).max(f);
-            Some(start..=end)
-        } else {
-            None
-        };
+        let selection = self.frame_selection();
 
         if self.app.scroll_to_focused_item {
             if let Some(focus) = self.app.transcript_focus {
@@ -1876,7 +1908,7 @@ impl Tui {
             show_seq,
             show_ts,
             use_utc,
-            &selected_range,
+            &selection,
         );
 
         self.app
@@ -1892,15 +1924,20 @@ impl Tui {
             .position
             .min(self.app.browsing_view_scroll.last_max_position);
 
-        self.render_browsing_footer(frame, chunks[1]);
+        self.render_browsing_footer(frame, chunks[1], &selection.fold);
     }
 
-    fn render_browsing_footer(&self, frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
+    fn render_browsing_footer(
+        &self,
+        frame: &mut Frame<'_>,
+        area: ratatui::layout::Rect,
+        fold: &crate::tool_fold::TranscriptFold,
+    ) {
         // Count navigable items and find display index
         let mut navigable_count = 0;
         let mut display_idx = 0;
-        for (i, item) in self.app.transcript.iter().enumerate() {
-            if item.is_navigable() {
+        for i in 0..self.app.transcript.len() {
+            if fold.is_navigable(&self.app.transcript, i) {
                 navigable_count += 1;
                 if Some(i) == self.app.transcript_focus {
                     display_idx = navigable_count;
@@ -2150,6 +2187,12 @@ fn truncate_display_str(s: &str, max_width: usize) -> String {
     }
     result.push('…');
     result
+}
+
+/// One frame's folded transcript and selected item range.
+struct FrameSelection {
+    fold: crate::tool_fold::TranscriptFold,
+    range: Option<std::ops::RangeInclusive<usize>>,
 }
 
 #[cfg(test)]

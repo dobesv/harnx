@@ -116,25 +116,15 @@ newly approved head, its base commit and updated results.
 Clio doesn't create pull requests. It returns `delivery_url` (an open pull request's link
 and status, or a compare link), `repository`, `branch`, `head_owner`, `base` when known,
 `plan_url` when published, and `head_sha`. A plan publication failure is a warning, not a
-blocker: pass Clio's sanitized warning to the user and continue, including the stability
-wait, without a `Plan:` link.
+blocker: pass Clio's sanitized warning to the user and continue without a `Plan:` link.
 
-### Wait for pull request stability
+### Hand off the delivery
 
-Stay active while the pull request is opened and settles:
+After each Clio push:
 
-1. Stream Clio's clickable `delivery_url` and status to the user, then call
-   `bash_wait_for_pr_stable` in the same response; don't end the response after the link.
-   Pass `pr_url` for an existing pull request. For a compare link, pass Clio's
-   `repository` as `repo`, plus `branch`, `head_owner`, and `base` when Clio reported one,
-   so the tool waits for the user to open it.
-2. Let the tool poll GitHub. Don't wake yourself to check on the pull request.
-3. The tool returns once all checks are terminal (passing, failing, skipped or cancelled)
-   and activity has been quiet for five minutes, or once the head and checks have been
-   unchanged for 15 minutes followed by five quiet minutes. Then inspect the checks,
-   reviews and comments yourself. Failed checks or actionable feedback restart the cycle:
-   fix, pre-submit checks, review, Clio, wait. If everything is clear, report the stable
-   status. If the wait timed out, was cancelled or returned `activity_stalled`, report the
-   remaining blocker precisely.
-4. `stopped_by: new_message` means the waiter stopped for a new message, not that the pull
-   request is stable. Read the message, then re-run the wait if it's still appropriate.
+1. Stream Clio's clickable `delivery_url` and status to the user.
+2. Register the watch by Clio's branch, whether or not the pull request exists yet (see
+   "Watch the pull request" below).
+3. Report what you delivered with its links, then end the turn. Don't poll GitHub or wake
+   yourself to check on the pull request: the watch sends a message when the user opens it
+   and when it needs attention.

@@ -34,6 +34,23 @@ async fn provider_with_session(
     entries: &[SessionLogEntry],
     session: Session,
 ) -> anyhow::Result<(NatsServerHandle, SessionHistoryProvider)> {
+    let fixture = history_fixture(entries, session).await?;
+    Ok((fixture.broker, fixture.provider))
+}
+
+/// A broker, the config naming it, the provider reading the active session
+/// and that session's log, which a test can keep appending to.
+struct HistoryFixture {
+    broker: NatsServerHandle,
+    config: crate::config::GlobalConfig,
+    provider: SessionHistoryProvider,
+    log: NatsSessionLog,
+}
+
+async fn history_fixture(
+    entries: &[SessionLogEntry],
+    session: Session,
+) -> anyhow::Result<HistoryFixture> {
     let broker = crate::nats_test_common::spawn_nats_server()
         .await?
         .context("nats-server required")?;
@@ -63,8 +80,14 @@ async fn provider_with_session(
     for entry in entries {
         log.append_event_async(entry).await?;
     }
-    let provider = SessionHistoryProvider::new(Arc::new(ConfigLock::new(config)));
-    Ok((broker, provider))
+    let config = Arc::new(ConfigLock::new(config));
+    let provider = SessionHistoryProvider::new(config.clone());
+    Ok(HistoryFixture {
+        broker,
+        config,
+        provider,
+        log,
+    })
 }
 
 async fn call(
@@ -101,6 +124,14 @@ fn with_events(page: &Value, events: Value) -> Value {
     let mut page = page.clone();
     page["events"] = events;
     page
+}
+
+#[test]
+fn declaration_folds_every_history_read_together() {
+    assert_eq!(
+        tool_declaration().coalesce,
+        Some(harnx_core::tool::CoalesceRule::new(Vec::<String>::new()))
+    );
 }
 
 #[test]
@@ -312,6 +343,7 @@ async fn nats_history_provider_bounds_a_large_log_and_reads_one_result_by_call_i
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     };
     let round = |results: Vec<ToolOutput>| SessionLogEntry::ToolResults {
         handoff_selection: None,
@@ -385,6 +417,7 @@ async fn nats_history_provider_clamps_reads_to_the_sessions_headroom() -> anyhow
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },
@@ -510,6 +543,7 @@ fn round_split_by_a_system_message() -> Vec<SessionLogEntry> {
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },
@@ -620,5 +654,131 @@ async fn nats_body_reads_check_open_round_against_the_log() -> anyhow::Result<()
         error.starts_with("open_round does not match the tool calls logged at entry 1"),
         "{error}"
     );
+    Ok(())
+}
+
+/// A pointer's read arguments, followed across three compactions while the
+/// log grows, deliver the same rows each time with a different
+/// `scanned_through`. The result guard sees through that drift: the first
+/// read is fresh, the read after a compaction is noted, and the next one is
+/// withheld.
+#[tokio::test]
+async fn nats_following_a_pointer_across_compactions_withholds_the_same_rows() -> anyhow::Result<()>
+{
+    use crate::tool::{ToolCall, ToolResult};
+    use harnx_core::loop_guard::{
+        normalize_history_output, read_arguments, GuardModes, ToolRepeatGuard,
+    };
+
+    let body: String = (0..400)
+        .map(|number| format!("source line {number:05} of the file being read\n"))
+        .collect();
+    let read = ToolCall::new(
+        "fs_read".into(),
+        json!({"path": "/x"}),
+        Some("c1".into()),
+        None,
+    );
+    let fixture = history_fixture(&[seeded_message()], Session::default()).await?;
+    let calls_entry = fixture
+        .log
+        .append_event_async(&SessionLogEntry::ToolCalls {
+            text: String::new(),
+            thought: None,
+            calls: vec![read],
+            timestamp: None,
+            fence_token: None,
+        })
+        .await?;
+    let results_entry = fixture
+        .log
+        .append_event_async(&SessionLogEntry::ToolResults {
+            handoff_selection: None,
+            results: vec![ToolOutput {
+                id: Some("c1".into()),
+                name: "fs_read".into(),
+                output: json!(body),
+                markdown: None,
+                content: Vec::new(),
+                user_surfaces: Vec::new(),
+                switch_agent: None,
+                coalesce_key: None,
+            }],
+            timestamp: None,
+        })
+        .await?;
+    // What a pointer to that result tells the model to read.
+    let arguments = read_arguments(Some(results_entry as usize), Some("c1"));
+    assert!(calls_entry < results_entry);
+
+    let mut raw = Vec::new();
+    for _ in 0..3 {
+        let output = call(&fixture.provider, arguments.clone(), true)
+            .await
+            .map_err(|_| anyhow::anyhow!("history read {arguments} failed"))?;
+        raw.push(output.value);
+        // Later turns append to the log between the reads.
+        fixture.log.append_event_async(&seeded_message()).await?;
+        fixture.log.append_event_async(&seeded_message()).await?;
+    }
+    let page = |value: &Value| value["structuredContent"].clone();
+    let rows = page(&raw[0])["events"].clone();
+    let text = rows
+        .as_array()
+        .and_then(|rows| rows.last())
+        .and_then(|row| row["text"].as_str())
+        .context("result row")?;
+    assert!(text.contains("source line 00100"), "{text}");
+    for later in &raw[1..] {
+        assert_ne!(
+            page(later)["scanned_through"],
+            page(&raw[0])["scanned_through"]
+        );
+        assert_eq!(page(later)["events"], page(&raw[0])["events"]);
+        assert_ne!(later, &raw[0]);
+        assert_eq!(
+            normalize_history_output(later),
+            normalize_history_output(&raw[0])
+        );
+    }
+
+    let guard = parking_lot::Mutex::new(ToolRepeatGuard::default());
+    guard.lock().configure(GuardModes {
+        pointers: true,
+        ..GuardModes::default()
+    });
+    let mut delivered = Vec::new();
+    for (round, output) in raw.into_iter().enumerate() {
+        let history = ToolCall::new(
+            TOOL_NAME.into(),
+            arguments.clone(),
+            Some(format!("h{round}")),
+            None,
+        );
+        // One compaction before each read after the first.
+        guard.lock().begin_round(false, round);
+        let finished = crate::tool_loop_guard::finish_round(
+            Some(&guard),
+            &fixture.config,
+            vec![ToolResult::new(history.clone(), output.clone())],
+            vec![],
+            &[history],
+        );
+        assert!(finished.stop.is_none());
+        delivered.push((output, finished.results[0].output.clone()));
+    }
+    let (first_raw, first) = &delivered[0];
+    assert_eq!(first, first_raw);
+    let note = delivered[1].1["content"]
+        .as_array()
+        .and_then(|blocks| blocks.last())
+        .and_then(|block| block["text"].as_str())
+        .context("re-read note")?;
+    assert!(
+        note.starts_with("[harnx] Same history read as before compaction"),
+        "{note}"
+    );
+    assert_eq!(delivered[2].1["loop_guard"], "withheld");
+    assert!(!delivered[2].1.to_string().contains("source line 00100"));
     Ok(())
 }

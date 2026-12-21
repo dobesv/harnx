@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-hydrogen
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-coder
+max_compactions_without_input: 30
 compress_threshold: 200000
 
 use_tools:
@@ -59,7 +60,7 @@ description: >
   the web for docs, and manages local plans to track multi-step tasks.
   Designed for solo coding sessions without the full Pantheon orchestration
   overhead.
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

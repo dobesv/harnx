@@ -83,6 +83,7 @@ pub(super) fn tool_completed_to_transcript_items(
         subagent_reply_owner: None,
         text: clean.clone(),
         rendered_cache: None,
+        tool_call_id: None,
     }];
     // Templates can add links that aren't present in the structured output.
     // Inspect the untruncated template, or all result content when there's no template.
@@ -92,6 +93,33 @@ pub(super) fn tool_completed_to_transcript_items(
         .map(strip_ansi)
         .unwrap_or(full);
     crate::lifecycle::append_markdown_links(&mut items, &link_source);
+    items
+}
+
+/// Mark result rows (and their sub-agent rows) as owned by tool call `id`,
+/// so tool-call run folding keeps them with their call even when results
+/// land out of order. Rows that already name an owner keep it.
+pub(crate) fn assign_tool_call_owner(items: &mut [TranscriptItem], id: &str) {
+    for item in items {
+        if let TranscriptItem::ToolResultMarkdown { tool_call_id, .. }
+        | TranscriptItem::ToolFailure { tool_call_id, .. }
+        | TranscriptItem::SubAgentSession { tool_call_id, .. } = item
+        {
+            tool_call_id.get_or_insert_with(|| id.to_string());
+        }
+    }
+}
+
+/// Result rows for a completed call, owned by `call_id` when known.
+pub(crate) fn owned_tool_result_items(
+    output: &serde_json::Value,
+    markdown: Option<&str>,
+    call_id: Option<&str>,
+) -> Vec<TranscriptItem> {
+    let mut items = tool_completed_to_transcript_items(output, markdown);
+    if let Some(id) = call_id {
+        assign_tool_call_owner(&mut items, id);
+    }
     items
 }
 
@@ -106,6 +134,7 @@ pub(super) fn tool_started_to_transcript_items(
         markdown,
         input,
         locations,
+        coalesce_key,
     } = event
     else {
         return vec![];
@@ -124,6 +153,7 @@ pub(super) fn tool_started_to_transcript_items(
         kind: Some(kind),
         locations,
         usage: None,
+        coalesce_key,
     })
 }
 
@@ -161,6 +191,7 @@ pub(super) fn blocked_tool_to_transcript_items(
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     })
 }
 

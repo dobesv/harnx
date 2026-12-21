@@ -120,12 +120,45 @@ Native toolset servers are named `harnx-<noun>-tools` (e.g. `harnx-fs-tools`, `h
 | exa | 3005 |
 | fetch | 3006 |
 | attachments | 3007 |
+| github_pr | 3012 |
 
 When launching behind `harnx-mcp-bridge` for stdio MCP compatibility, pass `--mcp-stdio` — without it, the server waits for NATS and the bridge handshake times out.
 
-Toolsets that need the hosting NATS connection at construction time (like `harnx-fs-tools`' attachment resolver) use `run_toolset_main_with_factory` instead: the factory runs after transport selection and receives a clone of the hosting client in NATS mode, `None` in MCP stdio/HTTP modes. Handle `None` with a recoverable error from the affected tool rather than connecting yourself, and keep NATS clients out of the `Toolset` trait and invocation context. Don't copy `harnx-attachment-tools`' per-invocation `connect_nats` — it predates the factory; reuse the hosting connection. MCP HTTP servers that need request bodies above rmcp's 4 MiB default set `McpHttpOptions::max_request_body_bytes` via `run_toolset_main_with_factory_and_http_options`; only the fs sandbox transport (`--sandbox-transport`) raises it, and other servers keep the default.
+Toolsets that need the hosting NATS connection at construction time (like `harnx-fs-tools`' attachment resolver) use `run_toolset_main_with_factory` instead: the factory runs after transport selection and receives a clone of the hosting client in NATS mode, `None` in MCP stdio/HTTP modes. Handle `None` with a recoverable error from the affected tool, or, when the tools should also work over MCP, fall back to a `harnx_nats_common::lazy_connection::LazyNatsConnection` the way `harnx-plans-tools` and `harnx-attachment-tools` do: seeded with the hosting client in NATS mode, connecting from `HARNX_NATS_*` on the first call otherwise. Never connect per invocation: each connect loads the platform root certificates, which on macOS reads the keychain. Keep NATS clients out of the `Toolset` trait and invocation context. MCP HTTP servers that need request bodies above rmcp's 4 MiB default set `McpHttpOptions::max_request_body_bytes` via `run_toolset_main_with_factory_and_http_options`; only the fs sandbox transport (`--sandbox-transport`) raises it, and other servers keep the default.
 
 Binaries with `-mcp-` in the name are genuine MCP infrastructure (`harnx-mcp-bridge`, `harnx-mcp-remote`, `harnx-mcp-server`) or test fixtures (`harnx-mock-mcp`), not native toolsets.
+
+### Worker-managed server lifetime
+
+User-facing behavior of `linger` (values, defaults, crash and restart
+semantics) is documented in
+[Idle Lifetime](../configuration/tool-servers.md#idle-lifetime-linger). This
+section covers only the implementation.
+
+`ServerReconciler` (`crates/harnx-runtime/src/nats_worker/server_reconciler.rs`)
+reference-counts managed servers by config name. When the last user is released
+it records `idle_since`, and `sweep` stops the server once the idle time reaches
+its linger. Each `Slot::Running` carries the linger `ToolServerConfig::idle_linger`
+resolved when the entry was created;
+`ToolServerLinger::Never` resolves to `None`, which `sweep` never expires.
+`sweep` also skips a slot whose start is still in flight, so a short linger
+can't stop a server before `SupervisorLauncher` has it. Worker shutdown drops
+the reconciler and launcher, and the supervised child is `kill_on_drop`. The
+reconciler uses `tokio::time::Instant`, so tests can pause and advance the clock
+(`crates/harnx-runtime/tests/it/tool_reconciler.rs`).
+
+`start_or_forget` removes the slot on error so the next activation retries
+fresh (there is no background retry loop). If the claiming session's future is
+dropped before `start_or_forget` returns (e.g., a reservation timeout or aborted
+activation), the `started` watch sender drops while its value is still `false`.
+`claim_or_wait` recovers via `start_abandoned` by replacing the channel and
+returning `Claim::Start` while keeping joined users; without that, a
+`linger: never` slot (or any slot with remaining users) would stay stranded
+without a process. `start_abandoned` must check channel closure
+(`has_changed().is_err()`) **before** reading the value (`!*borrow()`):
+`start_or_forget` calls `send_replace(true)` and drops the sender outside the
+`state` lock, so reading `false` first and closure second could mistake a
+finished start for an abandoned one and launch the server twice.
 
 ### Frontend processes cannot enumerate tool-server tools
 
@@ -212,6 +245,68 @@ Native toolsets declare their tool categorization (`Read`, `Edit`, `Search`, `Ex
 - Add a test asserting expected kinds (see `harnx-fs-tools/src/toolset.rs:all_fs_tools_declare_correct_kind`)
 
 **Non-goal:** Kind is presentation-only. Access control, rate limiting, or policy gating must not rely on `ToolKind` — a malicious MCP server can return any kind it wants.
+
+### Coalescing repeated calls (`harnx:coalesce`)
+
+A tool that agents call several times in a row on the same target (a polling
+`wait`, a status check) can ask clients to fold consecutive calls into one row
+that shows the latest call plus a `×N` count. The tool declares which arguments
+identify "the same" call in `ToolSpec.meta["harnx:coalesce"]`:
+
+```json
+{"key_args": ["session_id", "prompt_id"], "group": "optional-name"}
+```
+
+- `key_args` (required): top-level argument names, in order. Two calls fold
+  only if every listed argument has an equal JSON value (object key order
+  doesn't matter). A call where a listed argument is absent or `null` never
+  folds. An empty list folds every consecutive call of the tool. Names starting
+  with `__harnx_` are reserved for runtime-injected arguments and rejected.
+- `group` (optional): replaces the tool name in the key, so different tools
+  that use the same group can share runs. By default the key includes the full
+  registered tool name, so `metis_session_wait` and `oracle_session_wait` never
+  fold together.
+
+Rust toolsets set it with the builder, next to `with_kind`:
+
+```rust
+spec.with_coalesce(CoalesceRule::new(["execution_id"]))
+```
+
+A third-party MCP server sets the same object under `_meta["harnx:coalesce"]`
+in its `tools/list` response; `harnx-mcp-bridge` copies `_meta` into
+`ToolSpec.meta` unchanged.
+
+`nats_tool_provider.rs:registered_tool()` decodes the value into
+`ToolDeclaration.coalesce`. A malformed rule (not an object, `key_args` missing
+or not an array of strings, blank or reserved names, a blank or non-string
+`group`, unknown fields) logs a warning that names neither the value nor an
+unknown field, and the tool simply doesn't coalesce;
+registration still succeeds. The rule is runtime metadata and is never sent to
+the model.
+
+The runtime turns the rule and a call's parsed arguments into an opaque key with
+`harnx_core::coalesce::coalesce_key` (a fixed-length digest; clients only
+compare keys for equality). `harnx_core::coalesce::fold_runs` implements the
+shared grouping rule that decides which consecutive rows form a run: result and
+sub-agent rows bind to their call by ID and never split a run, reasoning rows
+don't split it, and any other visible row (assistant text, user message,
+runtime note, or a call with a different, missing or empty `""` key; keys
+compare exact and untrimmed) does.
+
+The key is computed once, when the call's `ToolEvent::Started` is emitted, and
+saved on its `ToolResult`/`ToolOutput`; replay and history only read the saved
+key. A result written without a live Started in the same process stays
+unkeyed, so the run splits there after a reload: journal replies saved by
+wind-up (`nats_worker/wind_up.rs:tool_output_from_reply`), deadline recovery
+from the invocation journal, and orphan repair that replays a journaled reply
+(`agent_loop/tool_recovery.rs`). The journal's `RecordedInvocation` holds no
+key, and computing one there from the current declarations could disagree
+with what the call's Started carried. Orphan reruns do start the call again,
+so they keep the key their new Started carried. Any new `ToolResult` →
+`ToolOutput` conversion must use `ToolOutput::from` (`harnx_core::session`) so
+`coalesce_key` isn't dropped, with a key-preservation test for every copy or
+recovery path.
 
 ### SSRF / private-IP protection for URL-fetching tool servers
 

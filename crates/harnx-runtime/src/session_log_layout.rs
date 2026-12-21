@@ -33,6 +33,18 @@ pub enum SessionLogLayout {
     Cohort,
 }
 
+/// The oldest nats-server release whose stream enforces the per-prefix append
+/// fence a cohort log relies on.
+pub(crate) const COHORT_LOGS_MIN_SERVER: (u64, u64) = (2, 15);
+
+/// Whether a nats-server reporting `version` enforces the per-prefix
+/// append fence the cohort layout relies on: 2.15 or newer. A version
+/// that can't be read counts as too old, since a legacy session always works.
+pub(crate) fn cohort_logs_supported(version: &str) -> bool {
+    crate::nats_local_server::parse_major_minor(version)
+        .is_some_and(|major_minor| major_minor >= COHORT_LOGS_MIN_SERVER)
+}
+
 /// Lowercased agent name with `/` as `__`; `inline` for `None`.
 pub fn agent_label(agent: Option<&str>) -> Result<String> {
     let Some(name) = agent else {
@@ -407,6 +419,16 @@ mod tests {
             assert!(agent_label(Some(bad)).is_err(), "{bad:?}");
         }
         assert!(agent_label(Some(&"a".repeat(100))).is_ok());
+    }
+
+    #[test]
+    fn cohort_logs_need_nats_server_2_15_or_newer() {
+        for supported in ["2.15.3", "v2.15.0", "2.16.0-preview.1", "3.0.0"] {
+            assert!(cohort_logs_supported(supported), "{supported:?}");
+        }
+        for unsupported in ["2.14.9", "2.11.6", "", "dev"] {
+            assert!(!cohort_logs_supported(unsupported), "{unsupported:?}");
+        }
     }
 
     #[test]

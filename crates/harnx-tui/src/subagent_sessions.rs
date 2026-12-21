@@ -435,7 +435,7 @@ impl Tui {
                 if mutated && parent.is_none() {
                     self.note_live_transcript_mutation();
                 }
-                self.insert_subagent_reply(parent, &key, output);
+                self.insert_subagent_reply(parent, &key, output, id);
                 true
             }
             _ => false,
@@ -469,16 +469,25 @@ impl Tui {
         parent: Option<&MonitoredSessionKey>,
         key: &MonitoredSessionKey,
         output: &serde_json::Value,
+        tool_call_id: &str,
     ) {
-        let Some(result_item) = crate::lifecycle::subagent_reply_item_from_output(output, key)
-        else {
+        let Some(result_item) = crate::lifecycle::subagent_reply_item_from_output(
+            output,
+            key,
+            Some(tool_call_id.to_string()),
+        ) else {
             return;
         };
         let progress = crate::lifecycle::subagent_progress_from_output(output);
         let invocation_id = progress.as_ref().map(|p| p.invocation_id.as_str());
         let transcript = self.subagent_transcript_mut(parent);
-        let (replaced, added) =
-            insert_reply_before_status_row(transcript, key, invocation_id, result_item);
+        let (replaced, added) = insert_reply_before_status_row(
+            transcript,
+            key,
+            invocation_id,
+            tool_call_id,
+            result_item,
+        );
         self.rebase_subagent_transcript_indices(
             parent,
             crate::subagent_rows::TranscriptEdit::Splice { replaced, added },
@@ -527,19 +536,7 @@ impl Tui {
     pub(super) async fn load_cid_url(&self, url: &str) -> Result<CidOpenResult> {
         let resolved = self.resolve_cid_blob(url).await?;
         let path = if base_mime_type(&resolved.mime_type).eq_ignore_ascii_case("text/html") {
-            // Keep attachment markup in an opaque, script-free frame even for file:// viewers.
-            let html = String::from_utf8(resolved.bytes).context("HTML attachment is not UTF-8")?;
-            let srcdoc = html
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;");
-            let preview = format!(
-                r#"<!doctype html><meta charset="utf-8"><title>Attachment preview</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src about:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
-<style>html,body,iframe{{width:100%;height:100%;border:0;margin:0;display:block}}</style>
-<iframe sandbox title="Attachment preview" srcdoc="{srcdoc}"></iframe>"#
-            );
-            write_open_temp_file(preview.as_bytes(), "text/html")?
+            write_open_temp_file(&resolved.bytes, &resolved.mime_type)?
         } else if is_text_mime(&resolved.mime_type) {
             let text =
                 String::from_utf8(resolved.bytes).context("resolved document is not UTF-8")?;
@@ -791,34 +788,19 @@ fn handoff_target(agent: &str, inherited_cluster: &str) -> (String, String) {
 /// row, or append when the status hasn't arrived. Re-delivery replaces the same
 /// reply block, preserving ToolCall -> MarkdownLink* -> ToolResultMarkdown ->
 /// MarkdownLink* -> SubAgentSession ordering and detail-view pairing.
+///
+/// Each call keeps its own reply. When the status row already belongs to a
+/// later call (parallel waits settling out of order), an earlier call's reply
+/// goes at the end of that call's own block instead of displacing the later
+/// call's reply.
 fn insert_reply_before_status_row(
     transcript: &mut Vec<TranscriptItem>,
     key: &MonitoredSessionKey,
     invocation_id: Option<&str>,
+    tool_call_id: &str,
     result_item: TranscriptItem,
 ) -> (std::ops::Range<usize>, usize) {
-    let pos = transcript
-        .iter()
-        .rposition(|item| {
-            let TranscriptItem::SubAgentSession {
-                key: row_key,
-                invocation_id: row_inv_id,
-                ..
-            } = item
-            else {
-                return false;
-            };
-            if row_key != key {
-                return false;
-            }
-            if let Some(inv_id) = invocation_id {
-                row_inv_id.as_deref() == Some(inv_id)
-            } else {
-                true
-            }
-        })
-        .unwrap_or(transcript.len());
-
+    let pos = reply_position(transcript, key, invocation_id, tool_call_id);
     let mut links = Vec::new();
     if let TranscriptItem::ToolResultMarkdown { text, .. } = &result_item {
         crate::lifecycle::append_markdown_links(&mut links, text);
@@ -829,8 +811,11 @@ fn insert_reply_before_status_row(
     let existing = transcript[..pos].iter().rposition(|item| {
         matches!(
             item,
-            TranscriptItem::ToolResultMarkdown { subagent_reply_owner: Some(reply_owner), .. }
-                if reply_owner == &owner
+            TranscriptItem::ToolResultMarkdown {
+                subagent_reply_owner: Some(reply_owner),
+                tool_call_id: Some(call),
+                ..
+            } if reply_owner == &owner && call == tool_call_id
         )
     });
     let start = existing.unwrap_or(pos);
@@ -845,4 +830,40 @@ fn insert_reply_before_status_row(
     let added = 1 + links.len();
     transcript.splice(start..end, std::iter::once(result_item).chain(links));
     (start..end, added)
+}
+
+/// Where call `tool_call_id`'s reply goes: before the invocation's status row
+/// when that row belongs to the call (or has no owner yet), otherwise at the
+/// end of the call's own block.
+fn reply_position(
+    transcript: &[TranscriptItem],
+    key: &MonitoredSessionKey,
+    invocation_id: Option<&str>,
+    tool_call_id: &str,
+) -> usize {
+    let row = transcript.iter().rposition(|item| {
+        let TranscriptItem::SubAgentSession {
+            key: row_key,
+            invocation_id: row_inv_id,
+            ..
+        } = item
+        else {
+            return false;
+        };
+        row_key == key && invocation_id.is_none_or(|id| row_inv_id.as_deref() == Some(id))
+    });
+    let row_owner = row.and_then(|index| match &transcript[index] {
+        TranscriptItem::SubAgentSession {
+            tool_call_id: owner,
+            ..
+        } => owner.as_deref(),
+        _ => None,
+    });
+    match (row, row_owner) {
+        (Some(index), None) => index,
+        (Some(index), Some(owner)) if owner == tool_call_id => index,
+        (row, _) => crate::subagent_rows::tool_block_end(transcript, Some(tool_call_id))
+            .or(row)
+            .unwrap_or(transcript.len()),
+    }
 }

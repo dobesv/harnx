@@ -37,6 +37,7 @@ async fn subagent_blocked_persisted_parent_results_and_catchup() -> Result<()> {
         markdown: None,
         content: vec![],
         switch_agent: None,
+        coalesce_key: None,
     };
     parent_log
         .append_event_async(&SessionLogEntry::ToolResults {

@@ -9,7 +9,7 @@ cd web
 pnpm test:e2e
 ```
 
-Playwright automatically starts a dev server on port 5174 with MSW enabled (see below).
+Playwright automatically starts a dev server on port 5180 with MSW enabled (see below).
 No manual server startup required.
 
 ## First-Time Setup
@@ -89,8 +89,87 @@ See `web/src/mocks/handlers.ts` for handler implementations.
 
 ## Dev Server Port
 
-Playwright runs the dev server on port **5174** (configured in `playwright.config.ts`).
-The normal `pnpm dev` uses port 5173; e2e uses 5174 to avoid conflicts.
+Playwright runs the dev server on port **5180** (configured in `playwright.config.ts`).
+The normal `pnpm dev` uses port 5173; e2e uses 5180 to avoid conflicts.
+
+## Runtime-Note Performance & Production Contrast (R5)
+
+`web/tests/e2e/perf-runtime-notes.spec.ts` (using `web/tests/e2e/perfRuntimeNotesFixture.ts`
+and `web/playwright.perf.config.ts`) runs separately from `pnpm test:e2e` against a
+production build (`pnpm build` + `pnpm preview` on port 4181) at 1440×900 with 4× CDP
+CPU throttling and controlled browser-routed SSE fixtures (1,000 rows, 100 runtime
+notes, one 100 KiB note; 1 warmup + 5 measured warm runs):
+
+```bash
+# 1. Install baseline dependencies (using its own lockfile and patches, not candidate `node_modules`) and build the unmodified baseline worktree (`0fbba17d6`; `playwright.perf.config.ts` launches `pnpm preview` in `PERF_TARGET_DIR`):
+BASELINE_WEB=/path/to/baseline/web
+(cd "$BASELINE_WEB" && pnpm install --frozen-lockfile && pnpm build)
+
+# 2. Capture baseline into a fresh timestamped directory (logs `PERF_ARTIFACT_DIR <dir>`):
+cd web
+PERF_MODE=baseline PERF_TARGET_DIR="$BASELINE_WEB" \
+  pnpm exec playwright test -c playwright.perf.config.ts
+
+# 3. Build candidate and verify against the `summary.json` inside the baseline `PERF_ARTIFACT_DIR` logged above:
+BASELINE_SUMMARY=.perf-artifacts/perf-runtime-notes/baseline-prod-order-YYYYMMDDTHHMMSSZ/summary.json
+pnpm build
+PERF_MODE=candidate PERF_TARGET_DIR=. PERF_BASELINE_SUMMARY="$BASELINE_SUMMARY" \
+  pnpm exec playwright test -c playwright.perf.config.ts
+```
+
+- **Retained artifacts & overwrite guard (gitignored):** when `PERF_ARTIFACT_DIR` is omitted, each
+  invocation writes to a fresh timestamped directory
+  `web/.perf-artifacts/perf-runtime-notes/<mode>-prod-order-<UTC-timestamp>/` (logged as
+  `PERF_ARTIFACT_DIR ...`) and never deletes or overwrites pre-existing capture directories.
+  Directories are claimed atomically with exclusive `wx` claim files (`.harnx-perf-claim.json` for
+  benchmark/standalone contrast; `.harnx-perf-contrast-claim.json` for same-invocation companion
+  contrast recorded via invocation marker): generated default paths retry `-<suffix>` on `EEXIST`
+  to leave any racing winner's directory and bytes untouched, whereas explicit `PERF_ARTIFACT_DIR`
+  runs fail closed if the target already has a claim file, contains files, is a
+  symlink/non-directory, uses a reserved legacy name (`baseline`, `candidate`, `atlas-candidate`,
+  `candidate-failed-20261219`, `baseline-prod-order`, `candidate-prod-order`), or already has
+  `contrast-report.json`. Path-containment and reserved-name guards evaluate both lexical and
+  `realpath` paths, keeping all retained directories outside Playwright's `test-results/` and
+  `playwright-report/` directories so `pnpm test:e2e` does not delete them: `summary.json`,
+  `contrast-report.json` (candidate), raw Chromium trace JSON (`run-*-trace.json`), V8 toggle CPU
+  profiles (`run-*-ordinary.cpuprofile`, `run-*-large.cpuprofile`), and pre/presented JPEG
+  screenshots.
+- **Compositor correlation & baseline parity:** earlier `Screenshot`/`DrawFrame` proxy timing runs
+  and pre-F1 baseline runs (`MESSAGES_SNAPSHOT` before `session_compaction`) do not count as a
+  verified presentation gate. Baseline mode reproduces base `0fbba17d6` wire order
+  (`CUSTOM:session_compaction` before `MESSAGES_SNAPSHOT`), while candidate mode uses the guarded
+  production snapshot unit (`history_snapshot_start` -> `MESSAGES_SNAPSHOT` -> `session_compaction`
+  -> companions -> `history_runtime_notes`). `perf-runtime-notes.spec.ts` binds `Commit`,
+  `ProxyMain::BeginMainFrame`, `MainFrame.Draw`, `AnimationFrame::Presentation`, and
+  `PipelineReporter` spans to the marked renderer `pid`, finite numeric `layerTreeId`
+  (`layer_tree_host_id === layerTreeId`), and full `{source_id, sequence_number}` (confirming
+  `STATE_PRESENTED_ALL` with zero missing/checkerboarded content), verifies full-frame and
+  target-region JPEG pixel changes, monitors all page requests during toggle activation, and
+  requires non-empty V8 CPU profiles. Missing trace marks or invalid/missing `Commit`
+  `layerTreeId` return `correlated: false` (`UNVERIFIED`) so `summary.json` is still persisted
+  before the run fails. Candidate mode reads `PERF_BASELINE_SUMMARY` (defaulting to
+  `<dirname(artifactDir)>/baseline-prod-order/summary.json` when omitted) and checks baseline
+  `gitHead` (`0fbba17d68723973564b10044b2bd44d86c2d52a`), clean worktree status, matching
+  browser/CPU/viewport/throttle, identical mode-independent `rowManifestSha256`, baseline
+  `snapshotUnitOrder`, finite positive unrounded `rawMedian` (rounded `median` fallback is
+  disallowed without mutating historical files), and initial median within `+10%` of baseline.
+  Missing/mismatched baseline or uncorrelated frames mark `gateStatus: "UNVERIFIED"` and fail;
+  initial regression `> +10%` or toggle durations `>= 150ms` mark `gateStatus: "VERIFIED_FAIL"` and
+  fail. The temporary user-approved disclosure gate is strict raw `< 150ms` for both ordinary and
+  100 KiB note expansion; each candidate summary records `toggleThresholdMaxMs: 150`. Historical
+  captures keep their original 100 ms verdicts and must not be reinterpreted under this policy.
+  Because these wall-clock budgets run under 4× CPU throttling and are sensitive to host CPU or
+  memory contention, run baseline and candidate captures on a quiet host under comparable load and
+  keep all prior captures (including historical failures).
+- **Isolation & contrast companions:** `web/src/__tests__/RuntimeNoteProfiler.test.tsx` provides
+  strict `React.Profiler` render-count and Markdown-parser call-count assertions proving zero
+  unrelated note renders or Markdown reparses on toggle; `perf-runtime-notes.spec.ts` complements
+  that in the production build with sampled V8 CPU profile observation, zero all-page network
+  requests, and strict `details[open]` attribute-only DOM mutations. The second test in
+  `perf-runtime-notes.spec.ts` verifies actual computed light/dark WCAG contrast ratios in the
+  production build (`summary/body >= 4.5:1`, `chevron/focus-outline >= 3.0:1`). Manual `NVDA`+Chrome,
+  `VoiceOver`+Safari, physical touch, `400%` zoom, and OS `forced-colors` checks remain manual
+  release gates.
 
 ## Interactive UI Mode
 

@@ -9,6 +9,7 @@ fn emit_round(sender: &dyn AgentEventSink) {
         markdown: None,
         kind: harnx_core::event::ToolKind::Other,
         locations: vec![],
+        coalesce_key: None,
     }));
     sender.emit(AgentEvent::Tool(ToolEvent::Completed {
         id: "round".into(),

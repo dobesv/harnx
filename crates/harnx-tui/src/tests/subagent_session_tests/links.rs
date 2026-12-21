@@ -137,6 +137,7 @@ async fn start_linked_tool(tui: &mut crate::types::Tui) {
         markdown: Some("[Prompt](cid:prompt)".into()),
         input: serde_json::Value::Null,
         locations: vec![],
+        coalesce_key: None,
     }))
     .await;
 }
@@ -218,6 +219,7 @@ fn settled_async_wait_result_rebuilds_history_row() {
                 status,
                 invocation_id,
                 progress,
+                ..
             } => Some((row_key, status, invocation_id, progress)),
             _ => None,
         })

@@ -11,8 +11,12 @@ async fn mid_array_source_loss_aborts_body_without_snapshot_or_success_terminal(
             "must not disappear silently",
         ),
     ];
-    let mut fixture = Fixture::new(&entries).await?;
+    let mut fixture = Fixture::legacy(&entries).await?;
     let source = fixture.source(false).await?;
+    // Lost after discovery, before the body reads it. A loss after the body
+    // has started can go unseen: the reader reads ahead, and an entry it
+    // already holds is still the cut's.
+    fixture.delete(2).await?;
     let output = source.stream(
         SnapshotFeatures::WITH_HISTORY_REASONING,
         Some(Arc::new(std::sync::Mutex::new(
@@ -46,7 +50,6 @@ async fn mid_array_source_loss_aborts_body_without_snapshot_or_success_terminal(
                 .unwrap(),
         );
     }
-    fixture.delete(2).await?;
     let mut failed = false;
     while let Some(frame) = response.body_mut().frame().await {
         match frame {
@@ -69,10 +72,11 @@ async fn mid_array_source_loss_aborts_body_without_snapshot_or_success_terminal(
     Ok(())
 }
 
-#[tokio::test]
-async fn source_loss_after_response_return_before_first_poll_is_body_failure() -> Result<()> {
-    let entries = vec![message(Some("one"), MessageRole::User, "prompt")];
-    let mut fixture = Fixture::new(&entries).await?;
+/// Prepare a source and return its HTTP response, whose body starts only
+/// when the returned sender fires.
+async fn response_before_first_poll(
+    fixture: &mut Fixture,
+) -> Result<(tokio::sync::oneshot::Sender<()>, crate::AppResponse)> {
     let source = fixture.source(false).await?;
     // Block producer start until after returning the actual HTTP response.
     let (start, ready) = tokio::sync::oneshot::channel();
@@ -84,9 +88,39 @@ async fn source_loss_after_response_return_before_first_poll_is_body_failure() -
             .await
             .map_err(std::io::Error::other)
     });
-    let mut response = response(output);
+    let response = response(output);
     assert_eq!(response.status(), http::StatusCode::OK);
+    Ok((start, response))
+}
+
+#[tokio::test]
+async fn source_loss_after_response_return_before_first_poll_is_body_failure() -> Result<()> {
+    let entries = vec![message(Some("one"), MessageRole::User, "prompt")];
+    let mut fixture = Fixture::legacy(&entries).await?;
+    let (start, mut response) = response_before_first_poll(&mut fixture).await?;
     fixture.js.delete_stream(&fixture.stream_name).await?;
+    start.send(()).unwrap();
+    assert!(response.body_mut().frame().await.unwrap().is_err());
+    assert!(response.body_mut().frame().await.is_none());
+    Ok(())
+}
+
+/// The log of a cohort session lives in a stream other sessions share, so
+/// it is lost by deleting the session, which closes the record's location,
+/// purges the log's entries and removes the record.
+#[tokio::test]
+async fn cohort_source_loss_after_response_return_is_body_failure() -> Result<()> {
+    let entries = vec![message(Some("one"), MessageRole::User, "prompt")];
+    let mut fixture = Fixture::new(&entries).await?;
+    let key = fixture.log.storage_key().to_owned();
+    assert!(
+        crate::test_support::recorded_log_location(&fixture.js, &key)
+            .await?
+            .is_some(),
+        "the default session must be a cohort session"
+    );
+    let (start, mut response) = response_before_first_poll(&mut fixture).await?;
+    fixture.delete_session().await?;
     start.send(()).unwrap();
     assert!(response.body_mut().frame().await.unwrap().is_err());
     assert!(response.body_mut().frame().await.is_none());
@@ -100,7 +134,7 @@ async fn pre_response_preflight_failure_and_pre_event_fallback_keep_existing_cut
         MessageRole::User,
         "old validated snapshot",
     )];
-    let mut fixture = Fixture::new(&entries).await?;
+    let mut fixture = Fixture::legacy(&entries).await?;
     let previous = fixture.source(false).await?;
     fixture
         .log
@@ -168,7 +202,7 @@ async fn preflight_rejects_hidden_raw_unknown_before_http_response() -> Result<(
 async fn advisory_prefix_refresh_and_fallback_exclude_advanced_tail() -> Result<()> {
     let entries = crate::transcript_snapshot::tests::fixture(23);
     let mut fixture =
-        Fixture::new(&entries.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>()).await?;
+        Fixture::legacy(&entries.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>()).await?;
     let latest = fixture.source(false).await?;
     let cut = fixture.observer.capture_cut_through(6).await?;
     assert_eq!((cut.upper_sequence(), cut.retained_tail()), (6, 6));
@@ -213,7 +247,7 @@ async fn advisory_prefix_refresh_and_fallback_exclude_advanced_tail() -> Result<
 #[tokio::test]
 async fn candidate_preflight_failure_selects_previous_validated_source_before_event() -> Result<()>
 {
-    let mut fixture = Fixture::new(&[message(Some("old"), MessageRole::User, "old")]).await?;
+    let mut fixture = Fixture::legacy(&[message(Some("old"), MessageRole::User, "old")]).await?;
     let previous = fixture.source(false).await?;
     fixture
         .log

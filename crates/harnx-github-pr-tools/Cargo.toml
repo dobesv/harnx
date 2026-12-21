@@ -1,0 +1,53 @@
+[package]
+name = "harnx-github-pr-tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GitHub pull request tools for harnx sessions, starting with PR watching"
+
+[dependencies]
+anyhow.workspace = true
+async-nats.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+harnx-blob-store = { path = "../harnx-blob-store" }
+harnx-core.workspace = true
+harnx-github.workspace = true
+harnx-metrics.workspace = true
+harnx-nats-common.workspace = true
+harnx-runtime = { path = "../harnx-runtime" }
+harnx-session-delivery = { path = "../harnx-session-delivery" }
+harnx-toolset.workspace = true
+harnx-toolset-server = { path = "../harnx-toolset-server" }
+log.workspace = true
+metrics.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio-util.workspace = true
+unicode-general-category.workspace = true
+url = { workspace = true }
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+harnx-engine = { path = "../harnx-engine" }
+harnx-test-bins = { path = "../harnx-test-bins" }
+metrics-util.workspace = true
+percent-encoding.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "macros", "rt-multi-thread"] }
+
+[[bin]]
+name = "harnx-github-pr-tools"
+path = "src/main.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

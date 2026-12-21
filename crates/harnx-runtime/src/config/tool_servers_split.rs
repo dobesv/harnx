@@ -5,12 +5,74 @@
 
 use super::*;
 use anyhow::Context as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// Default value for boolean fields that should default to `true`.
 fn default_true() -> bool {
     true
+}
+
+/// How long an idle tool server keeps running after its last user goes away.
+///
+/// YAML spelling: a whole number of seconds (`linger: 300`) or the word
+/// `never` (`linger: never`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolServerLinger {
+    /// Stop the server this long after its last user is released.
+    After(Duration),
+    /// Never stop the server for idleness; only worker shutdown stops it.
+    Never,
+}
+
+impl Serialize for ToolServerLinger {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            // The YAML form is whole seconds only. Refuse a sub-second value
+            // instead of truncating it to a shorter linger.
+            Self::After(duration) if duration.subsec_nanos() != 0 => {
+                Err(serde::ser::Error::custom(format!(
+                    "linger must be a whole number of seconds, got {duration:?}"
+                )))
+            }
+            Self::After(duration) => serializer.serialize_u64(duration.as_secs()),
+            Self::Never => serializer.serialize_str("never"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolServerLinger {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ToolServerLinger;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a whole number of seconds or the word `never`")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, seconds: u64) -> Result<Self::Value, E> {
+                Ok(ToolServerLinger::After(Duration::from_secs(seconds)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, seconds: i64) -> Result<Self::Value, E> {
+                u64::try_from(seconds)
+                    .map(|seconds| ToolServerLinger::After(Duration::from_secs(seconds)))
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(seconds), &self))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, word: &str) -> Result<Self::Value, E> {
+                match word {
+                    "never" => Ok(ToolServerLinger::Never),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(word), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// Configuration for a NATS-based tool server spawned as a subprocess.
@@ -43,6 +105,14 @@ pub struct ToolServerConfig {
     #[serde(default)]
     pub description: Option<String>,
 
+    /// How long this server keeps running after its last user is released.
+    ///
+    /// Unset uses the worker-wide `tool_server_linger` (60 s by default). A
+    /// number of seconds overrides it for this server; `never` keeps the
+    /// server running until the worker shuts down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger: Option<ToolServerLinger>,
+
     /// Package this server belongs to, set at runtime by the package loader.
     ///
     /// `None` for user-provided configs; `Some(package_name)` for servers
@@ -63,6 +133,19 @@ pub struct ToolServerConfig {
         skip_serializing_if = "harnx_core::middleware::MiddlewareConfig::is_empty"
     )]
     pub middleware: harnx_core::middleware::MiddlewareConfig,
+}
+
+impl ToolServerConfig {
+    /// How long this server keeps running once idle: its own `linger` if set,
+    /// else `default` (the worker-wide `tool_server_linger`). `None` means
+    /// never stop it for idleness.
+    pub fn idle_linger(&self, default: Duration) -> Option<Duration> {
+        match self.linger {
+            None => Some(default),
+            Some(ToolServerLinger::After(duration)) => Some(duration),
+            Some(ToolServerLinger::Never) => None,
+        }
+    }
 }
 
 impl Config {
@@ -136,6 +219,71 @@ command: harnx-time-tools
         assert!(config.description.is_none());
         assert!(config.package.is_none());
         assert!(config.hooks.is_none());
+        assert!(config.linger.is_none());
+    }
+
+    #[test]
+    fn deserializes_linger_seconds_and_never() {
+        let seconds: ToolServerConfig = serde_yaml::from_str("command: x\nlinger: 300\n").unwrap();
+        assert_eq!(
+            seconds.linger,
+            Some(ToolServerLinger::After(Duration::from_secs(300)))
+        );
+        let never: ToolServerConfig = serde_yaml::from_str("command: x\nlinger: never\n").unwrap();
+        assert_eq!(never.linger, Some(ToolServerLinger::Never));
+        let zero: ToolServerConfig = serde_yaml::from_str("command: x\nlinger: 0\n").unwrap();
+        assert_eq!(zero.linger, Some(ToolServerLinger::After(Duration::ZERO)));
+    }
+
+    #[test]
+    fn rejects_invalid_linger() {
+        for bad in ["-1", "forever", "1.5", "[]"] {
+            let yaml = format!("command: x\nlinger: {bad}\n");
+            assert!(
+                serde_yaml::from_str::<ToolServerConfig>(&yaml).is_err(),
+                "linger: {bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn linger_round_trips_through_yaml() {
+        for linger in [
+            ToolServerLinger::Never,
+            ToolServerLinger::After(Duration::from_secs(90)),
+        ] {
+            let yaml = serde_yaml::to_string(&linger).unwrap();
+            assert_eq!(
+                serde_yaml::from_str::<ToolServerLinger>(&yaml).unwrap(),
+                linger
+            );
+        }
+    }
+
+    #[test]
+    fn idle_linger_prefers_the_server_setting_over_the_default() {
+        let default = Duration::from_secs(60);
+        let with = |linger| ToolServerConfig {
+            linger,
+            ..serde_yaml::from_str("command: x\n").unwrap()
+        };
+        assert_eq!(with(None).idle_linger(default), Some(default));
+        let five = Duration::from_secs(5);
+        assert_eq!(
+            with(Some(ToolServerLinger::After(five))).idle_linger(default),
+            Some(five)
+        );
+        assert_eq!(
+            with(Some(ToolServerLinger::Never)).idle_linger(default),
+            None
+        );
+    }
+
+    #[test]
+    fn serializing_sub_second_linger_fails_instead_of_truncating() {
+        let linger = ToolServerLinger::After(Duration::from_millis(1500));
+        let error = serde_yaml::to_string(&linger).unwrap_err().to_string();
+        assert!(error.contains("whole number of seconds"), "{error}");
     }
 
     #[test]
@@ -155,44 +303,6 @@ hooks:
         let chain = hooks.list(harnx_core::hooks::HookEventKind::Stop);
         assert_eq!(chain.entries.len(), 1);
         assert_eq!(chain.entries[0].name(), "audit");
-    }
-
-    #[test]
-    fn shipped_bash_configs_match_and_declare_their_middleware() {
-        let coding = include_str!("../../../../packages/coding/tool_servers/bash.yaml");
-        let pantheon = include_str!("../../../../packages/pantheon/tool_servers/bash.yaml");
-        assert_eq!(coding, pantheon);
-
-        let config: ToolServerConfig = serde_yaml::from_str(coding).expect("parse bash config");
-        assert!(config.hooks.is_none());
-        let middleware = serde_json::to_value(&config.middleware).unwrap();
-        let entries = middleware.as_array().expect("middleware entries");
-        let names: Vec<_> = entries.iter().map(|entry| &entry["name"]).collect();
-        assert_eq!(names, ["proxy-auth", "github-attribution"]);
-        let entry = |name: &str| {
-            entries
-                .iter()
-                .find(|entry| entry["name"] == name)
-                .unwrap_or_else(|| panic!("missing {name} middleware"))
-        };
-
-        let proxy_auth = entry("proxy-auth");
-        assert_eq!(proxy_auth["match"], "^bash_(exec|spawn)$");
-        assert_eq!(
-            proxy_auth["tools"],
-            serde_json::json!(["proxy_auth_environment"])
-        );
-        assert_eq!(proxy_auth["script"], "middleware/proxy-auth.py");
-
-        let attribution = entry("github-attribution");
-        assert_eq!(
-            attribution["match"],
-            "^(?:pantheon__)?bash_gh_(issue_comment|pr_comment|pr_reply)$"
-        );
-        assert_eq!(attribution["script"], "middleware/github-attribution.py");
-        assert!(attribution
-            .get("tools")
-            .is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty)));
     }
 
     #[test]

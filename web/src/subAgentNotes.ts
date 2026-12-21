@@ -32,6 +32,12 @@ export interface SubAgentNotesState {
   notes: SubAgentNote[];
   latestParentMessageId: string | null;
   parentByToolCall: Map<string, string>;
+  /**
+   * Order in which tool calls appeared (snapshot order, then live starts), so
+   * a note can move to a later call that watches the same invocation but
+   * never back to an earlier one.
+   */
+  toolCallOrder?: Map<string, number>;
 }
 
 export const INITIAL_SUB_AGENT_NOTES_STATE: SubAgentNotesState = {
@@ -377,22 +383,56 @@ function launchingMessage(
   return toolCallId ? state.parentByToolCall.get(toolCallId) : undefined;
 }
 
+// True when `incoming` started after `current`. A call this client never saw
+// start counts as later, since progress only arrives for calls in flight.
+function isLaterCall(
+  state: SubAgentNotesState,
+  current: string | undefined,
+  incoming: string,
+): boolean {
+  if (current === undefined) return true;
+  if (current === incoming) return false;
+  const currentOrder = state.toolCallOrder?.get(current);
+  const incomingOrder = state.toolCallOrder?.get(incoming);
+  if (currentOrder === undefined || incomingOrder === undefined) return true;
+  return incomingOrder > currentOrder;
+}
+
+// Repeated session waits report the same invocation under each wait's call.
+// The note follows the latest of them, as the TUI's status row does, so it
+// stays on the visible card when those waits fold into one run. That holds
+// even once the child is done and the status itself can't change.
+function updateMatchedNote(
+  state: SubAgentNotesState,
+  existing: SubAgentNote,
+  progress: SubAgentProgressValue,
+): SubAgentNote | undefined {
+  const moves = progress.toolCallId !== undefined &&
+    isLaterCall(state, existing.toolCallId, progress.toolCallId);
+  const toolCallId = moves ? progress.toolCallId : existing.toolCallId;
+  const parentMessageId = moves
+    ? launchingMessage(state, progress.toolCallId) ?? state.latestParentMessageId ?? existing.parentMessageId
+    : existing.parentMessageId;
+  if (canReplaceNote(existing, progress)) {
+    return { ...noteFromProgress(progress, parentMessageId, existing), toolCallId };
+  }
+  if (!moves) return undefined;
+  return { ...existing, toolCallId, parentMessageId };
+}
+
 function applyProgress(
   state: SubAgentNotesState,
   value: unknown,
 ): SubAgentNotesState {
   const progress = subAgentProgress(value);
   if (!progress) return state;
-  const index = state.notes.findIndex((note) => noteMatchesProgress(note, progress));
+  const index = state.notes.findLastIndex((note) => noteMatchesProgress(note, progress));
   if (index >= 0) {
-    if (!canReplaceNote(state.notes[index], progress)) return state;
+    const updated = updateMatchedNote(state, state.notes[index], progress);
+    if (!updated) return state;
     return {
       ...state,
-      notes: state.notes.map((note, noteIndex) => (
-        noteIndex === index
-          ? noteFromProgress(progress, note.parentMessageId, note)
-          : note
-      )),
+      notes: state.notes.map((note, noteIndex) => (noteIndex === index ? updated : note)),
     };
   }
   const parentMessageId = launchingMessage(state, progress.toolCallId) ?? state.latestParentMessageId;
@@ -488,6 +528,14 @@ function startToolCall(
     event.parentMessageId ?? event.parent_message_id,
   );
   if (!parentMessageId) return state;
+  const callId = toolCallId(event);
+  if (callId && !state.parentByToolCall.has(callId)) {
+    const parentByToolCall = new Map(state.parentByToolCall);
+    parentByToolCall.set(callId, parentMessageId);
+    const toolCallOrder = new Map(state.toolCallOrder);
+    toolCallOrder.set(callId, toolCallOrder.size);
+    return { ...state, latestParentMessageId: parentMessageId, parentByToolCall, toolCallOrder };
+  }
   if (parentMessageId === state.latestParentMessageId) return state;
   return { ...state, latestParentMessageId: parentMessageId };
 }
@@ -508,14 +556,25 @@ function completeFromToolResult(
 }
 
 function restoreSnapshot(
-  _state: SubAgentNotesState,
+  state: SubAgentNotesState,
   event: EventRecord,
 ): SubAgentNotesState {
   const { notes, parentByToolCall } = notesFromSnapshot(event.messages);
+  if (
+    notes.length === 0 &&
+    state.notes.length === 0 &&
+    parentByToolCall.size === 0 &&
+    state.parentByToolCall.size === 0 &&
+    state.latestParentMessageId === null &&
+    (state.toolCallOrder?.size ?? 0) === 0
+  ) {
+    return state;
+  }
   return {
     notes,
     latestParentMessageId: null,
     parentByToolCall,
+    toolCallOrder: new Map([...parentByToolCall.keys()].map((id, index) => [id, index])),
   };
 }
 

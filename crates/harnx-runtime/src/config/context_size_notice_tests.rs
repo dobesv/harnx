@@ -112,6 +112,7 @@ fn read_round(id: &str, repeat: usize) -> [SessionLogEntry; 2] {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },
@@ -592,7 +593,15 @@ fn producer_contract_compact_display_renders_context_size_notes() {
         harnx_core::runtime_note::compact_display(&text(&first)).as_deref(),
         Some("Context ~190,000 tokens · 1× notice threshold")
     );
+    assert_eq!(
+        harnx_core::runtime_note::known_summary(&text(&first)),
+        harnx_core::runtime_note::compact_display(&text(&first))
+    );
     let second = note_at(&config, 1_234_567).unwrap();
+    assert_eq!(
+        harnx_core::runtime_note::known_summary(&text(&second)),
+        harnx_core::runtime_note::compact_display(&text(&second))
+    );
     assert_eq!(
         harnx_core::runtime_note::compact_display(&text(&second)).as_deref(),
         Some("Context ~1,234,567 tokens · 6× notice threshold")

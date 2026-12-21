@@ -3,6 +3,7 @@ mod child_repair;
 mod cohort_admission;
 mod cohort_cancel;
 mod controls;
+mod pending_activation;
 mod replay_branches;
 
 use super::*;
@@ -24,6 +25,20 @@ async fn fixture(name: &str) -> (NatsServerHandle, NatsSession, NatsSessionLog) 
         .unwrap()
         .expect("real NATS required");
     let (session, log) = Box::pin(super::super::test_support::session_with_log(
+        &server, "agent", name,
+    ))
+    .await;
+    (server, session, log)
+}
+
+/// [`fixture`] on a stream of its own, for the tests that delete that stream
+/// or single messages from it, which a shared cohort stream does not allow.
+async fn legacy_fixture(name: &str) -> (NatsServerHandle, NatsSession, NatsSessionLog) {
+    let server = spawn_nats_server()
+        .await
+        .unwrap()
+        .expect("real NATS required");
+    let (session, log) = Box::pin(super::super::test_support::legacy_session_with_log(
         &server, "agent", name,
     ))
     .await;
@@ -73,7 +88,7 @@ impl ObservedEventSink for Sink {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_receipt_pins_created_stream_and_follow_rejects_recreation() {
-    let (_server, session, log) = fixture("first-pin").await;
+    let (_server, session, log) = legacy_fixture("first-pin").await;
     let receipt = session
         .admit_observed_input(&input("first"), None)
         .await
@@ -102,7 +117,7 @@ async fn first_receipt_pins_created_stream_and_follow_rejects_recreation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observed_append_uses_physical_tail_after_last_row_deleted() {
-    let (_server, session, log) = fixture("append-gap").await;
+    let (_server, session, log) = legacy_fixture("append-gap").await;
     log.append_event_async(&message("old", MessageRole::User, "old"))
         .await
         .unwrap();
@@ -128,7 +143,7 @@ async fn observed_append_uses_physical_tail_after_last_row_deleted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observed_interrupt_without_actor_cut_handles_idle_and_deleted_tail() {
-    let (_server, session, log) = fixture("stop-gap").await;
+    let (_server, session, log) = legacy_fixture("stop-gap").await;
     assert_eq!(
         session
             .interrupt_observed_session(None, "test")
@@ -178,7 +193,9 @@ async fn reconnect_does_not_switch_watched_prompt_or_follow_covered_work() {
         .admit_observed_input(&input("first"), None)
         .await
         .unwrap();
-    let cut = first.initial_cut().clone();
+    let cut = crate::observer_replay::ReplayPlan::discover(first.initial_cut().clone())
+        .await
+        .unwrap();
     let second = super::super::test_support::append_admitted_user(&log, "second", "second")
         .await
         .unwrap();
@@ -247,7 +264,7 @@ async fn repeated_activation_recovery_does_not_duplicate_or_resurrect_prompt() {
         .unwrap();
     for _ in 0..2 {
         assert!(session
-            .republish_observed_activation(receipt.initial_cut())
+            .republish_observed_activation(&current_plan(receipt.initial_cut()).await)
             .await
             .unwrap());
     }
@@ -260,8 +277,19 @@ async fn repeated_activation_recovery_does_not_duplicate_or_resurrect_prompt() {
     .await
     .unwrap();
     assert!(!session
-        .republish_observed_activation(receipt.initial_cut())
+        .republish_observed_activation(&current_plan(receipt.initial_cut()).await)
         .await
         .unwrap());
     assert_eq!(log.load_events_latest_async().await.unwrap().len(), 2);
+}
+
+/// The plan an attaching frontend holds: the same incarnation, read through
+/// the log's current tail.
+async fn current_plan(
+    pinned: &crate::nats_session_log::ObserverCut,
+) -> crate::observer_replay::ReplayPlan {
+    let cut = pinned.durable_observer().capture_cut().await.unwrap();
+    crate::observer_replay::ReplayPlan::discover(cut)
+        .await
+        .unwrap()
 }

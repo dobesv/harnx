@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-dev
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -39,7 +40,7 @@ use_tools:
 - attachments_attachment_create
 description: |
   Git operations agent — commits, rebases onto origin/HEAD, squashes the branch into one clean commit, and pushes. Named after Clio (KLEE-oh), the Muse of history.
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

@@ -88,6 +88,7 @@ fn build_test_tool_config() -> GlobalConfig {
             description: None,
             package: None,
             hooks: None,
+            linger: None,
         })
         .collect();
     config

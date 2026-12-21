@@ -175,6 +175,7 @@ async fn a_parent_holding_the_calls_result_forbids_resuming_its_child() -> Resul
                 markdown: None,
                 content: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

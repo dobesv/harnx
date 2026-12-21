@@ -29,7 +29,7 @@ async fn assert_parity(fixture: &Fixture) -> Result<ReplayPlan> {
             descriptor.sequence(),
             reader.read_descriptor(descriptor).await?,
         ));
-        assert_eq!(reader.cached_record_count(), 1);
+        assert_holds_one_record(&reader);
     }
     assert_eq!(actual, expected);
     assert_eq!(&actual[plan.metadata().default_view_start..], view.entries);
@@ -259,17 +259,29 @@ async fn nats_observer_replay_immediate_successor_receipts_and_retention_holes()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nats_observer_replay_across_physical_and_byte_pages_with_fixed_cut() -> Result<()> {
-    across_physical_and_byte_pages_with_fixed_cut(SessionLogLayout::Legacy).await
+    across_physical_and_byte_pages_with_fixed_cut(SessionLogLayout::Legacy, false).await
 }
 
 /// Entry numbers, not the shared stream's sequences, bound a cohort cut and
 /// its pages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nats_observer_replay_cohort_across_physical_and_byte_pages_with_fixed_cut() -> Result<()> {
-    across_physical_and_byte_pages_with_fixed_cut(SessionLogLayout::Cohort).await
+    across_physical_and_byte_pages_with_fixed_cut(SessionLogLayout::Cohort, false).await
 }
 
-async fn across_physical_and_byte_pages_with_fixed_cut(layout: SessionLogLayout) -> Result<()> {
+/// A neighbour session's entries between every one of this session's leave
+/// the pages, their caps and the cut bounded by this session's entries alone:
+/// none of the neighbour's rows or bytes count, and each page resumes after
+/// the last entry it read, not at the stream sequence of that entry's number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_observer_replay_cohort_pages_skip_an_interleaved_neighbours_entries() -> Result<()> {
+    across_physical_and_byte_pages_with_fixed_cut(SessionLogLayout::Cohort, true).await
+}
+
+async fn across_physical_and_byte_pages_with_fixed_cut(
+    layout: SessionLogLayout,
+    interleave_neighbour: bool,
+) -> Result<()> {
     let fixture = Fixture::with_layout(false, layout).await?;
     let mut entries = vec![user("before pages"); 1_003];
     entries.push(edit(1, 2, &[user("old rows replaced after page boundary")]));
@@ -277,7 +289,23 @@ async fn across_physical_and_byte_pages_with_fixed_cut(layout: SessionLogLayout)
     for _ in 0..10 {
         entries.push(user(&"x".repeat(900_000)));
     }
-    fixture.append(&entries).await?;
+    // A small row after the last large one, so the final byte-capped page
+    // ends with a row still to read.
+    entries.push(user("after the byte-capped pages"));
+    if interleave_neighbour {
+        let neighbour = fixture.neighbour().await?;
+        for entry in &entries {
+            neighbour
+                .append_event_async(&user(&"n".repeat(1_000)))
+                .await?;
+            fixture.append(std::slice::from_ref(entry)).await?;
+        }
+        neighbour
+            .append_event_async(&user("neighbour tail"))
+            .await?;
+    } else {
+        fixture.append(&entries).await?;
+    }
     let cut = fixture.cut().await?;
     fixture.append(&[user("later row outside H")]).await?;
     let plan = ReplayPlan::discover(cut.clone()).await?;

@@ -183,6 +183,7 @@ async fn handoff_session_row_in_history_matches_live() {
         content: vec![],
         switch_agent: None,
         execution_context: None,
+        coalesce_key: None,
     };
     config
         .write()

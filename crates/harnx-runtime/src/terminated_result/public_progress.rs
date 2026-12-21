@@ -218,6 +218,7 @@ mod durable_tests {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         };
@@ -264,6 +265,7 @@ mod durable_tests {
             thinking_excerpt: None,
             budget: None,
             repetition: None,
+            compaction_limit: None,
         });
         assert_eq!(result.termination.thinking_excerpt, None);
         assert!(result.response.contains(&reference));

@@ -24,6 +24,7 @@ fn tool_server(name: &str) -> ToolServerConfig {
         description: None,
         package: None,
         hooks: None,
+        linger: None,
     }
 }
 
@@ -237,16 +238,56 @@ async fn claim_users_registers_before_the_matching_start_completes() {
     // release, and "time" would stay pinned with no real user.
     reconciler.session_ended("s1").await;
 
+    // Zero linger has passed, but the start is still in flight: stopping now
+    // would find no process yet, and the start finishing afterwards would
+    // leave one running that no slot tracks.
+    assert!(
+        launcher.stopped.lock().unwrap().is_empty(),
+        "sweep must not stop a server whose start is still in flight"
+    );
+    assert_eq!(reconciler.running().await, vec!["time"]);
+
     release_start
         .send(())
         .expect("start is still parked on this gate waiting to be released");
     starting.await.expect("start_claimed task panicked");
 
-    // Zero linger: session_ended's sweep should already have torn "time"
-    // down once its user count hit zero.
+    // start_claimed sweeps once the start lands, and with no user left and
+    // zero linger that sweep tears "time" down.
     assert!(
         reconciler.running().await.is_empty(),
         "the server must not stay pinned as running with no real user"
+    );
+    assert_eq!(launcher.stopped.lock().unwrap().as_slice(), ["time"]);
+}
+
+/// A start abandoned mid-flight (its future dropped, e.g. the activation
+/// task was aborted) closes the slot's `started` channel. That slot must
+/// still linger out instead of being held forever as "starting".
+#[tokio::test]
+async fn an_abandoned_start_still_lingers_out() {
+    harnx_core::require_nextest();
+    let (launcher, entered_start, _release_start) = GatedLauncher::new(GatedCall::Start);
+    let reconciler = Arc::new(ServerReconciler::new(launcher.clone(), Duration::ZERO));
+
+    let to_start = reconciler
+        .claim_users("s1", vec![tool_server("time")])
+        .await;
+    let starting = tokio::spawn({
+        let reconciler = reconciler.clone();
+        async move { reconciler.start_claimed(to_start).await }
+    });
+    entered_start
+        .await
+        .expect("start_claimed should have called launcher.start");
+
+    starting.abort();
+    assert!(starting.await.unwrap_err().is_cancelled());
+    reconciler.session_ended("s1").await;
+
+    assert!(
+        reconciler.running().await.is_empty(),
+        "an abandoned start must not pin the slot"
     );
     assert_eq!(launcher.stopped.lock().unwrap().as_slice(), ["time"]);
 }

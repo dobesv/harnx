@@ -231,6 +231,7 @@ async fn clamped_navigation_too_small_suggests_only_navigation_arguments() {
             content: Vec::new(),
             user_surfaces: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     };

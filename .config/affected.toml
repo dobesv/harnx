@@ -21,6 +21,7 @@
 [[determinator.path-rule]]
 globs = [
     "web/**",
+    "review-web/**",
     ".changeset/**",
     "scripts/check_changesets.py",
     "scripts/test_check_changesets.py",
@@ -119,12 +120,16 @@ test = ["harnx-mcp-server"]
 on-affected = ["harnx-plans-tools"]
 test = ["harnx-runtime", "harnx-mcp-bridge"]
 
-# The shipped agent packages: harnx-runtime embeds their bash tool-server
-# config and activates their agents; harnx-bash-tools runs their tool templates
-# and scripts.
+# Runtime integration tests load shipped agents and run their middleware.
+# harnx-bash-tools runs package tool templates and scripts.
 [[test-path]]
 globs = ["packages/**"]
 test = ["harnx-runtime", "harnx-bash-tools"]
+
+# The validate CLI runs Pantheon's package-authored agent cases.
+[[test-path]]
+globs = ["packages/pantheon/**"]
+test = ["harnx"]
 
 # Frontend confirmation harnesses load Daedalus and its file-backed variables.
 [[test-path]]
@@ -231,12 +236,14 @@ on-affected = [
     "harnx-exa-tools",
     "harnx-fetch-tools",
     "harnx-fs-tools",
+    "harnx-github-pr-tools",
     "harnx-grep-tools",
     "harnx-k8s-creds",
     "harnx-mcp-bridge",
     "harnx-openapi-tools",
     "harnx-plans-tools",
     "harnx-proxy-auth",
+    "harnx-review",
     "harnx-time-tools",
 ]
 test = ["harnx-runtime"]

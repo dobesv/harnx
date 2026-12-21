@@ -90,6 +90,36 @@ async fn ensure_tool_confirmation_route(
     .context("tool confirmation slot contained a non-NATS route (TUI-only path removed)")
 }
 
+/// Compose the model input for a TUI message. Attachments go through
+/// `from_files`, which inlines text documents and loads media, exactly as for
+/// a message sent while idle.
+async fn pending_message_input(
+    config: &GlobalConfig,
+    msg: &PendingMessage,
+) -> Result<harnx_runtime::config::Input> {
+    if msg.attachments.is_empty() {
+        return Ok(harnx_runtime::config::input::from_str(
+            config, &msg.text, None,
+        ));
+    }
+    let paths = msg
+        .attachments
+        .iter()
+        .map(|attachment| attachment.path.to_string_lossy().to_string())
+        .collect();
+    harnx_runtime::config::input::from_files(config, &msg.text, paths, None).await
+}
+
+/// Remove a delivered message's attachment temp dir off the async runtime.
+async fn cleanup_pending_attachment_dir(msg: &PendingMessage) {
+    if let Some(dir) = msg.attachment_dir.clone() {
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::types::cleanup_attachment_dir(&dir);
+        })
+        .await;
+    }
+}
+
 /// Durably enqueue confirmation text into its captured origin. This boundary
 /// never consults `active_remote_session`, and the caller supplies the stable
 /// append id used for retry deduplication.
@@ -196,6 +226,7 @@ fn test_agent_loop_context(
         surface_notes: None,
         working_dir: None,
         tool_loop_guard: Default::default(),
+        pending_input_probe: None,
     }
 }
 
@@ -222,14 +253,7 @@ impl Tui {
     ) -> Result<()> {
         self.reset_pending_attachment_view();
         self.app.input = Self::new_input();
-        self.app.transcript.push(TranscriptItem::UserText {
-            text: pending.text.clone(),
-            seq: None,
-            timestamp: Some(chrono::Utc::now()),
-        });
-        crate::lifecycle::append_markdown_links(&mut self.app.transcript, &pending.text);
-        self.render_submitted_attachments(&pending.attachments)
-            .await;
+        self.push_submitted_message(&pending).await;
         self.note_live_transcript_mutation();
         self.pin_transcript_to_bottom();
         if pending.text.trim_start().starts_with('.') {
@@ -248,6 +272,19 @@ impl Tui {
             self.start_prompt(pending).await?;
         }
         Ok(())
+    }
+
+    /// Show a submitted message in the transcript: its text, any links in it,
+    /// and its attachment list with previews.
+    async fn push_submitted_message(&mut self, pending: &PendingMessage) {
+        self.app.transcript.push(TranscriptItem::UserText {
+            text: pending.text.clone(),
+            seq: None,
+            timestamp: Some(chrono::Utc::now()),
+        });
+        crate::lifecycle::append_markdown_links(&mut self.app.transcript, &pending.text);
+        self.render_submitted_attachments(&pending.attachments)
+            .await;
     }
 
     pub(super) fn clear_tool_confirmation_route(&self) {
@@ -272,9 +309,10 @@ impl Tui {
         drop(route);
     }
 
-    /// Queue input submitted while the current turn is busy. Plain text for a
-    /// durable session can reach the running worker's next tool-round seam;
-    /// other input retains the frontend-owned next-turn fallback.
+    /// Queue input submitted while the current turn is busy. Text and
+    /// attachments for a durable session can reach the running worker's next
+    /// tool-round seam; dot commands, and input with no durable target, keep
+    /// the frontend-owned next-turn fallback.
     pub(super) async fn queue_busy_input(&mut self, text: String) {
         let pending = PendingMessage {
             text,
@@ -303,12 +341,15 @@ impl Tui {
         self.app.pending_message = None;
         *self.shared_pending_message.lock().await = None;
         self.app.input = Self::new_input();
-        self.app.transcript.push(TranscriptItem::UserText {
-            text: pending.text.clone(),
-            seq: None,
-            timestamp: Some(chrono::Utc::now()),
-        });
-        crate::lifecycle::append_markdown_links(&mut self.app.transcript, &pending.text);
+        // The committed row owns the attachment content now; drop the composer
+        // mirror so the next draft starts empty (#3523).
+        self.reset_pending_attachment_view();
+        self.app.attachments.clear();
+        self.app.attachment_dir = None;
+        self.app.paste_count = 0;
+        // Previews read the temp files, so render before removing them.
+        self.push_submitted_message(&pending).await;
+        cleanup_pending_attachment_dir(&pending).await;
         self.note_live_transcript_mutation();
         self.pin_transcript_to_bottom();
     }
@@ -348,14 +389,20 @@ impl Tui {
         Ok(())
     }
 
-    /// Queue a plain-text follow-up directly into the durable session while
-    /// its current turn is still running. Dot commands and attachments retain
-    /// the existing next-turn path because they require frontend processing.
+    /// Queue a follow-up directly into the durable session while its current
+    /// turn is still running, so the worker sees it at the next tool-round
+    /// seam and opted-in waits stop with `new_message`. Attachments are
+    /// composed and externalized like an idle send. Dot commands retain the
+    /// next-turn path because the frontend runs them.
+    ///
+    /// `Ok(true)` means the user row is committed; any later activation
+    /// failure is retried without appending again. An error before the commit
+    /// leaves the attachment files in place for the local fallback.
     pub(super) async fn enqueue_pending_into_active_turn(
         &mut self,
         pending: &PendingMessage,
     ) -> Result<bool> {
-        if pending.text.trim_start().starts_with('.') || !pending.attachments.is_empty() {
+        if pending.text.trim_start().starts_with('.') {
             return Ok(false);
         }
         let Some(target) = self.active_remote_session.clone() else {
@@ -377,10 +424,17 @@ impl Tui {
             self.event_tx.clone(),
         )
         .await?;
-        let enqueued = session
-            .with_external_admission()
-            .enqueue_text_with_tool_confirmation(&pending.text, &route)
-            .await?;
+        let session = session.with_external_admission();
+        let enqueued = if pending.attachments.is_empty() {
+            session
+                .enqueue_text_with_tool_confirmation(&pending.text, &route)
+                .await?
+        } else {
+            let input = pending_message_input(&self.config, pending).await?;
+            session
+                .enqueue_input_with_tool_confirmation(&input, &route)
+                .await?
+        };
         if let Some(error) = enqueued.activation_error() {
             log::warn!(
                 "queued user message durably at sequence {} but activation failed; retrying at turn completion: {error:#}",
@@ -512,28 +566,8 @@ impl Tui {
         msg: PendingMessage,
         ctx: PromptTaskContext,
     ) -> Result<()> {
-        let attachment_dir = msg.attachment_dir.clone();
-        let input_res = if msg.attachments.is_empty() {
-            Ok(harnx_runtime::config::input::from_str(
-                &ctx.config,
-                &msg.text,
-                None,
-            ))
-        } else {
-            let paths: Vec<String> = msg
-                .attachments
-                .iter()
-                .map(|a| a.path.to_string_lossy().to_string())
-                .collect();
-            harnx_runtime::config::input::from_files(&ctx.config, &msg.text, paths, None).await
-        };
-        if let Some(dir) = attachment_dir {
-            let cleanup_dir = dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::types::cleanup_attachment_dir(&cleanup_dir);
-            })
-            .await;
-        }
+        let input_res = pending_message_input(&ctx.config, &msg).await;
+        cleanup_pending_attachment_dir(&msg).await;
         let input = input_res?;
         Self::run_prompt_inner(ctx, input, 0, true).await
     }
@@ -614,26 +648,8 @@ impl Tui {
         agent: String,
         cluster: String,
     ) -> Result<()> {
-        let input_res = if msg.attachments.is_empty() {
-            Ok(harnx_runtime::config::input::from_str(
-                &ctx.config,
-                &msg.text,
-                None,
-            ))
-        } else {
-            let paths = msg
-                .attachments
-                .iter()
-                .map(|attachment| attachment.path.to_string_lossy().to_string())
-                .collect();
-            harnx_runtime::config::input::from_files(&ctx.config, &msg.text, paths, None).await
-        };
-        if let Some(dir) = msg.attachment_dir.clone() {
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::types::cleanup_attachment_dir(&dir);
-            })
-            .await;
-        }
+        let input_res = pending_message_input(&ctx.config, &msg).await;
+        cleanup_pending_attachment_dir(&msg).await;
         let input = input_res?;
 
         let activation_route = harnx_runtime::local_orchestrator::activation_route_for_cluster(

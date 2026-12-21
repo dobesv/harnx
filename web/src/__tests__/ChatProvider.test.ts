@@ -452,9 +452,10 @@ describe('toAgUiMessages', () => {
       expect(noteSpy).toHaveBeenCalledTimes(1);
       expect(onRunFailed).toHaveBeenCalledWith('net::ERR_CONNECTION_REFUSED');
 
-      // 4. onRunFailed subscriber callback with application error
+      // 4. onRunFailed subscriber callback with application error (fresh run)
       noteSpy.mockClear();
       onRunFailed.mockClear();
+      await agent.runAgent({});
       await subscriber.onRunFailed({ error: new Error('Rate limit exceeded: 429') });
       expect(noteSpy).not.toHaveBeenCalled();
       expect(onRunFailed).toHaveBeenCalledWith('Rate limit exceeded: 429');
@@ -629,7 +630,7 @@ describe('toAgUiMessages', () => {
       expect(onRunTerminal).toHaveBeenCalledTimes(4);
     });
 
-    it('sends the x-harnx-snapshot-features: history-reasoning opt-in header only for same-origin URLs and suppresses forwarding history_reasoning', async () => {
+    it('sends the x-harnx-snapshot-features opt-in header only for same-origin URLs and suppresses forwarding snapshot companions', async () => {
       const { HarnxHttpAgent } = await import('../ChatProvider');
       const sameOriginAgent = new HarnxHttpAgent({
         url: '/url',
@@ -640,8 +641,13 @@ describe('toAgUiMessages', () => {
         onSubAgentEvent: vi.fn(),
       });
 
-      expect(sameOriginAgent.headers['x-harnx-snapshot-features']).toBe('history-reasoning');
+      expect(sameOriginAgent.headers['x-harnx-snapshot-features']).toBe(
+        'history-reasoning, tool-coalesce, runtime-notes',
+      );
+      expect((sameOriginAgent as any).forwardsCustomEvent('history_snapshot_start')).toBe(false);
       expect((sameOriginAgent as any).forwardsCustomEvent('history_reasoning')).toBe(false);
+      expect((sameOriginAgent as any).forwardsCustomEvent('history_tool_coalesce')).toBe(false);
+      expect((sameOriginAgent as any).forwardsCustomEvent('history_runtime_notes')).toBe(false);
 
       const crossOriginAgent = new HarnxHttpAgent({
         url: 'https://cross-origin.example/v1/agents/a/sessions/s',
@@ -758,6 +764,80 @@ describe('toAgUiMessages', () => {
       }
     });
 
+    it('applies history_tool_coalesce with the preceding snapshot result IDs without delaying or forwarding', async () => {
+      const { HarnxHttpAgent } = await import('../ChatProvider');
+      const onHistoryToolCoalesce = vi.fn();
+      const agent = new HarnxHttpAgent({
+        url: '/url',
+        onStatus: vi.fn(),
+        onRunFailed: vi.fn(),
+        onUsage: vi.fn(),
+        onToolSummary: vi.fn(),
+        onSubAgentEvent: vi.fn(),
+        onHistoryToolCoalesce,
+      });
+
+      const wrappedRef: any = {};
+      let resolveRun!: () => void;
+      const runAgentSpy = vi.spyOn(Object.getPrototypeOf(Object.getPrototypeOf(agent)), 'runAgent').mockImplementation((_params: any, sub: any) => {
+        Object.assign(wrappedRef, sub);
+        return new Promise<void>((resolve) => {
+          resolveRun = resolve;
+        });
+      });
+
+      try {
+        const onMessagesSnapshotEvent = vi.fn();
+        const onCustomEvent = vi.fn();
+        const runPromise = agent.runAgent({}, { onMessagesSnapshotEvent, onCustomEvent });
+
+        const snapshotEvent = {
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'a1', role: 'assistant', content: '', toolCalls: [{ id: 'c1', type: 'function', function: { name: 'wait', arguments: '{}' } }] },
+            { id: 't1', role: 'tool', toolCallId: 'c1', content: 'done' },
+            { id: 'a2', role: 'assistant', content: '', toolCalls: [{ id: 'c2', type: 'function', function: { name: 'wait', arguments: '{}' } }] },
+          ],
+        };
+        await wrappedRef.onEvent({ event: snapshotEvent });
+        await wrappedRef.onMessagesSnapshotEvent({ event: snapshotEvent });
+        const reasoningEvent = { type: 'CUSTOM', name: 'history_reasoning', value: {} };
+        await wrappedRef.onEvent({ event: reasoningEvent });
+        await wrappedRef.onCustomEvent({ event: reasoningEvent });
+        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
+
+        const coalesceEvent = { type: 'CUSTOM', name: 'history_tool_coalesce', value: { c1: 'wait:x', c2: 'wait:x', '': 'bad', c3: '' } };
+        const eventMutation = await wrappedRef.onEvent({ event: coalesceEvent });
+        const customMutation = await wrappedRef.onCustomEvent({ event: coalesceEvent });
+
+        expect(onHistoryToolCoalesce).toHaveBeenCalledTimes(1);
+        const [keys, resultIds] = onHistoryToolCoalesce.mock.calls[0];
+        expect(keys).toEqual(new Map([['c1', 'wait:x'], ['c2', 'wait:x']]));
+        expect(resultIds).toEqual(new Set(['c1']));
+        expect(onCustomEvent).not.toHaveBeenCalled();
+        expect(customMutation).toBeUndefined();
+        expect(eventMutation).toBeUndefined();
+        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
+
+        // Without history_reasoning the companion must not hold the snapshot
+        // back either: the run's next event flushes it as before.
+        onMessagesSnapshotEvent.mockClear();
+        await wrappedRef.onEvent({ event: snapshotEvent });
+        await wrappedRef.onMessagesSnapshotEvent({ event: snapshotEvent });
+        await wrappedRef.onEvent({ event: coalesceEvent });
+        await wrappedRef.onCustomEvent({ event: coalesceEvent });
+        expect(onMessagesSnapshotEvent).not.toHaveBeenCalled();
+        const finished = { type: 'RUN_FINISHED' };
+        await wrappedRef.onEvent({ event: finished });
+        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
+
+        resolveRun();
+        await runPromise;
+      } finally {
+        runAgentSpy.mockRestore();
+      }
+    });
+
     it('flushes buffered MESSAGES_SNAPSHOT after short timeout on an idle legacy open stream and still hydrates late history_reasoning', async () => {
       vi.useFakeTimers();
       let runAgentSpy: { mockRestore: () => void } | undefined;
@@ -836,9 +916,70 @@ describe('toAgUiMessages', () => {
       let runAgentSpy: { mockRestore: () => void } | undefined;
       try {
         const { HarnxHttpAgent } = await import('../ChatProvider');
+        const snapshotEvent = {
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'a1', role: 'assistant', content: 'Answer' }],
+        };
+
+        // 1. Timer flush rejects inside callback -> caught, logged, no unhandled rejection, and claims bounded recovery.
+        const agent1 = new HarnxHttpAgent({
+          url: '/url',
+          onStatus: vi.fn(),
+          onRunFailed: vi.fn(),
+          onUsage: vi.fn(),
+          onToolSummary: vi.fn(),
+          onSubAgentEvent: vi.fn(),
+          onRunTerminal: vi.fn(),
+        });
+        const wrappedRef1: any = {};
+        let resolveRun1!: () => void;
+        runAgentSpy = vi
+          .spyOn(Object.getPrototypeOf(Object.getPrototypeOf(agent1)), 'runAgent')
+          .mockImplementationOnce((_params: any, sub: any) => {
+            Object.assign(wrappedRef1, sub);
+            return new Promise<void>((resolve) => {
+              resolveRun1 = resolve;
+            });
+          })
+          .mockImplementationOnce(async (_params: any, sub: any) => {
+            await sub?.onRunStartedEvent?.({ event: { type: 'RUN_STARTED' } });
+            await sub?.onEvent?.({
+              event: {
+                type: 'CUSTOM',
+                name: 'history_snapshot_start',
+                value: { companions: ['session_compaction', 'history_runtime_notes'] },
+              },
+            });
+            await sub?.onEvent?.({ event: snapshotEvent });
+            await sub?.onEvent?.({
+              event: { type: 'CUSTOM', name: 'session_compaction', value: { compaction: null } },
+            });
+            await sub?.onEvent?.({
+              event: { type: 'CUSTOM', name: 'history_runtime_notes', value: {} },
+            });
+            await sub?.onRunFinishedEvent?.({ event: { type: 'RUN_FINISHED' } });
+          });
+
+        const onMessagesSnapshotEvent1 = vi
+          .fn()
+          .mockRejectedValueOnce(new Error('snapshot callback boom'))
+          .mockResolvedValue(undefined);
+        const runPromise1 = agent1.runAgent({}, { onMessagesSnapshotEvent: onMessagesSnapshotEvent1 });
+
+        await wrappedRef1.onEvent({ event: snapshotEvent });
+        await wrappedRef1.onMessagesSnapshotEvent({ event: snapshotEvent });
+        await vi.advanceTimersByTimeAsync(60);
+        expect(onMessagesSnapshotEvent1).toHaveBeenCalledTimes(1);
+        expect(consoleErrorSpy).toHaveBeenCalled();
+
+        resolveRun1();
+        await runPromise1;
+        runAgentSpy.mockRestore();
+
+        // 2. Pending snapshot flushed during onRunFailed throws -> run-failure reporting still runs.
         const onRunFailed = vi.fn();
         const onRunTerminal = vi.fn();
-        const agent = new HarnxHttpAgent({
+        const agent2 = new HarnxHttpAgent({
           url: '/url',
           onStatus: vi.fn(),
           onRunFailed,
@@ -847,46 +988,55 @@ describe('toAgUiMessages', () => {
           onSubAgentEvent: vi.fn(),
           onRunTerminal,
         });
-
-        const wrappedRef: any = {};
-        let resolveRun!: () => void;
-        runAgentSpy = vi.spyOn(Object.getPrototypeOf(Object.getPrototypeOf(agent)), 'runAgent').mockImplementation((_params: any, sub: any) => {
-          Object.assign(wrappedRef, sub);
-          return new Promise<void>((resolve) => {
-            resolveRun = resolve;
+        const wrappedRef2: any = {};
+        let resolveRun2!: () => void;
+        runAgentSpy = vi
+          .spyOn(Object.getPrototypeOf(Object.getPrototypeOf(agent2)), 'runAgent')
+          .mockImplementationOnce((_params: any, sub: any) => {
+            Object.assign(wrappedRef2, sub);
+            return new Promise<void>((resolve) => {
+              resolveRun2 = resolve;
+            });
+          })
+          .mockImplementationOnce(async (_params: any, sub: any) => {
+            await sub?.onRunStartedEvent?.({ event: { type: 'RUN_STARTED' } });
+            await sub?.onEvent?.({
+              event: {
+                type: 'CUSTOM',
+                name: 'history_snapshot_start',
+                value: { companions: ['session_compaction', 'history_runtime_notes'] },
+              },
+            });
+            await sub?.onEvent?.({ event: snapshotEvent });
+            await sub?.onEvent?.({
+              event: { type: 'CUSTOM', name: 'session_compaction', value: { compaction: null } },
+            });
+            await sub?.onEvent?.({
+              event: { type: 'CUSTOM', name: 'history_runtime_notes', value: {} },
+            });
+            await sub?.onRunFinishedEvent?.({ event: { type: 'RUN_FINISHED' } });
           });
-        });
 
         const downstreamRunFailed = vi.fn();
-        const onMessagesSnapshotEvent = vi.fn().mockRejectedValue(new Error('snapshot callback boom'));
-        const runPromise = agent.runAgent({}, {
-          onMessagesSnapshotEvent,
+        const onMessagesSnapshotEvent2 = vi
+          .fn()
+          .mockRejectedValueOnce(new Error('snapshot callback boom'))
+          .mockResolvedValue(undefined);
+        const runPromise2 = agent2.runAgent({}, {
+          onMessagesSnapshotEvent: onMessagesSnapshotEvent2,
           onRunFailed: downstreamRunFailed,
         });
 
-        const snapshotEvent = {
-          type: 'MESSAGES_SNAPSHOT',
-          messages: [{ id: 'a1', role: 'assistant', content: 'Answer' }],
-        };
-
-        // 1. Timer flush rejects inside callback -> caught, logged, no unhandled rejection.
-        await wrappedRef.onEvent({ event: snapshotEvent });
-        await wrappedRef.onMessagesSnapshotEvent({ event: snapshotEvent });
-        await vi.advanceTimersByTimeAsync(60);
-        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
-        expect(consoleErrorSpy).toHaveBeenCalled();
-
-        // 2. Pending snapshot flushed during onRunFailed throws -> run-failure reporting still runs.
-        await wrappedRef.onEvent({ event: snapshotEvent });
-        await wrappedRef.onMessagesSnapshotEvent({ event: snapshotEvent });
-        await wrappedRef.onRunFailed({ error: new Error('stream dropped') });
-        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(2);
+        await wrappedRef2.onEvent({ event: snapshotEvent });
+        await wrappedRef2.onMessagesSnapshotEvent({ event: snapshotEvent });
+        await wrappedRef2.onRunFailed({ error: new Error('stream dropped') });
+        expect(onMessagesSnapshotEvent2).toHaveBeenCalledTimes(1);
         expect(onRunTerminal).toHaveBeenCalledTimes(1);
         expect(onRunFailed).toHaveBeenCalledWith('stream dropped');
         expect(downstreamRunFailed).toHaveBeenCalledTimes(1);
 
-        resolveRun();
-        await runPromise;
+        resolveRun2();
+        await runPromise2;
       } finally {
         runAgentSpy?.mockRestore();
         consoleErrorSpy.mockRestore();

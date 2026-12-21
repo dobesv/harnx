@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-opus-5-5:xhigh
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reviewer
+max_compactions_without_input: 20
 compress_threshold: 800000
 use_tools:
 - bash_exec
@@ -29,7 +30,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Dependency change auditor — checks published artifacts, upstream API changes, vulnerabilities and supply-chain risks. Named after Laocoön, the Trojan priest who distrusted the wooden horse."
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

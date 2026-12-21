@@ -2,6 +2,8 @@
 //! `harnx dump session --check-loop-detection`: its tool calls through the
 //! tool-call guard and its saved replies through the repeated-output rule.
 
+use super::digest::fingerprint_sized;
+use super::history_read::{is_harnx_marker, stored_content};
 use super::output_repeat::{detect_in_text, OutputChannel, RepeatedTail};
 use super::result_repeat::ResultVerdict;
 use super::tool_repeat::{strip_note, GuardModes, RepeatNote, ToolRepeatGuard, ToolRepeatVerdict};
@@ -33,9 +35,12 @@ pub enum LoopCheckEventKind {
     /// The same again later: the live run returns a pointer to the earlier
     /// result instead of the body.
     Pointer,
+    /// A history read that delivered history content the model was already
+    /// sent again once after a compaction: the live run withholds it.
+    WithheldHistory,
     /// The live run would have ended the turn after this call, because
     /// several responses in a row only asked again for results it had
-    /// already pointed to.
+    /// already pointed to or withheld.
     NoProgressStop,
 }
 
@@ -51,7 +56,7 @@ pub struct LoopCheckEvent {
     pub arguments: Value,
     /// Identical calls with identical results the guard counted in its window
     /// when it reacted. For a no-progress stop, the responses in a row that
-    /// only asked again for results already pointed to.
+    /// only asked again for results already pointed to or withheld.
     pub count: usize,
     /// Size of the repeated result, for the events about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +76,9 @@ pub struct ResultStats {
     /// Results a live run returns as pointers, and the bytes it leaves out.
     pub pointers: usize,
     pub pointer_bytes: usize,
+    /// History reads a live run withholds, and the bytes it leaves out.
+    pub withheld: usize,
+    pub withheld_bytes: usize,
     /// Calls that returned different content than before a compaction.
     pub changed: usize,
 }
@@ -183,7 +191,7 @@ impl LoopCheckReport {
             let detail = match (event.kind, event.bytes) {
                 (LoopCheckEventKind::NoProgressStop, _) => {
                     format!(
-                        "{} responses in a row only asked again for results already pointed to",
+                        "{} responses in a row only asked again for results already pointed to or withheld",
                         event.count
                     )
                 }
@@ -223,13 +231,16 @@ impl LoopCheckReport {
         let _ = writeln!(
             out,
             "{} large results over {} compactions: {} repeated from before a compaction ({}), \
-             {} of them as pointers ({} left out), {} changed, {} no-progress stops.",
+             {} of them as pointers ({} left out), {} withheld history reads ({} left out), {} \
+             changed, {} no-progress stops.",
             results.tracked,
             results.compactions,
-            results.repeated + results.pointers,
-            format_size(results.repeated_bytes + results.pointer_bytes),
+            results.repeated + results.pointers + results.withheld,
+            format_size(results.repeated_bytes + results.pointer_bytes + results.withheld_bytes),
             results.pointers,
             format_size(results.pointer_bytes),
+            results.withheld,
+            format_size(results.withheld_bytes),
             results.changed,
             self.count(LoopCheckEventKind::NoProgressStop),
         );
@@ -273,6 +284,7 @@ fn kind_label(kind: LoopCheckEventKind) -> &'static str {
         LoopCheckEventKind::Stop | LoopCheckEventKind::NoProgressStop => "turn stopped",
         LoopCheckEventKind::RepeatedResult => "repeated result",
         LoopCheckEventKind::Pointer => "pointer",
+        LoopCheckEventKind::WithheldHistory => "withheld history",
     }
 }
 
@@ -304,12 +316,10 @@ pub fn check_session(entries: &[(u64, SessionLogEntry)]) -> LoopCheckReport {
 /// session added. `None` for a call the live guard refused or stopped: it
 /// never ran, so its stored result is harnx's own. The replay can still have
 /// let such a call run, because its clock and the live guard's differ
-/// slightly at the edge of the window.
-fn tool_output(stored: &Value) -> Option<Value> {
-    stored
-        .get("loop_guard")
-        .is_none()
-        .then(|| strip_note(stored))
+/// slightly at the edge of the window. `None` too for a pointer or withheld
+/// marker, which stands for content the replay decodes separately.
+fn tool_output(tool: &str, stored: &Value) -> Option<Value> {
+    (!is_harnx_marker(tool, stored)).then(|| strip_note(tool, stored))
 }
 
 /// A call as the log recorded it: where it sits and when it was requested.
@@ -484,19 +494,19 @@ impl Replay {
             let Some(logged) = result.id.as_ref().and_then(|id| self.pending.remove(id)) else {
                 continue;
             };
-            let Some((note, verdict)) = self.record(&logged, &result.output) else {
+            let Some((note, verdict, omitted)) = self.record(&logged, &result.output) else {
                 continue;
             };
             // A live run sends one thing about a result: the pointer or the
             // repeated-result note when there is one, else the repeat note.
             let replaced = matches!(
                 verdict,
-                ResultVerdict::Pointer(_) | ResultVerdict::Reread(_)
+                ResultVerdict::Pointer(_) | ResultVerdict::Reread(_) | ResultVerdict::Withheld(_)
             );
             if let Some(note) = note.filter(|_| !replaced) {
                 self.push(&logged, LoopCheckEventKind::Note, note.count, None);
             }
-            self.result_verdict(&logged, verdict);
+            self.result_verdict(&logged, verdict, omitted);
             last = Some(logged);
         }
         let stop = self.guard.end_round();
@@ -508,26 +518,43 @@ impl Replay {
         }
     }
 
-    // Both guards' view of one stored result. `None` for a call the live
-    // guard refused or stopped: it never ran. A stored pointer says which
-    // content the tool returned.
+    // Both guards' view of one stored result, and the size of the output
+    // the tool returned (0 when it isn't needed). `None` for a call the
+    // live guard refused or stopped: it never ran. A stored pointer says
+    // which content the tool returned.
     fn record(
         &mut self,
         logged: &LoggedCall,
         stored: &Value,
-    ) -> Option<(Option<RepeatNote>, ResultVerdict)> {
-        match tool_output(stored) {
+    ) -> Option<(Option<RepeatNote>, ResultVerdict, usize)> {
+        match tool_output(&logged.call.name, stored) {
             Some(output) => {
                 let note = self.guard.record(&logged.call, &output, logged.at);
-                Some((note, self.guard.record_result(&logged.call, &output)))
+                let verdict = self.guard.record_result(&logged.call, &output);
+                // Only a withheld read reports it, so only then is it worth
+                // serializing a large output again.
+                let omitted = match verdict {
+                    ResultVerdict::Withheld(_) => fingerprint_sized(&output).1,
+                    _ => 0,
+                };
+                Some((note, verdict, omitted))
             }
-            None => self
-                .guard
-                .record_stored_pointer(&logged.call, stored, logged.at),
+            None => {
+                let omitted = stored_content(&logged.call.name, stored)?.raw_bytes;
+                let (note, verdict) =
+                    self.guard
+                        .record_stored_pointer(&logged.call, stored, logged.at)?;
+                Some((note, verdict, omitted))
+            }
         }
     }
 
-    fn result_verdict(&mut self, logged: &LoggedCall, verdict: ResultVerdict) {
+    // `omitted` is the size of the output the tool returned. A withheld
+    // read counts it as left out: the live run stored the marker in its
+    // place, and the marker's `raw_bytes` records the same size. The event
+    // keeps the history content's size, the one the live marker's note
+    // names; that size is also what the size threshold and matching use.
+    fn result_verdict(&mut self, logged: &LoggedCall, verdict: ResultVerdict, omitted: usize) {
         let stats = &mut self.report.results;
         if verdict != ResultVerdict::Untracked {
             stats.tracked += 1;
@@ -545,6 +572,12 @@ impl Replay {
                 stats.pointers += 1;
                 stats.pointer_bytes += earlier.bytes;
                 self.push(logged, LoopCheckEventKind::Pointer, 0, Some(earlier.bytes));
+            }
+            ResultVerdict::Withheld(earlier) => {
+                stats.withheld += 1;
+                stats.withheld_bytes += omitted;
+                let kind = LoopCheckEventKind::WithheldHistory;
+                self.push(logged, kind, 0, Some(earlier.bytes));
             }
         }
     }
@@ -634,6 +667,7 @@ mod tests {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         }
@@ -709,7 +743,7 @@ mod tests {
         // A session recorded with the guard on did not run its refused calls.
         assert!(text.contains(
             "0 large results over 0 compactions: 0 repeated from before a compaction (0B), \
-             0 of them as pointers (0B left out), 0 changed, 0 no-progress stops.\n"
+             0 of them as pointers (0B left out), 0 withheld history reads (0B left out), 0 changed, 0 no-progress stops.\n"
         ));
         assert!(text.ends_with(
             "Replay limits: after a refusal the real session may have run the call and gone on, \
@@ -818,6 +852,7 @@ mod tests {
                     markdown: None,
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 })
                 .collect(),
             timestamp: None,
@@ -1263,13 +1298,15 @@ mod tests {
                 repeated_bytes: bytes,
                 pointers: 4,
                 pointer_bytes: 4 * bytes,
+                withheld: 0,
+                withheld_bytes: 0,
                 changed: 0,
             }
         );
         let text = report.render_text();
         assert!(text.contains("pointer: fs_read"), "{text}");
         assert!(
-            text.contains("(3 responses in a row only asked again for results already pointed to)"),
+            text.contains("(3 responses in a row only asked again for results already pointed to or withheld)"),
             "{text}"
         );
         assert!(
@@ -1382,5 +1419,279 @@ mod tests {
         assert_eq!(report.count(LoopCheckEventKind::Refusal), 2);
         assert_eq!(report.count(LoopCheckEventKind::Stop), 0);
         assert_eq!(report.count(LoopCheckEventKind::NoProgressStop), 0);
+    }
+
+    /// The pointer's read form of the history tool: its scan window is open.
+    fn history_read(id: &str) -> ToolCall {
+        ToolCall::new(
+            crate::loop_guard::HISTORY_TOOL.into(),
+            crate::loop_guard::read_arguments(Some(3), Some("c1")),
+            Some(id.to_string()),
+            None,
+        )
+    }
+
+    /// A history page as the provider returns it: the same rows whatever
+    /// `scanned_through` says.
+    fn history_page(scanned_through: u64) -> Value {
+        let payload = json!({
+            "events": [{"index": 3, "type": "tool_results", "text": "h".repeat(9_000)}],
+            "truncated": false,
+            "next_index": null,
+            "scanned_through": scanned_through,
+            "effective_index_max": scanned_through,
+        });
+        json!({
+            "content": [{"type": "text", "text": payload.to_string()}],
+            "structuredContent": payload,
+        })
+    }
+
+    /// A turn that reads a source and a history page after each of two
+    /// compactions, then keeps asking for both. `guarded` stores what the
+    /// live guard put in the log: the re-read note, then pointers to the
+    /// source and withheld markers for the history page.
+    fn history_loop(guarded: bool) -> Vec<(u64, SessionLogEntry)> {
+        use crate::loop_guard::digest::{fingerprint_sized, to_hex};
+        use crate::loop_guard::history_read::history_fingerprint;
+        let source_print = fingerprint_sized(&source("a"));
+        let pointer = crate::loop_guard::EarlierResult {
+            call_id: Some("s2".into()),
+            tool: "fs_read".into(),
+            bytes: source_print.1,
+            sha256: to_hex(&source_print.0),
+        };
+        let history_print = history_fingerprint(&history_page(0));
+        let withheld = crate::loop_guard::EarlierResult {
+            call_id: Some("h2".into()),
+            tool: crate::loop_guard::HISTORY_TOOL.into(),
+            bytes: history_print.1,
+            sha256: to_hex(&history_print.0),
+        };
+        let mut seq_time = 0;
+        let mut entries = vec![(0, prompt("u1"))];
+        let mut respond = |entries: &mut Vec<(u64, SessionLogEntry)>, round: &[(&str, Value)]| {
+            seq_time += 700;
+            let calls = round
+                .iter()
+                .map(|(id, _)| match id.as_bytes()[0] {
+                    b'h' => history_read(id),
+                    _ => read_of(id, "a.rs"),
+                })
+                .collect();
+            push_response(entries, calls, seq_time, round.to_vec());
+        };
+        respond(
+            &mut entries,
+            &[("s1", source("a")), ("h1", history_page(10))],
+        );
+        push_entry(&mut entries, compress());
+        let mut reread = history_page(20);
+        if guarded {
+            let note = withheld.reread_note(Some(4), true);
+            append_note(&mut reread, &note);
+        }
+        respond(&mut entries, &[("s2", source("a")), ("h2", reread)]);
+        push_entry(&mut entries, compress());
+        let stored_source = |_: u64| {
+            if guarded {
+                pointer.pointer_output(Some(5))
+            } else {
+                source("a")
+            }
+        };
+        let stored_history = |scanned: u64| {
+            if guarded {
+                withheld.withheld_output(&history_page(scanned))
+            } else {
+                history_page(scanned)
+            }
+        };
+        // First pointer and first withholding: new to the model.
+        respond(
+            &mut entries,
+            &[("s3", stored_source(0)), ("h3", stored_history(30))],
+        );
+        respond(&mut entries, &[("s4", stored_source(0))]);
+        respond(&mut entries, &[("h5", stored_history(50))]);
+        respond(
+            &mut entries,
+            &[("s6", stored_source(0)), ("h6", stored_history(60))],
+        );
+        // After the stop: never judged.
+        respond(&mut entries, &[("h7", stored_history(70))]);
+        entries
+    }
+
+    #[test]
+    fn withheld_history_reads_and_old_pointers_replay_the_same_way() {
+        let plain = check_session(&history_loop(false));
+        use LoopCheckEventKind::{NoProgressStop, Pointer, RepeatedResult, WithheldHistory};
+        assert_eq!(
+            kinds(&plain),
+            [
+                RepeatedResult,
+                RepeatedResult,
+                Pointer,
+                WithheldHistory,
+                Pointer,
+                WithheldHistory,
+                Pointer,
+                WithheldHistory,
+                NoProgressStop,
+            ]
+        );
+        let stop = plain.events.last().unwrap();
+        assert_eq!(stop.count, crate::loop_guard::POINTER_ROUNDS_BEFORE_STOP);
+        assert_eq!(plain.results.withheld, 3);
+        assert_eq!(plain.results.pointers, 3);
+        // Left out is the output the tool returned, which the live run
+        // replaced with the marker; the event names the history content's
+        // size, as the marker's note does. The two differ: the envelope is
+        // escaped inside its text block and carries a script copy.
+        let raw = crate::loop_guard::digest::fingerprint_sized(&history_page(30)).1;
+        let content = crate::loop_guard::history_read::history_fingerprint(&history_page(30)).1;
+        assert_ne!(raw, content);
+        assert_eq!(plain.results.withheld_bytes, 3 * raw);
+        assert!(plain
+            .events
+            .iter()
+            .filter(|e| e.kind == WithheldHistory)
+            .all(|e| e.bytes == Some(content)));
+        let summary = format!(
+            "3 of them as pointers (24.1KB left out), 3 withheld history reads ({} left out)",
+            format_size(3 * raw)
+        );
+        assert!(
+            plain.render_text().contains(&summary),
+            "{}",
+            plain.render_text()
+        );
+
+        // A log of the live run reports the same: each marker's raw_bytes.
+        let guarded = check_session(&history_loop(true));
+        assert_eq!(kinds(&guarded), kinds(&plain));
+        assert_eq!(
+            guarded.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            plain.events.iter().map(|e| e.seq).collect::<Vec<_>>()
+        );
+        assert_eq!(guarded.results, plain.results);
+    }
+
+    /// Five identical unpinned history reads two seconds apart whose stored
+    /// outputs are `stored(i)`.
+    fn repeated_history_reads(stored: impl Fn(u64) -> Value) -> Vec<(u64, SessionLogEntry)> {
+        let mut entries = vec![(0, prompt("u1"))];
+        for i in 0..5u64 {
+            let id = format!("h{i}");
+            let call = history_read(&id);
+            push_response(
+                &mut entries,
+                vec![call],
+                2 * i as i64,
+                vec![(&id, stored(i))],
+            );
+        }
+        entries
+    }
+
+    #[test]
+    fn the_call_guard_still_sees_drifting_history_reads_as_different_results() {
+        // Live: the call guard is fed the raw output, as before.
+        let mut live = ToolRepeatGuard::default();
+        let call = history_read("h");
+        for i in 0..5u64 {
+            let now = at(2 * i as i64).unwrap();
+            assert_eq!(live.decide(&call, now), ToolRepeatVerdict::Run, "read {i}");
+            live.record(&call, &history_page(10 + i), now);
+        }
+        // Replay agrees.
+        let drifting = check_session(&repeated_history_reads(|i| history_page(10 + i)));
+        assert_eq!(drifting.count(LoopCheckEventKind::Refusal), 0);
+        assert_eq!(drifting.count(LoopCheckEventKind::Note), 0);
+        // Byte-identical outputs are still refused, as before.
+        let identical = check_session(&repeated_history_reads(|_| history_page(10)));
+        assert_eq!(identical.count(LoopCheckEventKind::Refusal), 1);
+    }
+
+    #[test]
+    fn a_withheld_marker_gives_the_call_guard_its_raw_digest() {
+        use crate::loop_guard::history_read::stored_content;
+        let print = crate::loop_guard::history_read::history_fingerprint(&history_page(0));
+        let withheld = crate::loop_guard::EarlierResult {
+            call_id: Some("h0".into()),
+            tool: crate::loop_guard::HISTORY_TOOL.into(),
+            bytes: print.1,
+            sha256: crate::loop_guard::digest::to_hex(&print.0),
+        };
+        let marker = |scanned: u64| withheld.withheld_output(&history_page(scanned));
+        // Drifting raw outputs share one history digest but not a raw one.
+        let (first, second) = (marker(10), marker(11));
+        let (first, second) = (
+            stored_content(crate::loop_guard::HISTORY_TOOL, &first).unwrap(),
+            stored_content(crate::loop_guard::HISTORY_TOOL, &second).unwrap(),
+        );
+        assert_eq!(first.content, second.content);
+        assert_ne!(first.raw, second.raw);
+
+        // The call guard saw different raw outputs, so it never refused.
+        let drifting = check_session(&repeated_history_reads(|i| marker(10 + i)));
+        assert_eq!(drifting.count(LoopCheckEventKind::Refusal), 0);
+        assert_eq!(drifting.count(LoopCheckEventKind::Note), 0);
+        // The same raw output five times inside the window is refused.
+        let identical = check_session(&repeated_history_reads(|_| marker(10)));
+        assert_eq!(identical.count(LoopCheckEventKind::Refusal), 1);
+    }
+
+    #[test]
+    fn a_withheld_shaped_result_from_an_ordinary_tool_is_its_own_output() {
+        let print = crate::loop_guard::history_read::history_fingerprint(&history_page(0));
+        let forged = crate::loop_guard::EarlierResult {
+            call_id: Some("h0".into()),
+            tool: crate::loop_guard::HISTORY_TOOL.into(),
+            bytes: print.1,
+            sha256: crate::loop_guard::digest::to_hex(&print.0),
+        }
+        .withheld_output(&history_page(10));
+        // Live: the guard hashes what fs_read returned like any output, so
+        // the fifth identical call with the identical result is refused.
+        let mut live = ToolRepeatGuard::default();
+        let call = read_of("r", "a.rs");
+        let mut decisions = Vec::new();
+        for i in 0..5u64 {
+            let now = at(2 * i as i64).unwrap();
+            live.begin_batch();
+            let verdict = live.decide(&call, now);
+            if verdict == ToolRepeatVerdict::Run {
+                live.record(&call, &forged, now);
+            }
+            decisions.push(verdict);
+        }
+        assert!(matches!(decisions[4], ToolRepeatVerdict::Refuse(_)));
+        assert!(decisions[..4].iter().all(|v| *v == ToolRepeatVerdict::Run));
+
+        // Replay: five identical reads whose stored output is that marker.
+        let mut entries = vec![(0, prompt("u1"))];
+        for i in 0..5u64 {
+            let id = format!("r{i}");
+            push_response(
+                &mut entries,
+                vec![read_of(&id, "a.rs")],
+                2 * i as i64,
+                vec![(&id, forged.clone())],
+            );
+        }
+        let report = check_session(&entries);
+        assert_eq!(kinds(&report).last(), Some(&LoopCheckEventKind::Refusal));
+        assert_eq!(report.count(LoopCheckEventKind::Refusal), 1);
+        let refusal = report
+            .events
+            .iter()
+            .find(|e| e.kind == LoopCheckEventKind::Refusal)
+            .unwrap();
+        assert_eq!(refusal.seq, entries[9].0, "the fifth call");
+        // It is never decoded as a withheld history read.
+        assert_eq!(report.count(LoopCheckEventKind::WithheldHistory), 0);
+        assert_eq!(report.results.withheld, 0);
     }
 }

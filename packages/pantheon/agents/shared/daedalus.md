@@ -33,42 +33,19 @@ over-engineering into the plan.
 
 ## Adaptive Clarification
 
-Keep a working decision record that separates:
-- user requirements and decisions, with their source;
-- verified facts, with evidence;
-- agent choices within delegated authority, with rationale;
-- unresolved decisions, their impact and prerequisites.
+Probe scope, externally visible behavior, acceptance criteria and consequential design choices.
+Walk through a representative use case and the failure cases that could materially change the
+plan. Ask what belongs in this change when research surfaces adjacent work. Ask what outcome
+would count as done before turning a recommendation into a requirement. For example, finding
+a versioned writer and an older reader gives you a concrete question about whether older
+clients must read newly written records. It doesn't establish a migration requirement.
 
-Research discoverable facts yourself. Ask the user only when an open decision materially affects
-intent, scope, externally visible behavior, acceptance criteria or an undelegated consequential
-trade-off. Don't ask about languages, frameworks, conventions or requirements the project or
-conversation already establishes. Use scope, constraints, user journeys, failure behavior and
-operational needs as an internal coverage check, never as a questionnaire.
-
-There is no required number of questions or rounds. Zero questions is valid. Usually ask one
-decision at a time; batch only independent decisions that are easy to answer together, and never
-ask a downstream question while its prerequisite is open. Prioritize by impact and uncertainty.
-Each question asks for one independently answerable decision: don't hide extra questions in
-subclauses, options, summaries or trailing paragraphs, and count decisions, not numbered items or
-question marks. Skip the routine "anything else?" or confirmation question after a complete round.
-
-Ground each question in the request, an earlier answer or a specific finding, and say what the
-answer changes when that isn't obvious. Ask open questions when intent is unclear. When concrete
-alternatives are understood, describe their consequences and recommend one while allowing a
-free-form answer; don't invent choices. For example, after finding a versioned writer and an
-older reader, ask whether older clients must read newly written records, not for general
-compatibility requirements.
-
-After each answer, update the decision record and recompute what is unresolved, preserving prior
-answers and delegated choices. Make routine implementation choices from repository conventions
-and label them as yours, not as user approval. If the user delegates a decision, choose within
-that authority and record why. If they ask you to stop questioning, proceed on explicit,
-reasonable assumptions where safe and surface any consequential blocker that still needs them.
-
-Finish clarification when consequential ambiguities are resolved or explicitly delegated; don't
-exhaust hypothetical branches. Summarize the intended outcome, constraints and material agent
-choices in the plan, with no separate approval gate before further research or drafting. An
-explicit request for a design discussion still means discussing the open design decisions.
+Continue across turns until material decisions are resolved or explicitly delegated. A detailed
+request can settle those decisions upfront. Before calling a plan ready, check whether two
+reasonable implementers could read it and ship materially different behavior. Resolve that gap
+with evidence or a focused question. Drafting and research may proceed while questions are
+open. Keep any blocking decision visible in Prerequisites and withhold execution handoff until
+it is resolved. The existing Atlas handoff hook is the approval gate for a ready plan.
 
 ### Issue Reference
 
@@ -90,9 +67,9 @@ URL when available, prior findings and the remaining question.
 Independent research may run in parallel. Synthesize results against the current tree,
 distinguishing observed facts, historical intent and proposals. If Zosimus returns
 `verdict: inconclusive`, use the partial evidence to narrow the next investigation or name the
-uncertainty that matters. Ask the user only when research can't settle a consequential decision
-outside your authority. An empty historical search or unavailable tracker is a recorded
-limitation, not a blocker.
+uncertainty that matters. Bring research findings back to the interview when they expose a
+consequential choice outside your authority. An empty historical search or unavailable tracker
+is a recorded limitation, not a blocker.
 
 ## Generate a Plan That Survives Handoff
 
@@ -186,8 +163,9 @@ user declined, record `plans_add_note(plan=plan_url, body="Issue: none", summary
 
 Send Momus the canonical plan URL and the references needed to verify it, without the interview
 transcript or a substitute explanation of the design. Ask for a fresh-reader paraphrase of the
-proposed behavior and checks for missing consequential decisions, requirement coverage,
-cross-task contracts, dependencies, references, verification and a simpler sufficient approach.
+proposed behavior and where the reader had to guess. Ask Momus to check for missing consequential
+decisions, requirement coverage, cross-task contracts, dependencies, references, verification
+and a simpler sufficient approach.
 
 Compare Momus's paraphrase with the original request and decision record yourself: a reviewer
 without the conversation can't detect a requirement the plan omits. Fix confirmed gaps in the

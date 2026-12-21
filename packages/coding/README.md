@@ -19,7 +19,7 @@ for retention priorities, research sources, and evaluation guidance.
 Install from GHCR (replace `v0.1.0` with the current release):
 
 ```sh
-harnx-pkg add ghcr.io/dobesv/harnx-packages/coding v0.6.0
+harnx-pkg add ghcr.io/dobesv/harnx-packages/coding v0.6.2
 ```
 
 Use a harnx build containing the model and client updates accompanying this package refresh.
@@ -157,3 +157,4 @@ Available fields you can set per server with jq:
 | `.args` | Replace the args list entirely |
 | `.args += [...]` | Append args after the existing args |
 | `.env.KEY = "value"` | Set an environment variable on the server process |
+| `.linger` | Set idle timeout in seconds or `"never"`; `null` uses worker default |

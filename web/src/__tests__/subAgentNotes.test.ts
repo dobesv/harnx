@@ -113,6 +113,125 @@ function snapshotEvent() {
 }
 
 describe('reduceSubAgentNotes', () => {
+  describe('repeated waits on one invocation', () => {
+    const callStart = (toolCallId: string, parentMessageId: string) => ({
+      type: 'TOOL_CALL_START',
+      toolCallId,
+      parentMessageId,
+    });
+    const waitProgress = (toolCallId: string, status: 'running' | 'done') => ({
+      type: 'CUSTOM',
+      name: 'sub_agent_progress',
+      value: {
+        invocation_id: 'inv-wait',
+        tool_call_id: toolCallId,
+        agent: 'researcher',
+        session_id: 'child-wait',
+        status,
+        elapsed_ms: 1_000,
+        usage: { input_tokens: 1, output_tokens: 1, cached_tokens: 0 },
+        tool_call_count: 1,
+      },
+    });
+    const waitResult = (toolCallId: string) => ({
+      type: 'TOOL_CALL_RESULT',
+      toolCallId,
+      content: JSON.stringify({ sub_agent: { agent: 'researcher', session_id: 'child-wait' } }),
+    });
+
+    it('moves a terminal note to a later wait in the same message', () => {
+      const state = apply(
+        callStart('w1', 'assistant-1'),
+        waitProgress('w1', 'running'),
+        waitProgress('w1', 'done'),
+        waitResult('w1'),
+        callStart('w2', 'assistant-1'),
+        waitProgress('w2', 'done'),
+        waitResult('w2'),
+      );
+
+      expect(state.notes).toEqual([expect.objectContaining({
+        invocationId: 'inv-wait',
+        toolCallId: 'w2',
+        parentMessageId: 'assistant-1',
+        status: 'done',
+      })]);
+    });
+
+    it('moves the note and its parent message to a later wait in another message', () => {
+      const state = apply(
+        callStart('w1', 'assistant-1'),
+        waitProgress('w1', 'running'),
+        callStart('w2', 'assistant-2'),
+        waitProgress('w2', 'running'),
+      );
+
+      expect(state.notes).toEqual([expect.objectContaining({
+        toolCallId: 'w2',
+        parentMessageId: 'assistant-2',
+        status: 'running',
+      })]);
+    });
+
+    it('moves to the later wait’s own message when another call started since', () => {
+      const state = apply(
+        callStart('w1', 'assistant-1'),
+        waitProgress('w1', 'running'),
+        callStart('w2', 'assistant-2'),
+        callStart('other', 'assistant-3'),
+        waitProgress('w2', 'running'),
+      );
+
+      expect(state.notes).toEqual([expect.objectContaining({
+        toolCallId: 'w2',
+        parentMessageId: 'assistant-2',
+      })]);
+    });
+
+    it('keeps a restored note on the later wait when the earlier wait reports late', () => {
+      const waitOutput = (toolCallId: string) => JSON.stringify({
+        sub_agent: { agent: 'researcher', session_id: 'child-wait' },
+        sub_agent_progress: waitProgress(toolCallId, 'running').value,
+      });
+      const state = apply(
+        {
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'assistant-1', role: 'assistant', toolCalls: [{ id: 'w1' }] },
+            { role: 'tool', toolCallId: 'w1', content: waitOutput('w1') },
+            { id: 'assistant-2', role: 'assistant', toolCalls: [{ id: 'w2' }] },
+            { role: 'tool', toolCallId: 'w2', content: waitOutput('w2') },
+          ],
+        },
+        waitProgress('w1', 'done'),
+      );
+
+      const latest = state.notes[state.notes.length - 1];
+      expect(latest).toMatchObject({
+        id: 'snapshot:assistant-2:w2',
+        toolCallId: 'w2',
+        parentMessageId: 'assistant-2',
+      });
+      expect(state.notes.map((note) => note.toolCallId)).toEqual(['w1', 'w2']);
+    });
+
+    it('keeps the later owner when an earlier wait reports late', () => {
+      const state = apply(
+        callStart('w1', 'assistant-1'),
+        waitProgress('w1', 'running'),
+        callStart('w2', 'assistant-2'),
+        waitProgress('w2', 'running'),
+        waitProgress('w1', 'done'),
+      );
+
+      expect(state.notes).toEqual([expect.objectContaining({
+        toolCallId: 'w2',
+        parentMessageId: 'assistant-2',
+        status: 'done',
+      })]);
+    });
+  });
+
   it('adds running children and ignores malformed identities or progress without a tool parent', () => {
     const state = apply(
       started('researcher', 'orphan'),

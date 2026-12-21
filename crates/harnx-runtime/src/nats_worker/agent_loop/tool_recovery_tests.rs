@@ -26,6 +26,128 @@ async fn orphan_tool_context_preserves_lazy_handoff_preparation() {
     ));
 }
 
+#[derive(Default)]
+struct SelectiveRerunProvider {
+    dispatched: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for SelectiveRerunProvider {
+    fn name(&self) -> &str {
+        "selective-rerun"
+    }
+    fn has_tool(&self, name: &str) -> bool {
+        matches!(name, "allowed_read" | "unselected_read")
+    }
+    async fn call_tool(
+        &self,
+        name: &str,
+        _: serde_json::Value,
+        _: &AbortSignal,
+    ) -> Result<ToolProviderOutput, ToolError> {
+        self.dispatched.lock().unwrap().push(name.to_string());
+        Ok(ToolProviderOutput::new(json!({"ok": name})))
+    }
+}
+
+#[tokio::test]
+async fn orphan_tool_context_denies_unselected_safe_reruns() -> Result<()> {
+    let mut allowed_decl: harnx_core::tool::ToolDeclaration = serde_json::from_value(json!({
+        "name": "allowed_read", "description": "", "parameters": {"type": "object", "properties": {}}
+    }))?;
+    allowed_decl.idempotent_hint = Some(true);
+    let mut unselected_decl: harnx_core::tool::ToolDeclaration = serde_json::from_value(json!({
+        "name": "unselected_read", "description": "", "parameters": {"type": "object", "properties": {}}
+    }))?;
+    unselected_decl.idempotent_hint = Some(true);
+
+    let mut agent = harnx_core::agent_config::AgentConfig::from_prompt("Orphan repair");
+    agent.set_use_tools(Some(vec!["allowed_read".into()]));
+    let config: GlobalConfig = Arc::new(crate::config::ConfigLock::new(crate::config::Config {
+        tools: harnx_core::tool::Tools::init_from_mcp(Some(vec![allowed_decl, unselected_decl])),
+        agent: Some(crate::config::agent::Agent::new(agent)),
+        ..crate::config::Config::default()
+    }));
+    let repair = build_tool_repair_context(&config);
+    assert_eq!(repair.agent_use_tools.as_deref(), Some("allowed_read"));
+    assert!(repair.decl_map.contains_key("allowed_read"));
+    assert!(repair.decl_map.contains_key("unselected_read"));
+    // The repair selectors, not the wider current config, own this rerun.
+    // Omitting agent_use_tools at the orphan-builder seam must fail this test.
+    config
+        .write()
+        .agent
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec!["*".into()]));
+
+    let (_server, log) = recovery_fixture().await?;
+    let scope = harnx_core::instance::ServerScope::new();
+    let abort = crate::utils::create_abort_signal();
+    let mut eval = build_orphan_tool_eval_context(&config, &scope, &repair, None).await;
+    assert!(eval.allowed_tool_names.contains("allowed_read"));
+    assert!(!eval.allowed_tool_names.contains("unselected_read"));
+    assert!(eval
+        .render
+        .as_ref()
+        .is_some_and(|render| render.decl_map.contains_key("unselected_read")));
+
+    let provider = Arc::new(SelectiveRerunProvider::default());
+    eval.providers.push(provider.clone());
+
+    let calls = vec![
+        ToolCall::new(
+            "unselected_read".into(),
+            json!({}),
+            Some("u-1".into()),
+            None,
+        ),
+        ToolCall::new("allowed_read".into(), json!({}), Some("a-2".into()), None),
+    ];
+    let seq = log
+        .append_event_async(&SessionLogEntry::ToolCalls {
+            text: String::new(),
+            thought: None,
+            calls: calls.clone(),
+            timestamp: None,
+            fence_token: Some(1),
+        })
+        .await?;
+    let orphan = PendingToolCalls {
+        seq,
+        text: String::new(),
+        thought: None,
+        calls,
+        timestamp: None,
+    };
+    let args = RepairOrphanToolCallsArgs {
+        prepare_handoff_fn: None,
+        config: config.clone(),
+        instance_id: &scope,
+        fence_token: None,
+        worker_id: None,
+        session_id: "parent",
+        abort_signal: &abort,
+        lease: None,
+    };
+
+    let results = repair_single_orphan(&orphan, &args, &repair, &mut eval).await?;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].name, "unselected_read");
+    assert_eq!(results[0].output["is_error"], true);
+    assert!(results[0].output["error"]
+        .as_str()
+        .is_some_and(|err| err.contains("not allowed")));
+    assert_eq!(results[1].name, "allowed_read");
+    assert_eq!(results[1].output, json!({"ok": "allowed_read"}));
+    assert_eq!(
+        *provider.dispatched.lock().unwrap(),
+        vec!["allowed_read".to_string()]
+    );
+    Ok(())
+}
+
 struct MixedRecovery;
 
 #[async_trait::async_trait]
@@ -64,7 +186,7 @@ fn mixed_context(scope: harnx_core::instance::ServerScope) -> crate::tool::ToolE
         tool_round: None,
         render: None,
         providers: vec![Arc::new(MixedRecovery)],
-        allowed_tool_names: Default::default(),
+        allowed_tool_names: ["rerun".to_string()].into_iter().collect(),
         current_agent_package: None,
         handoff_targets: Default::default(),
         emit_tool_call_fn: Arc::new(|_, _| {}),
@@ -78,49 +200,13 @@ fn mixed_context(scope: harnx_core::instance::ServerScope) -> crate::tool::ToolE
 
 #[tokio::test]
 async fn mixed_recovery_preserves_original_positions_including_anonymous_calls() -> Result<()> {
-    let scope = harnx_core::instance::ServerScope::new();
-    let config = Arc::new(crate::config::ConfigLock::new(
-        crate::config::Config::default(),
-    ));
-    let mut repair = build_tool_repair_context(&config);
-    let mut declaration: harnx_core::tool::ToolDeclaration = serde_json::from_value(json!({
-        "name": "rerun", "description": "", "parameters": {"type": "object", "properties": {}}
-    }))?;
-    declaration.idempotent_hint = Some(true);
-    repair.decl_map.insert("rerun".into(), declaration);
-    let abort = crate::utils::create_abort_signal();
-    let (_server, log) = recovery_fixture().await?;
-    let args = RepairOrphanToolCallsArgs {
-        prepare_handoff_fn: None,
-        config,
-        instance_id: &scope,
-        fence_token: None,
-        worker_id: None,
-        session_id: "parent",
-        abort_signal: &abort,
-        lease: None,
-    };
+    let f = RerunFixture::new(None).await?;
     let calls = ["saved", "rerun", "unknown", "saved", "rerun"]
         .map(|name| ToolCall::new(name.into(), json!({}), None, None))
         .to_vec();
-    let seq = log
-        .append_event_async(&SessionLogEntry::ToolCalls {
-            text: String::new(),
-            thought: None,
-            calls: calls.clone(),
-            timestamp: None,
-            fence_token: Some(1),
-        })
-        .await?;
-    let orphan = PendingToolCalls {
-        seq,
-        text: String::new(),
-        thought: None,
-        calls,
-        timestamp: None,
-    };
-    let mut eval = mixed_context(scope.clone());
-    let results = repair_single_orphan(&orphan, &args, &repair, &mut eval).await?;
+    let orphan = f.orphan(calls).await?;
+    let mut eval = mixed_context(f.scope.clone());
+    let results = repair_single_orphan(&orphan, &f.args(), &f.repair, &mut eval).await?;
     assert_eq!(
         results
             .iter()
@@ -134,6 +220,30 @@ async fn mixed_recovery_preserves_original_positions_including_anonymous_calls()
         .as_str()
         .unwrap()
         .contains("interrupted"));
+    Ok(())
+}
+
+/// A rerun starts the call afresh, so it emits a keyed Started; the repaired
+/// row must store that key or the run splits once the session reloads.
+#[tokio::test]
+async fn rerun_results_keep_the_key_their_started_event_carried() -> Result<()> {
+    let rule = harnx_core::tool::CoalesceRule::new(Vec::<String>::new());
+    let f = RerunFixture::new(Some(rule)).await?;
+    let orphan = f.orphan(vec![rerun_call("rerun-1")]).await?;
+    let decl_map = Arc::new(f.repair.decl_map.clone());
+    let keys = harnx_engine::tool::StartedCoalesceKeys::default();
+    let (emit_call, ..) = crate::tool::build_emit_fns(&decl_map, &keys);
+    let mut eval = mixed_context(f.scope.clone());
+    eval.render = Some(harnx_engine::tool::ToolEvalRenderContext {
+        decl_map,
+        started_coalesce_keys: keys.clone(),
+    });
+    eval.emit_tool_call_fn = emit_call;
+
+    let results = repair_single_orphan(&orphan, &f.args(), &f.repair, &mut eval).await?;
+    let started = keys.get("rerun-1");
+    assert!(started.is_some(), "the rerun started with a key");
+    assert_eq!(results[0].coalesce_key, started);
     Ok(())
 }
 
@@ -182,60 +292,18 @@ impl ToolProvider for RerunRecorder {
 /// there. One evaluation context serves every orphan a resume repairs.
 #[tokio::test]
 async fn each_orphans_reruns_are_dispatched_under_its_round() -> Result<()> {
-    let scope = harnx_core::instance::ServerScope::new();
-    let config = Arc::new(crate::config::ConfigLock::new(
-        crate::config::Config::default(),
-    ));
-    let mut repair = build_tool_repair_context(&config);
-    let mut declaration: harnx_core::tool::ToolDeclaration = serde_json::from_value(json!({
-        "name": "rerun", "description": "", "parameters": {"type": "object", "properties": {}}
-    }))?;
-    declaration.idempotent_hint = Some(true);
-    repair.decl_map.insert("rerun".into(), declaration);
-    let abort = crate::utils::create_abort_signal();
-    let (_server, log) = recovery_fixture().await?;
-    let args = RepairOrphanToolCallsArgs {
-        prepare_handoff_fn: None,
-        config,
-        instance_id: &scope,
-        fence_token: None,
-        worker_id: None,
-        session_id: "parent",
-        abort_signal: &abort,
-        lease: None,
-    };
+    let f = RerunFixture::new(None).await?;
     let origins = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut eval = mixed_context(scope.clone());
+    let mut eval = mixed_context(f.scope.clone());
     eval.providers = vec![Arc::new(RerunRecorder {
         origins: origins.clone(),
     })];
 
     let mut rounds = Vec::new();
     for call_id in ["first", "second"] {
-        let calls = vec![ToolCall::new(
-            "rerun".into(),
-            json!({}),
-            Some(call_id.into()),
-            None,
-        )];
-        let seq = log
-            .append_event_async(&SessionLogEntry::ToolCalls {
-                text: String::new(),
-                thought: None,
-                calls: calls.clone(),
-                timestamp: None,
-                fence_token: Some(1),
-            })
-            .await?;
-        rounds.push(seq);
-        let orphan = PendingToolCalls {
-            seq,
-            text: String::new(),
-            thought: None,
-            calls,
-            timestamp: None,
-        };
-        repair_single_orphan(&orphan, &args, &repair, &mut eval).await?;
+        let orphan = f.orphan(vec![rerun_call(call_id)]).await?;
+        rounds.push(orphan.seq);
+        repair_single_orphan(&orphan, &f.args(), &f.repair, &mut eval).await?;
     }
 
     assert_eq!(
@@ -246,6 +314,78 @@ async fn each_orphans_reruns_are_dispatched_under_its_round() -> Result<()> {
         ]
     );
     Ok(())
+}
+
+fn rerun_call(id: &str) -> ToolCall {
+    ToolCall::new("rerun".into(), json!({}), Some(id.into()), None)
+}
+
+/// A session log with a repair context that may rerun the `rerun` tool.
+struct RerunFixture {
+    scope: harnx_core::instance::ServerScope,
+    config: GlobalConfig,
+    repair: ToolRepairContext,
+    abort: AbortSignal,
+    _server: crate::nats_test_common::NatsServerHandle,
+    log: crate::nats_session_log::NatsSessionLog,
+}
+
+impl RerunFixture {
+    async fn new(coalesce: Option<harnx_core::tool::CoalesceRule>) -> Result<Self> {
+        let config: GlobalConfig = Arc::new(crate::config::ConfigLock::new(
+            crate::config::Config::default(),
+        ));
+        let mut repair = build_tool_repair_context(&config);
+        let mut declaration: harnx_core::tool::ToolDeclaration = serde_json::from_value(json!({
+            "name": "rerun", "description": "", "parameters": {"type": "object", "properties": {}}
+        }))?;
+        declaration.idempotent_hint = Some(true);
+        declaration.coalesce = coalesce;
+        repair.decl_map.insert("rerun".into(), declaration);
+        let (server, log) = recovery_fixture().await?;
+        Ok(Self {
+            scope: harnx_core::instance::ServerScope::new(),
+            config,
+            repair,
+            abort: crate::utils::create_abort_signal(),
+            _server: server,
+            log,
+        })
+    }
+
+    fn args(&self) -> RepairOrphanToolCallsArgs<'_> {
+        RepairOrphanToolCallsArgs {
+            prepare_handoff_fn: None,
+            config: self.config.clone(),
+            instance_id: &self.scope,
+            fence_token: None,
+            worker_id: None,
+            session_id: "parent",
+            abort_signal: &self.abort,
+            lease: None,
+        }
+    }
+
+    /// Log a round of `calls` and return it as an orphan awaiting repair.
+    async fn orphan(&self, calls: Vec<ToolCall>) -> Result<PendingToolCalls> {
+        let seq = self
+            .log
+            .append_event_async(&SessionLogEntry::ToolCalls {
+                text: String::new(),
+                thought: None,
+                calls: calls.clone(),
+                timestamp: None,
+                fence_token: Some(1),
+            })
+            .await?;
+        Ok(PendingToolCalls {
+            seq,
+            text: String::new(),
+            thought: None,
+            calls,
+            timestamp: None,
+        })
+    }
 }
 
 async fn recovery_fixture() -> Result<(

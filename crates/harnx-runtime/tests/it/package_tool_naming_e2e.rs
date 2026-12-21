@@ -103,6 +103,7 @@ fn fs_server_config(binary: &Path, readable_dir: &Path) -> ToolServerConfig {
         description: None,
         package: Some(SERVER_PACKAGE.to_string()),
         hooks: None,
+        linger: None,
     }
 }
 

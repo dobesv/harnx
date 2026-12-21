@@ -6,6 +6,7 @@ model_fallbacks:
 - gemini:gemini-4-carbon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+max_compactions_without_input: 20
 compress_threshold: 800000
 use_tools:
 - exa_web_search_exa
@@ -15,7 +16,7 @@ use_tools:
 description: "Architecture and strategy consultant \u2014 provides deep analysis of\
   \ technology trade-offs, scalability concerns, and long-term architectural implications.\
   \ Like consulting the Oracle (OR-uh-kul) at Delphi for complex technical decisions.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: oracle_core
   description: Core identity and instructions for Oracle

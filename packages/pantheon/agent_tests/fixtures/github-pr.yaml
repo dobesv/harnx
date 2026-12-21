@@ -1,0 +1,42 @@
+- name: github_pr_get_pull_request
+  description: Get PR metadata.
+  parameters: {type: object}
+- name: github_pr_list_pull_request_files
+  description: List changed files.
+  parameters: {type: object}
+- name: github_pr_get_pull_request_diff
+  description: Read the diff.
+  parameters: {type: object}
+- name: github_pr_get_pull_request_checks
+  description: Read CI results.
+  parameters: {type: object}
+- name: github_pr_list_pull_request_comments
+  description: List comments and reviews.
+  parameters: {type: object}
+- name: github_pr_list_pull_request_artifacts
+  description: List review artifacts.
+  parameters: {type: object}
+- name: github_pr_get_pull_request_artifact
+  description: Read an artifact.
+  parameters: {type: object}
+- name: github_pr_read_pull_request_artifact_attachment
+  description: Read an artifact attachment.
+  parameters: {type: object}
+- name: github_pr_comment_on_pull_request
+  description: Post a PR comment.
+  parameters: {type: object}
+- name: github_pr_update_pull_request
+  description: Edit a PR.
+  parameters: {type: object}
+- name: github_pr_publish_pull_request_artifact
+  description: Publish a review artifact.
+  parameters: {type: object}
+- name: github_pr_watch_pull_request
+  description: Watch a branch for PR updates.
+  parameters: {type: object}
+- name: github_pr_unwatch_pull_request
+  description: Stop a watch.
+  parameters: {type: object}
+- name: github_pr_list_pull_request_watches
+  description: List active watches.
+  parameters: {type: object}

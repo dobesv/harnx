@@ -11,7 +11,7 @@ fn remote_completion_hydrates_summary_and_metadata_from_shared_fixture() {
         let snapshot = HistorySnapshot::from_entries(&history, &base, false).unwrap();
         let events = pending::completion_events(&history, "fixture", Some(&base)).unwrap();
         assert_eq!(
-            normalize_tool_row_ids(&events[..2]),
+            normalize_tool_row_ids(&events[..1]),
             normalize_tool_row_ids(&snapshot.live_events())
         );
     }

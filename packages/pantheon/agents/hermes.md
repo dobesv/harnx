@@ -8,6 +8,7 @@ model_fallbacks:
 - claude:claude-haiku-5-5
 - bedrock:us.openai.gpt-6-luna
 compaction_agent: compact-dev
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -46,7 +47,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Quick tasks and minor bugs specialist — handles small, fast fixes and mechanical chores such as config tweaks, lint fixes, and simple version bumps. Named after Hermes (HER-meez), the Winged Messenger.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

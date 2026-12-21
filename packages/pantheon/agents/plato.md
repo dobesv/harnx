@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-carbon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+max_compactions_without_input: 30
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -45,7 +46,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "High-level system design and architecture specialist — designs the perfect architecture that other agents try to replicate. Named after Plato (PLAY-toh), the Master of Ideal Forms.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

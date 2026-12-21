@@ -55,6 +55,7 @@ fn completed_compaction() -> Vec<(u64, SessionLogEntry)> {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

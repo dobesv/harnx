@@ -19,6 +19,7 @@ mod session_attach;
 mod session_dump;
 mod session_stats_cmd;
 mod session_stats_render;
+mod stderr_guard;
 mod streaming_think_segmenter;
 mod surface;
 mod tool_cmd;
@@ -1447,6 +1448,7 @@ mod tests {
                     content: vec![],
                     switch_agent: None,
                     user_surfaces: Vec::new(),
+                    coalesce_key: None,
                 }],
                 timestamp: None,
             },

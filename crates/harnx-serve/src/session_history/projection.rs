@@ -2,7 +2,10 @@ use super::{
     groups::{message_groups, Group},
     params::{Cursor, Selector, Window},
 };
-use crate::{history_projection::HistoryReasoning, transcript_snapshot::SessionCompaction};
+use crate::{
+    history_projection::{HistoryReasoning, HistoryRuntimeNotes, HistoryToolCoalesce},
+    transcript_snapshot::SessionCompaction,
+};
 use ag_ui_core::types::message::Message as AgUiMessage;
 use anyhow::{ensure, Result};
 use harnx_core::{
@@ -15,6 +18,9 @@ use serde::Serialize;
 pub(crate) struct HistoryPage {
     pub history_snapshot: Vec<AgUiMessage>,
     pub history_reasoning: HistoryReasoning,
+    /// Persisted coalesce keys for this page's tool calls, by projected call ID.
+    pub history_tool_coalesce: HistoryToolCoalesce,
+    pub history_runtime_notes: HistoryRuntimeNotes,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<SessionCompaction>,
     pub next_cursor: Option<String>,
@@ -52,6 +58,8 @@ impl Projection {
                     to: marker.compaction_seq,
                     messages: vec![marker.message()],
                     reasoning: None,
+                    tool_coalesce: Vec::new(),
+                    runtime_note: None,
                     marker: true,
                 },
             );
@@ -85,6 +93,14 @@ impl Projection {
                 .iter()
                 .filter_map(|group| group.reasoning.clone())
                 .collect(),
+            history_tool_coalesce: groups
+                .iter()
+                .flat_map(|group| group.tool_coalesce.iter().cloned())
+                .collect(),
+            history_runtime_notes: groups
+                .iter()
+                .filter_map(|group| group.runtime_note.clone())
+                .collect(),
             compaction: groups
                 .iter()
                 .any(|group| group.marker)
@@ -105,9 +121,22 @@ impl Projection {
                     + group.reasoning.as_ref().map_or(0, |reasoning| {
                         serde_json::to_vec(reasoning).map_or(0, |bytes| bytes.len())
                     })
+                    + group
+                        .tool_coalesce
+                        .iter()
+                        .map(|(id, key)| id.len() + key.len())
+                        .sum::<usize>()
                     + std::mem::size_of::<Group>()
             })
             .sum();
+        // Count the serialized companion, including escaped labels, map keys
+        // and empty-object overhead, within the same projection cache budget.
+        let runtime_notes: std::collections::BTreeMap<_, _> = self
+            .groups
+            .iter()
+            .filter_map(|group| group.runtime_note.as_ref().map(|(id, label)| (id, label)))
+            .collect();
+        self.bytes += serde_json::to_vec(&runtime_notes).map_or(0, |bytes| bytes.len());
         self.bytes += self
             .compaction
             .as_ref()

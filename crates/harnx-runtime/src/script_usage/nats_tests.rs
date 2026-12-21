@@ -4,14 +4,17 @@
 use super::collect::{collect_from, collect_session_from};
 use super::report::{ScriptUsageScope, INLINE_AGENT_LABEL};
 use super::session::TimeWindow;
-use crate::nats_session_log::{stream_name_for_session, subject_for_session, NatsSessionLog};
+use crate::nats_session_log::cohort_test_support::with_location;
+use crate::nats_session_log::{subject_for_session, NatsSessionLog};
 use crate::nats_session_metadata::{
-    activity_key, SessionInitializer, SessionMetadata, SessionMetadataStore,
+    activity_key, session_log_location, SessionInitializer, SessionMetadata, SessionMetadataStore,
 };
 use crate::nats_test_common::{spawn_nats_server, NatsServerHandle};
+use crate::session_log_layout::CohortLocation;
 use anyhow::{Context as _, Result};
 use async_nats::jetstream;
 use chrono::{Duration, Utc};
+use futures_util::TryStreamExt;
 use harnx_core::agent_config::AgentVariables;
 use harnx_core::session::{SessionLogEntry, ToolOutput};
 use harnx_core::tool::ToolCall;
@@ -74,6 +77,7 @@ async fn append_bash_round(
         content: vec![],
         user_surfaces: vec![],
         switch_agent: None,
+        coalesce_key: None,
     };
     let entries = [
         SessionLogEntry::ToolCalls {
@@ -141,15 +145,35 @@ async fn broker_with_store(
 }
 
 /// Append a message that is not a log entry, which fails the whole read of
-/// that session.
-async fn corrupt_log(js: &jetstream::Context, storage_key: &str) -> Result<()> {
-    js.publish(
-        subject_for_session(storage_key),
-        "{{{ not: [an entry".into(),
-    )
-    .await?
-    .await?;
+/// that session. It goes where the record says the log is: the next entry
+/// under a cohort location, or the session's own stream.
+async fn corrupt_log(
+    js: &jetstream::Context,
+    store: &SessionMetadataStore,
+    storage_key: &str,
+) -> Result<()> {
+    let record = store
+        .get(storage_key)
+        .await?
+        .context("the session has a record")?;
+    let subject = match session_log_location(&record.metadata)? {
+        Some(location) => {
+            let log = NatsSessionLog::new_with_replicas(js.clone(), storage_key.to_string(), 1);
+            location.entry_subject(log.tail_number_async().await? + 1)
+        }
+        None => subject_for_session(storage_key),
+    };
+    js.publish(subject, "{{{ not: [an entry".into())
+        .await?
+        .await?;
     Ok(())
+}
+
+/// Every stream on the broker, by name, sorted.
+async fn stream_names(js: &jetstream::Context) -> Result<Vec<String>> {
+    let mut names: Vec<String> = js.stream_names().try_collect().await?;
+    names.sort();
+    Ok(names)
 }
 
 fn pattern(pattern: &str) -> ScriptUsageScope {
@@ -225,6 +249,10 @@ async fn nats_script_usage_skips_sessions_created_after_until() -> Result<()> {
         SessionInitializer::named("alpha", AgentVariables::default()),
     );
     late.created_at = Utc::now() + Duration::days(2);
+    // A cohort log's location is minted from the creation time, so the
+    // record needs a location minted for its new time.
+    let location = CohortLocation::mint(Some("alpha"), &late.storage_key(), late.created_at)?;
+    let late = with_location(&late, &location);
     store.create(&late).await?;
     store.touch_activity(&late.storage_key()).await?;
     append_bash_round(&js, &late.storage_key(), "z").await?;
@@ -251,7 +279,7 @@ async fn nats_script_usage_counts_an_unreadable_session() -> Result<()> {
         return Ok(());
     };
     let bad = seed_named(&js, &store, "alpha", "bad", true).await?;
-    corrupt_log(&js, &bad).await?;
+    corrupt_log(&js, &store, &bad).await?;
     seed_named(&js, &store, "alpha", "good", true).await?;
 
     let report = collect_from(&js, "c", &ScriptUsageScope::default(), &|_| {}).await?;
@@ -281,13 +309,19 @@ async fn nats_script_usage_creates_nothing() -> Result<()> {
     );
 
     let store = SessionMetadataStore::ensure(&js, 1).await?;
-    let key = seed_named(&js, &store, "alpha", "bare", false).await?;
+    seed_named(&js, &store, "alpha", "bare", false).await?;
+    let before = stream_names(&js).await?;
     let report = collect_from(&js, "c", &ScriptUsageScope::default(), &|_| {}).await?;
     assert_eq!(report.sessions_scanned, 1);
     assert_eq!(report.sessions_unreadable, 0);
+    let after = stream_names(&js).await?;
+    assert_eq!(before, after, "the scan creates no stream");
+    // Nothing seeded a log, so neither layout's log stream may exist: not a
+    // session's own `SESSION_` stream, nor the shared `SESSIONS_` one its
+    // record names.
     assert!(
-        js.get_stream(stream_name_for_session(&key)).await.is_err(),
-        "a session without a log gets no stream"
+        !after.iter().any(|name| name.starts_with("SESSION")),
+        "a session without a log gets no stream: {after:?}"
     );
     drop(server);
     Ok(())

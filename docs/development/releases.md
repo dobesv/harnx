@@ -49,6 +49,10 @@ The key on the left must be one of the packages knope versions:
 - **`pantheon`** — the `packages/pantheon` agent package.
 - **`coding`** — the `packages/coding` agent package.
 
+When a `pantheon` or `coding` change adopts a new config/front-matter key or
+runtime control that older `harnx` releases lack, also bump `harnx_min_version`
+in `packages/<name>/package.yaml` (see [package.yaml schema](../packages.md#packageyaml-schema)).
+
 Keys and change types are bare words: `harnx: patch`, not `"harnx": patch`
 (the quoting JavaScript's changesets tool uses) or `harnx: "patch"`. knope
 (checked with 0.23.0) reports none of these mistakes:

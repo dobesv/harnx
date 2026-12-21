@@ -17,7 +17,7 @@ pub(super) fn shorten_recovery_budget() {
     unsafe { std::env::set_var("HARNX_SURFACE_ACTION_RECOVERY_TIMEOUT_MS", "300") };
 }
 
-pub(super) fn surface_payload(id: &str, visibility: &str) -> Value {
+fn surface_payload(id: &str, visibility: &str) -> Value {
     json!({
         "version": "1.0",
         "createSurface": {
@@ -31,7 +31,7 @@ pub(super) fn surface_payload(id: &str, visibility: &str) -> Value {
     })
 }
 
-pub(super) fn tool_results(surfaces: Vec<Value>) -> SessionLogEntry {
+fn tool_results(surfaces: Vec<Value>) -> SessionLogEntry {
     SessionLogEntry::ToolResults {
         results: vec![ToolOutput {
             id: Some("call-1".into()),
@@ -41,6 +41,7 @@ pub(super) fn tool_results(surfaces: Vec<Value>) -> SessionLogEntry {
             content: Vec::new(),
             user_surfaces: surfaces,
             switch_agent: None,
+            coalesce_key: None,
         }],
         handoff_selection: None,
         timestamp: None,

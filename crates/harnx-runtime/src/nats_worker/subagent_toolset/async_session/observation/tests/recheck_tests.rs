@@ -36,7 +36,7 @@ async fn terminal_committed_after_snapshot_suppresses_repair_and_preserves_first
 
 #[tokio::test]
 async fn purged_original_after_cached_pending_snapshot_cannot_be_repaired() -> Result<()> {
-    let f = Fixture::new().await?;
+    let f = Fixture::legacy().await?;
     let (scope, mut snapshot, budget) = pending(&f).await?;
     // Keep a tail row, so the incremental scanner cannot infer this purge from
     // a missing future sequence. Repair must revalidate the exact source row.
@@ -56,5 +56,44 @@ async fn purged_original_after_cached_pending_snapshot_cannot_be_repaired() -> R
         super::super::repair::repair_once(&f.toolset, &scope, &mut snapshot, &budget).await;
     assert_eq!(result, Err(Stop::Unavailable));
     assert_eq!(f.activation_count().await?, 1);
+    Ok(())
+}
+
+/// A child session deleted while its parent waits, its log purged and its
+/// location closed (the default, cohort layout), stops the wait: the cached
+/// pending snapshot's next refresh reports the child unavailable rather
+/// than still pending, repair does not reactivate it, and a fresh wait
+/// fails instead of reporting it pending.
+#[tokio::test]
+async fn deleted_child_after_cached_pending_snapshot_is_unavailable() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (scope, mut snapshot, budget) = pending(&f).await?;
+    let store = crate::nats_session_metadata::SessionMetadataStore::ensure(&f.js, 1).await?;
+    let record = store.get(f.log.storage_key()).await?.expect("child record");
+    assert!(
+        crate::nats_session_metadata::session_log_location(&record.metadata)?.is_some(),
+        "the child must be a cohort session"
+    );
+    crate::nats_admin::delete_session_state(
+        &f.js,
+        None,
+        f.log.storage_key(),
+        crate::nats_admin::StreamDeletion::First,
+    )
+    .await?;
+    assert_eq!(
+        snapshot.refresh(&f.log, &scope, &budget).await,
+        Err(Stop::Unavailable)
+    );
+    let repaired =
+        super::super::repair::repair_once(&f.toolset, &scope, &mut snapshot, &budget).await;
+    assert_eq!(repaired, Err(Stop::Unavailable));
+    assert_eq!(f.activation_count().await?, 1);
+    // The deletion removed the record that binds the prompt to the child.
+    let waited = f.poll(json!({"seconds": 1})).await;
+    assert!(
+        waited.is_err(),
+        "a deleted child must not read as pending: {waited:?}"
+    );
     Ok(())
 }

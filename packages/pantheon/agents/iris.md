@@ -7,8 +7,9 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+max_compactions_without_input: 30
 compact_notice_tokens: 180000
-compress_threshold: 600000
+compress_threshold: 300000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -47,7 +48,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Visual engineering, frontend, and UI/UX specialist — bridges the gap between the invisible code and the visible UI. Named after Iris (EYE-ris), Goddess of the Rainbow.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

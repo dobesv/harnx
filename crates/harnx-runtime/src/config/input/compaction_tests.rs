@@ -184,6 +184,7 @@ fn tool_suffix() -> Vec<SessionLogEntry> {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

@@ -26,6 +26,7 @@ use harnx_toolset::{
 use crate::streaming_think_segmenter::{Segment, StreamingThinkSegmenter};
 use harnx_render::{MarkdownRender, RenderOptions};
 use harnx_runtime::utils::{dimmed_text, pretty_yaml_block, warning_text, IS_STDOUT_TERMINAL};
+use progress_line::{ProgressKey, ProgressLines};
 
 /// Stderr-bound sink for the non-interactive CLI. Thread-safe — interior
 /// state is held behind an `Arc<Mutex<CliSinkState>>` so multiple clones
@@ -45,6 +46,22 @@ fn is_model_output_event(event: &AgentEvent) -> bool {
             | AgentEvent::Model(ModelEvent::Final { .. })
             | AgentEvent::Model(ModelEvent::Error(_))
             | AgentEvent::User(UserEvent::Message { .. })
+    )
+}
+
+/// Returns `true` for events that never print anything, or that manage the
+/// progress-line chain themselves. Every other event may print, so it ends
+/// any in-place rewrite chain before it is rendered.
+fn keeps_progress_chain(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::Status(_)
+            | AgentEvent::Turn(TurnEvent::Started)
+            | AgentEvent::Turn(TurnEvent::SubAgentProgress(_))
+            | AgentEvent::Model(ModelEvent::Usage { .. })
+            | AgentEvent::Tool(ToolEvent::Progress { .. })
+            | AgentEvent::Tool(ToolEvent::Update { .. })
+            | AgentEvent::Session(SessionEvent::LogSeqAssigned { .. })
     )
 }
 
@@ -72,6 +89,9 @@ struct CliSinkState {
     thinking_label_printed: bool,
     thought_line_open: bool,
     native_thought: bool,
+    /// Tracks the last stderr progress line so a repeated update for the
+    /// same sub-agent or tool call can overwrite it on a terminal.
+    progress_lines: ProgressLines,
 }
 
 const SUBAGENT_REPORT_INTERVAL_MS: u64 = 10_000;
@@ -150,23 +170,47 @@ impl CliSinkState {
     /// Called by the 1s ticker. Prints "still running" notices for tools crossing new 10s buckets.
     /// Prints directly under lock to avoid race conditions with completion events.
     fn tool_timer_tick(&mut self) {
-        for entry in self.tool_timers.in_flight.values_mut() {
+        let mut notices = Vec::new();
+        for (id, entry) in self.tool_timers.in_flight.iter_mut() {
             let elapsed_ms = entry.started.elapsed().as_millis() as u64;
             let bucket = elapsed_ms / TOOL_TIMER_NOTICE_INTERVAL_MS;
             // Print when crossing into new bucket (bucket > last_reported_bucket)
             // and at least one full interval has elapsed (bucket >= 1).
             if bucket > entry.last_reported_bucket && bucket >= 1 {
                 entry.last_reported_bucket = bucket;
-                eprintln!(
-                    "{}",
-                    dimmed_text(&format!(
+                notices.push((
+                    id.clone(),
+                    format!(
                         "⋯ {} still running ({})",
                         entry.tool_name,
                         format_elapsed(elapsed_ms)
-                    ))
-                );
+                    ),
+                ));
             }
         }
+        for (id, line) in notices {
+            let styled = dimmed_text(&line);
+            self.print_progress_line(ProgressKey::ToolTimer(id), &line, &styled, false);
+        }
+    }
+
+    /// Print a progress line to stderr. On an interactive stderr, an update
+    /// whose key matches the progress line printed last, with nothing else
+    /// printed since, overwrites that line instead of adding one. `keep`
+    /// marks a line later updates must not overwrite.
+    fn print_progress_line(&mut self, key: ProgressKey, plain: &str, styled: &str, keep: bool) {
+        if self.progress_lines.enabled && self.stdout_is_terminal {
+            // Both streams share the terminal: start below any partial
+            // stdout line instead of appending to it. A partial line only
+            // follows output that already broke the rewrite chain, so this
+            // never lands between a progress line and its rewrite. It runs
+            // before `begin`, which may hold the external-stderr lock, so a
+            // stalled stdout can't hold up broker notices.
+            self.flush_pending_stdout_line_or_warn();
+        }
+        let write = self.progress_lines.begin(&key);
+        eprintln!("{}{styled}", write.prefix.as_deref().unwrap_or_default());
+        self.progress_lines.finish(write, key, plain, keep);
     }
 
     /// Handle ToolEvent::Update: emit a concise notice if title meaningfully changed,
@@ -205,6 +249,7 @@ impl CliSinkState {
             format!("[tool] {}: {}", entry.tool_name, title_text)
         };
         eprintln!("{}", dimmed_text(&line));
+        self.progress_lines.break_chain();
 
         // Update tracking state
         entry.last_title = Some(title_text.to_string());
@@ -216,6 +261,9 @@ impl CliSinkState {
     fn clear_tool_timers(&mut self) {
         self.tool_timers.in_flight.clear();
         self.tool_updates.in_flight.clear();
+        // The caller prints its own stderr output after the turn, which the
+        // sink can't see.
+        self.progress_lines.break_chain();
     }
 }
 
@@ -392,6 +440,7 @@ impl CliAgentEventSink {
                 thinking_label_printed: false,
                 thought_line_open: false,
                 native_thought: false,
+                progress_lines: ProgressLines::detect(),
             })),
         }
     }
@@ -720,11 +769,17 @@ impl CliSinkState {
         let Some(line) = self.subagents.progress(&progress) else {
             return;
         };
-        if progress.status == SubAgentProgressStatus::Failed {
-            eprintln!("{}", warning_text(&line));
+        let failed = progress.status == SubAgentProgressStatus::Failed;
+        let styled = if failed {
+            warning_text(&line)
         } else {
-            eprintln!("{}", dimmed_text(&line));
-        }
+            dimmed_text(&line)
+        };
+        // A pending question and the final state stay on screen; running
+        // heartbeats (and the `started` line) give way to the next update.
+        let keep = progress.pending_interaction.is_some() || is_subagent_terminal(progress.status);
+        let key = ProgressKey::SubAgent(progress.invocation_id);
+        self.print_progress_line(key, &line, &styled, keep);
     }
 
     fn print_notice(&mut self, event: NoticeEvent) {
@@ -923,6 +978,9 @@ impl AgentEventSink for CliAgentEventSink {
         if state.final_only {
             return;
         }
+        if !keeps_progress_chain(&event) {
+            state.progress_lines.break_chain();
+        }
         if is_model_output_event(&event) {
             state.maybe_emit_source_heading(source.as_ref());
         }
@@ -962,6 +1020,7 @@ mod tests {
             thinking_label_printed: false,
             thought_line_open: false,
             native_thought: false,
+            progress_lines: ProgressLines::fixed(false, || None),
         }
     }
 
@@ -1018,6 +1077,7 @@ mod tests {
                 markdown: None,
                 input: serde_json::Value::Null,
                 locations: vec![],
+                coalesce_key: None,
             });
         });
 
@@ -2507,6 +2567,7 @@ mod tests {
             thinking_label_printed: false,
             thought_line_open: false,
             native_thought: false,
+            progress_lines: ProgressLines::fixed(false, || None),
         };
 
         state.tool_call_started("call-1", "read_file");
@@ -2897,3 +2958,11 @@ mod tests {
 #[cfg(all(test, unix))]
 #[path = "cli_thought_tests.rs"]
 mod thought_tests;
+
+#[path = "cli_progress_line.rs"]
+pub(crate) mod progress_line;
+
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "cli_progress_line_tests.rs"]
+mod progress_line_tests;

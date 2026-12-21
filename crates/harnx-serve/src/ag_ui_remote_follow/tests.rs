@@ -9,6 +9,7 @@ use harnx_runtime::{
     nats_event_sink::{AdvisoryEnvelope, JetstreamContext},
     nats_session_log::NatsSessionLog,
     nats_session_metadata::SessionMetadata,
+    session_log_layout::SessionLogLayout,
     SessionInitializer,
 };
 use http_body_util::BodyExt;
@@ -24,6 +25,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::create(None).await
+    }
+
+    /// A session on the legacy layout, for tests that delete the session's
+    /// own stream under an unchanged record.
+    async fn legacy() -> Self {
+        Self::create(Some(SessionLogLayout::Legacy)).await
+    }
+
+    async fn create(layout: Option<SessionLogLayout>) -> Self {
         harnx_core::require_nextest();
         assert!(
             crate::test_support::ensure_test_nats().await,
@@ -36,13 +47,14 @@ impl Fixture {
         // qual:allow(dry, fragment) reason: "Independent broker fixtures keep session identity and configuration setup visible in each subsystem test."
         let js = config.nats_jetstream(LOCAL_CLUSTER_KEY).await.unwrap();
         let key = SessionKey::local("plain", "remote-bounded");
+        let mut initializer = SessionInitializer::from_config(&config).unwrap();
+        if let Some(layout) = layout {
+            initializer = initializer.with_log_layout(layout).unwrap();
+        }
         SessionMetadataStore::ensure(&js, 1)
             .await
             .unwrap()
-            .create(&SessionMetadata::new(
-                key.session(),
-                SessionInitializer::from_config(&config).unwrap(),
-            ))
+            .create(&SessionMetadata::new(key.session(), initializer))
             .await
             .unwrap();
         let log = NatsSessionLog::new(js.clone(), key.storage_key()).with_replicas(1);
@@ -91,9 +103,14 @@ impl Fixture {
     ) {
         let observer = self.observer().await;
         let initial = Arc::new(
-            LocalObserver::load_cut(&self.run.config, &self.run.key, observer.cut().clone())
-                .await
-                .unwrap(),
+            LocalObserver::load_cut(
+                None,
+                &self.run.config,
+                &self.run.key,
+                observer.cut().clone(),
+            )
+            .await
+            .unwrap(),
         );
         let live = observer.live_state().clone();
         let delivery = Arc::new(Mutex::new(Delivery::default()));
@@ -651,6 +668,7 @@ async fn remote_completion_invalid_projection_fails_actual_body_without_empty_su
     let observer = fixture.observer().await;
     let initial = Arc::new(
         LocalObserver::load_cut(
+            None,
             &fixture.run.config,
             &fixture.run.key,
             observer.cut().clone(),
@@ -784,7 +802,7 @@ async fn remote_settled_attach_rejects_projection_error_before_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_attach_does_not_adopt_subscriptions_prompt_from_recreated_stream() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::legacy().await;
     let subscription = subscription(&fixture).await;
     fixture
         .js
@@ -805,5 +823,6 @@ async fn remote_attach_does_not_adopt_subscriptions_prompt_from_recreated_stream
     assert!(error.contains("incarnation"), "{error}");
 }
 
+mod attach_reads;
 mod coverage;
 mod terminal_fallback;

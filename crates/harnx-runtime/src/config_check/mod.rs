@@ -6,6 +6,7 @@
 //! into the [`Report`], which applies `--allow` and `--strict` and counts at
 //! the end.
 
+mod agent_specs;
 mod agents;
 mod field_probe;
 mod known_tools;
@@ -15,6 +16,7 @@ mod references;
 mod report;
 mod settings;
 mod silent_drops;
+mod summary;
 mod tool_check;
 mod tool_listing;
 mod tool_refs;
@@ -29,8 +31,9 @@ use crate::config::Config;
 
 pub use agents::LoadedAgent;
 pub use layout::{discover, discover_sources, ConfigLayout, ConfigSources, PackageLayout};
-pub use report::{Code, Finding, Report, Severity, Summary};
+pub use report::{Code, Finding, Report, Severity};
 pub use settings::{AllowRule, CheckSettings};
+pub use summary::Summary;
 pub use tool_listing::{
     configured_names, list_servers, server_key, ServerListing, KNOWN_TOOLSET_NAMES,
 };
@@ -129,6 +132,9 @@ pub async fn check_config_dir(options: &CheckOptions) -> Result<Report> {
     let mut config = check_config_loads(&context, &mut report);
     silent_drops::check_silent_drops(&context, &mut report);
     let agents = agents::check_agents(&context, config.as_mut(), &mut report);
+    if options.package_mode {
+        agent_specs::check_package_specs(&layout, config.as_ref(), &agents, &mut report)?;
+    }
     silent_drops::check_agent_references(&layout, &agents, &mut report);
     references::check_references(&context, config.as_ref(), &mut report);
     tool_check::check_tools(&context, config.as_ref(), &agents, &ignore, &mut report).await;

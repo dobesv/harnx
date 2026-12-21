@@ -27,6 +27,8 @@ pub use super::session_persistence::{
 use super::session_persistence::{
     append_event_seq, append_event_status, require_authoritative_appends, AppendStatus,
 };
+#[cfg(test)]
+pub(crate) use super::session_persistence::{attach_shared_memory_log, MemorySessionLogSink};
 pub use super::session_tool_results::add_tool_results;
 pub(crate) use super::session_tool_results::{prepare_tool_results, prepare_tool_results_in_place};
 use super::*;
@@ -175,6 +177,7 @@ pub fn compress(session: &mut Session, prompt: String) {
     // marker is durable (or there is no log to disagree with).
     if marker.is_complete() || super::session_persistence::detached_sink(session).is_none() {
         session.compaction_count += 1;
+        session.compactions_since_prompt += 1;
     }
     session.update_tokens();
     if !marker.is_complete() {
@@ -360,6 +363,7 @@ impl AppendedCompaction {
         session.compaction_summary = Some(self.summary);
         if self.marker_durable {
             session.compaction_count += 1;
+            session.compactions_since_prompt += 1;
         }
         if let Some(seq) = self.checked_through {
             session.compaction_checked_through = seq;
@@ -387,15 +391,7 @@ fn relog_entries(msg: &Message) -> Vec<SessionLogEntry> {
             let results: Vec<harnx_core::session::ToolOutput> = tc
                 .tool_results
                 .iter()
-                .map(|r| harnx_core::session::ToolOutput {
-                    id: r.call.id.clone(),
-                    name: r.call.name.clone(),
-                    output: r.output.clone(),
-                    markdown: r.markdown.clone(),
-                    content: r.content.clone(),
-                    user_surfaces: r.user_surfaces.clone(),
-                    switch_agent: r.switch_agent.clone(),
-                })
+                .map(harnx_core::session::ToolOutput::from)
                 .collect();
             return vec![
                 SessionLogEntry::ToolCalls {
@@ -585,6 +581,7 @@ fn clear_messages_in_memory(session: &mut Session) {
     // keep it around and build_messages would inject stale context.
     session.compaction_summary = None;
     session.compaction_count = 0;
+    session.compactions_since_prompt = 0;
     session.completion_usage = CompletionTokenUsage::default();
     session.update_tokens();
 }
@@ -1563,6 +1560,7 @@ content: work complete
                     markdown: None,
                     content: Vec::new(),
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 timestamp: None,
             },
@@ -2474,6 +2472,57 @@ replacements:
         }
     }
 
+    /// #319 (e, f, m): replay rebuilds `compactions_since_prompt`. A
+    /// re-logged copy of a kept prompt (same id) and an ID-less user row
+    /// leave the count alone; a new prompt id and `Clear` reset it.
+    #[test]
+    fn replay_counts_compactions_since_the_last_new_prompt() {
+        let prompt = |id: &str, text: &str| {
+            format!("---\ntype: message\nrole: user\nid: {id}\ncontent: {text}\n")
+        };
+        let compress = "---\ntype: compress\nprompt: summary\n";
+        let idless = "---\ntype: message\nrole: user\ncontent: folded without id\n";
+        let count = |log: String| super::load_from_log_for_test(&log).compactions_since_prompt;
+
+        let base = format!(
+            "{}{compress}{}{compress}",
+            prompt("p1", "go"),
+            prompt("p1", "go")
+        );
+        assert_eq!(
+            count(base.clone()),
+            2,
+            "the re-logged copy is not new input"
+        );
+        assert_eq!(
+            count(format!("{base}{idless}")),
+            2,
+            "ID-less rows never reset"
+        );
+        assert_eq!(
+            count(format!(
+                "{base}{}{compress}",
+                prompt("turn-resume-v1-abc", "stop hook says continue")
+            )),
+            3,
+            "a stop-hook or pending-context resume row is not new input"
+        );
+        assert_eq!(count(format!("{base}{}", prompt("p2", "next"))), 0);
+        assert_eq!(
+            count(format!("{base}{}{compress}", prompt("p2", "next"))),
+            1
+        );
+        assert_eq!(count(format!("{base}---\ntype: clear\n")), 0);
+        // After a clear the same id counts as new again.
+        assert_eq!(
+            count(format!(
+                "{base}---\ntype: clear\n{compress}{}",
+                prompt("p1", "go")
+            )),
+            0
+        );
+    }
+
     /// Replay counts `Compress` entries to rebuild the epoch, so a compaction
     /// whose marker never reached the log mustn't advance it in memory, even
     /// when the kept rows after it were appended.
@@ -2500,11 +2549,13 @@ replacements:
         let mut planned = rejecting();
         super::compress_keeping_recent(&mut planned, "SUMMARY".into(), 2);
         assert_eq!(planned.compaction_count, 0, "kept row appended, marker not");
+        assert_eq!(planned.compactions_since_prompt, 0);
         assert!(planned.dirty);
 
         let mut direct = rejecting();
         super::compress(&mut direct, "SUMMARY".into());
         assert_eq!(direct.compaction_count, 0);
+        assert_eq!(direct.compactions_since_prompt, 0);
         assert!(direct.dirty);
 
         // A durable marker, or no log at all, advances it.
@@ -2513,12 +2564,79 @@ replacements:
         super::compress_keeping_recent(&mut logged, "SUMMARY".into(), 2);
         super::compress(&mut logged, "SUMMARY 2".into());
         assert_eq!(logged.compaction_count, 2);
+        assert_eq!(logged.compactions_since_prompt, 2);
 
         let mut unlogged = new(&Config::default(), "no-log", None).unwrap();
         unlogged.messages = messages();
         super::compress_keeping_recent(&mut unlogged, "SUMMARY".into(), 2);
         super::compress(&mut unlogged, "SUMMARY 2".into());
         assert_eq!(unlogged.compaction_count, 2);
+    }
+
+    /// A compaction re-logs kept tool rounds; the key each call started with
+    /// must survive into the re-logged result and back out on reload, or a
+    /// fold run splits at the compaction.
+    #[test]
+    fn compaction_relog_keeps_coalesce_keys_through_reload() {
+        use harnx_core::message::MessageContentToolCalls;
+        let mut result = crate::tool::ToolResult::new(
+            crate::tool::ToolCall::new(
+                "metis_session_wait".into(),
+                serde_json::json!({"session_id": "s", "prompt_id": "p"}),
+                Some("call-1".into()),
+                None,
+            ),
+            serde_json::json!({"status": "pending"}),
+        );
+        result.coalesce_key = Some("wait-key".into());
+        let mut session = test_session();
+        session.messages = vec![
+            Message::new(MessageRole::User, MessageContent::Text("wait".into())),
+            Message::new(
+                MessageRole::Tool,
+                MessageContent::ToolCalls(MessageContentToolCalls {
+                    tool_results: vec![result],
+                    text: "checking".into(),
+                    thought: None,
+                    sequence: false,
+                    rounds: Vec::new(),
+                }),
+            ),
+        ];
+
+        let plan = CompactionLog::plan(
+            &session,
+            "SUMMARY".into(),
+            super::super::compaction::KeepPlan {
+                prompt_idx: None,
+                tail_from: 1,
+            },
+        );
+        let relogged: Vec<_> = plan.entries.into_iter().flatten().collect();
+        let keys: Vec<_> = relogged
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionLogEntry::ToolResults { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .map(|output| output.coalesce_key.clone())
+            .collect();
+        assert_eq!(keys, [Some("wait-key".to_string())]);
+
+        let mut content = "---\ntype: compress\nprompt: SUMMARY\n".to_string();
+        for entry in &relogged {
+            content.push_str("---\n");
+            content.push_str(&serde_yaml::to_string(entry).unwrap());
+        }
+        let reloaded = super::load_from_log_for_test(&content);
+        let MessageContent::ToolCalls(calls) = &reloaded.messages[0].content else {
+            panic!("expected the kept tool round: {:?}", reloaded.messages);
+        };
+        assert_eq!(
+            calls.tool_results[0].coalesce_key.as_deref(),
+            Some("wait-key")
+        );
     }
 
     #[test]
@@ -2553,6 +2671,7 @@ replacements:
         // Live `/empty`: the summary describes archived rows that are gone.
         let mut session = test_session();
         session.compaction_summary = Some("stale summary".to_string());
+        session.compactions_since_prompt = 3;
         session.messages = vec![Message::new(
             MessageRole::User,
             MessageContent::Text("live question".to_string()),
@@ -2560,6 +2679,8 @@ replacements:
         clear_messages_in_memory(&mut session);
         assert!(session.messages.is_empty());
         assert!(session.compaction_summary.is_none());
+        // Nothing is left to have compacted, so the count starts again.
+        assert_eq!(session.compactions_since_prompt, 0);
 
         // Replay of a persisted clear must do the same, or a reloaded session
         // would inject the stale summary into its next model request.

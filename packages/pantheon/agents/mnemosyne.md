@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-mnemosyne
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -38,7 +39,7 @@ description: "Repository knowledge curator \u2014 reconciles verified learnings 
   \ current docs, scoped instructions, code comments, or tests so future\
   \ work can retrieve them. Named after Mnemosyne (neh-MOZ-ih-nee), Titan of Memory\
   \ and mother of the Muses.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

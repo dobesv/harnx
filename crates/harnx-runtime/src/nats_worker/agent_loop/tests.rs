@@ -218,6 +218,7 @@ fn tool_results_entry(call_id: &str) -> SessionLogEntry {
             markdown: None,
             content: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     }

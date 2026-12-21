@@ -260,3 +260,12 @@ homepage: https://example.com
 license: MIT
 version: v1.2.3
 ```
+
+`harnx_min_version` records the oldest `harnx` release the package works with
+(`PackageMetadata::harnx_min_version` in `crates/harnx-core/src/package.rs`). It
+is advisory metadata validated as a known key, not enforced by `harnx-pkg` at
+install time. Bump it whenever package agents, clients, or tool configs adopt a
+new front-matter/config key or require a new runtime feature (for example,
+`max_compactions_without_input` in `0.38.0`): older `harnx` releases ignore
+unrecognized config keys at runtime and `harnx validate` reports them as
+`unknown-key` errors (see [Validating configuration](configuration/validation.md)).

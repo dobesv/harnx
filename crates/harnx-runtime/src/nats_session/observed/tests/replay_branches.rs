@@ -4,7 +4,7 @@ use super::*;
 use harnx_core::{session::ToolOutput, tool::ToolCall};
 use serde_json::json;
 
-fn calls(ids: &[Option<&str>]) -> SessionLogEntry {
+pub(super) fn calls(ids: &[Option<&str>]) -> SessionLogEntry {
     SessionLogEntry::ToolCalls {
         text: String::new(),
         thought: None,
@@ -31,12 +31,13 @@ fn results(ids: &[&str]) -> SessionLogEntry {
                 markdown: None,
                 content: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             })
             .collect(),
     }
 }
 
-fn cancel() -> SessionLogEntry {
+pub(super) fn cancel() -> SessionLogEntry {
     SessionLogEntry::cancel_request("stop".into(), "test".into())
 }
 

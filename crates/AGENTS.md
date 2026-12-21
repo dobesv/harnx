@@ -12,6 +12,7 @@ that matches the change:
 | Model catalog (`crates/harnx/models.yaml`) and variants | [Model catalog maintenance](../docs/development/model-catalog.md) |
 | NATS clients, blob storage, leases, cleanup | [NATS](../docs/development/nats.md), [identity and storage](../docs/development/identity-and-storage.md) |
 | HTTP, A2A, ACP, or MCP session frontends | [Sessions](../docs/development/sessions.md), [Web and HTTP](../docs/development/web.md), [progress](../docs/development/progress.md) |
+| Standalone GitHub diff review (`harnx-review`) | [harnx-review](harnx-review/README.md), [review state API](harnx-review/docs/state-api.md), [Deploying harnx-review](../docs/deployment/review.md) |
 | Terminal and transcript rendering | [Rendering](../docs/development/rendering.md) |
 | OpenTelemetry GenAI spans, content capture, binary placeholders | [Tracing](../docs/development/tracing.md) |
 

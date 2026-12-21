@@ -215,6 +215,18 @@ struct Prepared {
     js: harnx_runtime::nats_event_sink::JetstreamContext,
 }
 
+/// Whether `read` observes exactly what `cut` holds: the same pinned log,
+/// the same bound, and the same retained entries, as a plan advanced to
+/// `cut` would require. An unpinned log doesn't stand in for a pinned one,
+/// and a legacy stream that lost records under the bound reads again.
+fn observes_cut(read: &LocalObserver, cut: &harnx_runtime::nats_session_log::ObserverCut) -> bool {
+    let held = read.replay.cut();
+    held.identity() == cut.identity()
+        && held.upper_sequence() == cut.upper_sequence()
+        && held.retained_tail() == cut.retained_tail()
+        && read.replay.raw().len() as u64 == cut.retained_entries()
+}
+
 // qual:allow(iosp) — Authorization, preflight and prompt pinning must finish before response construction.
 async fn prepare(params: &EventStreamParams<'_>) -> Result<Option<Prepared>> {
     if let Some(error) = &params.subscription.observer_error {
@@ -234,13 +246,42 @@ async fn prepare(params: &EventStreamParams<'_>) -> Result<Option<Prepared>> {
     // `store.get` already rejects a record whose agent doesn't hash to this storage key.
     let metadata = metadata.metadata;
     let observer =
-        SessionObserver::attach(js.clone(), &storage_key, store, metadata.created_at).await?;
-    let initial =
-        Arc::new(LocalObserver::load_cut(params.config, params.key, observer.cut().clone()).await?);
-    crate::ag_ui_local::same_incarnation(params.subscription.observer.as_deref(), &initial)?;
-    if let Ok(source) = initial.source() {
-        source.preflight().await?;
-    }
+        SessionObserver::attach_to_record(js.clone(), &storage_key, store, &metadata).await?;
+    // The fresh cut catches a prompt admitted since the actor's subscribe. When
+    // the log hasn't moved past the subscription's cut, that observer already
+    // describes it, so loading the cut again would only repeat its reads.
+    let previous = params.subscription.observer.as_ref();
+    let reusable = match previous {
+        // A worker may have taken or let go of the lease since the
+        // subscription's read without appending; only a fresh sample can
+        // tell. A projection that failed is prepared again.
+        Some(read) if read.source().is_ok() && observes_cut(read, observer.cut()) => {
+            let lease = crate::worker_lease_sample(&js, &storage_key, params.key.session()).await?;
+            (read.worker_active == lease).then(|| read.clone())
+        }
+        _ => None,
+    };
+    let reused = reusable.is_some();
+    let initial = match reusable {
+        Some(read) => read,
+        None => {
+            let previous = previous.map(|read| &**read);
+            let initial = Arc::new(
+                LocalObserver::load_cut(
+                    previous,
+                    params.config,
+                    params.key,
+                    observer.cut().clone(),
+                )
+                .await?,
+            );
+            crate::ag_ui_local::same_incarnation(previous, &initial)?;
+            if let Ok(source) = initial.source() {
+                source.preflight().await?;
+            }
+            initial
+        }
+    };
     // Subscription selected a pending remote run before this fresh cut. Keep
     // its already-settled branch if completion raced attachment construction.
     let subscribed_pending = params
@@ -250,6 +291,12 @@ async fn prepare(params: &EventStreamParams<'_>) -> Result<Option<Prepared>> {
         .is_some_and(|read| read.pending_prompt_seq.is_some());
     if !subscribed_pending && initial.pending_prompt_seq.is_none() && !initial.worker_active {
         return Ok(None);
+    }
+    // A reused observer's source was checked when the subscription read
+    // it, not since. Remote follow answers from here, so check it before
+    // the response starts.
+    if reused {
+        initial.source()?.preflight().await?;
     }
     let watched = params
         .subscription

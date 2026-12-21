@@ -635,6 +635,8 @@ pub(super) struct App {
 pub(super) struct RenderEntryState {
     pub skip_cache: bool,
     pub spinner_index: usize,
+    /// Size of the folded tool-call run this row stands for, if any.
+    pub fold_count: Option<usize>,
 }
 
 impl RenderEntryState {
@@ -642,7 +644,24 @@ impl RenderEntryState {
         Self {
             skip_cache,
             spinner_index,
+            fold_count: None,
         }
+    }
+
+    pub(super) fn with_fold_count(mut self, fold_count: Option<usize>) -> Self {
+        self.fold_count = fold_count;
+        self
+    }
+
+    /// The ` ×N` marker for a folded run's row.
+    pub(super) fn fold_marker(&self) -> Option<String> {
+        self.fold_count.map(crate::tool_fold::fold_marker)
+    }
+
+    /// Whether a tool-call row may use its render cache. Running rows tick
+    /// and a folded row's marker isn't part of the cache key.
+    pub(super) fn allows_tool_cache(&self, is_running: bool) -> bool {
+        !is_running && self.fold_count.is_none()
     }
 }
 
@@ -1421,6 +1440,13 @@ pub enum TranscriptItem {
         rendered_cache: RenderedCache,
     },
     ErrorText(String),
+    /// A tool call's failure (`ToolEvent::Failed`), owned by that call so
+    /// tool-call run folding can keep it with its call. Renders like
+    /// `ErrorText`.
+    ToolFailure {
+        text: String,
+        tool_call_id: Option<String>,
+    },
     ThoughtText(String),
     /// Tool result body — the full multi-line text extracted from the
     /// MCP `CallToolResult`. Rendered through `markdown_lines` (with a
@@ -1434,6 +1460,9 @@ pub enum TranscriptItem {
         full_detail: Option<String>,
         /// Identity of the subagent reply block; ordinary tool results have no owner.
         subagent_reply_owner: Option<(MonitoredSessionKey, Option<String>)>,
+        /// ID of the tool call this result belongs to, when known. Results
+        /// can land out of order, so tool-call run folding binds them by ID.
+        tool_call_id: Option<String>,
         rendered_cache: RenderedCache,
     },
     StatusLine(String),
@@ -1472,6 +1501,10 @@ pub enum TranscriptItem {
         locations: Vec<ToolLocation>,
         /// Live token usage snapshot reported by the tool during execution.
         usage: Option<CompletionTokenUsage>,
+        /// Coalescing key: live from `ToolEvent::Started`, from history the
+        /// persisted result's key. Consecutive calls sharing a key fold into
+        /// one row at render time (see `tool_fold`).
+        coalesce_key: Option<String>,
     },
     AttachmentHeader(String),
     AttachmentItem(String),
@@ -1483,6 +1516,9 @@ pub enum TranscriptItem {
         status: SubAgentStatus,
         invocation_id: Option<String>,
         progress: Option<SubAgentInvocationProgress>,
+        /// Tool call that produced (or last watched) this invocation, when
+        /// known; falls back to `progress.snapshot.tool_call_id`.
+        tool_call_id: Option<String>,
     },
     /// A selectable link extracted from a markdown block.
     MarkdownLink {

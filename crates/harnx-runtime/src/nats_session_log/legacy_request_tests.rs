@@ -8,61 +8,33 @@ use super::location::{resolve, Freshness, LogLocation};
 use super::*;
 use crate::nats_admin::stream_missing;
 use crate::session_log_layout::SessionLogLayout;
-use futures_util::StreamExt;
 use std::future::Future;
 
-/// Everything the broker routes, seen from one subscription for the whole
-/// test, so no request can fall between two measurements.
-struct Observer {
-    messages: async_nats::Subscriber,
-    /// The connection the calls go out on.
-    calls: async_nats::Client,
-}
-
-const MEASURED: &str = "harnx.test.measured";
-
-impl Observer {
-    async fn start(url: &str, calls: async_nats::Client) -> Self {
-        let observer = async_nats::connect(url).await.unwrap();
-        // The echo the helper waits for is seen by this subscription too;
-        // `requests_of` passes over it as it does any other subject.
-        let messages = subscribe_registered(&observer, ">").await;
-        Self { messages, calls }
-    }
-
-    /// The JetStream API requests `call` makes, with the API prefix and the
-    /// session's stream name taken out, and `PUB` for a publish to the
-    /// session's subject. Requests about anything else, such as the metadata
-    /// bucket, keep their names. A marker sent on the calls' connection after
-    /// the call ends the list: the broker delivers one connection's messages
-    /// in the order it sent them.
-    async fn requests_of<T>(
-        &mut self,
-        log: &NatsSessionLog,
-        call: impl Future<Output = Result<T>>,
-    ) -> Vec<String> {
-        call.await.unwrap();
-        self.calls.publish(MEASURED, "".into()).await.unwrap();
-        self.calls.flush().await.unwrap();
-        let stream = stream_name_for_session(log.storage_key());
-        let subject = subject_for_session(log.storage_key());
-        let mut seen = Vec::new();
-        loop {
-            let message = tokio::time::timeout(READ_TIMEOUT, self.messages.next())
-                .await
-                .expect("the marker arrives")
-                .expect("the subscription stays open");
+/// The JetStream API requests `call` makes, with the API prefix and the
+/// session's stream name taken out, and `PUB` for a publish to the session's
+/// subject. Requests about anything else, such as the metadata bucket, keep
+/// their names.
+async fn requests_of<T>(
+    tap: &mut ApiTap,
+    log: &NatsSessionLog,
+    call: impl Future<Output = Result<T>>,
+) -> Vec<String> {
+    let stream = stream_name_for_session(log.storage_key());
+    let subject = subject_for_session(log.storage_key());
+    tap.routed_by(call)
+        .await
+        .iter()
+        .filter_map(|message| {
             let routed = message.subject.as_str();
-            if routed == MEASURED {
-                return seen;
-            }
             if routed == subject {
-                seen.push("PUB".to_string());
-            } else if let Some(request) = routed.strip_prefix("$JS.API.") {
-                seen.push(request.replace(&stream, "S"));
+                Some("PUB".to_string())
+            } else {
+                routed
+                    .strip_prefix("$JS.API.")
+                    .map(|request| request.replace(&stream, "S"))
             }
-        }
-    }
+        })
+        .collect()
 }
 
 fn expected(requests: &[&str]) -> Vec<String> {
@@ -77,125 +49,109 @@ const KV_GET: &str = "STREAM.MSG.GET.KV_harnx_sessions";
 /// The requests main makes for every public operation, for one handle on a
 /// log holding entries 1 and 2. Appends leave entries behind, so they come
 /// last and are fenced on the tail they find.
-async fn assert_main_requests(observer: &mut Observer, log: &NatsSessionLog) {
+async fn assert_main_requests(tap: &mut ApiTap, log: &NatsSessionLog) {
     // Open the stream, read its bounds, fetch each entry.
     assert_eq!(
-        observer.requests_of(log, log.load_events_async()).await,
+        requests_of(tap, log, log.load_events_async()).await,
         expected(&[INFO, INFO, GET, GET]),
         "load_events"
     );
     assert_eq!(
-        observer
-            .requests_of(log, log.load_events_after_async(1))
-            .await,
+        requests_of(tap, log, log.load_events_after_async(1)).await,
         expected(&[INFO, INFO, GET]),
         "load_events_after"
     );
     assert_eq!(
-        observer.requests_of(log, log.replay_from_async(1)).await,
+        requests_of(tap, log, log.replay_from_async(1)).await,
         expected(&[INFO, INFO, GET]),
         "replay_from"
     );
     // Open, wait for the bound, then the whole load, which opens again.
     assert_eq!(
-        observer
-            .requests_of(log, log.load_events_at_least_async(2))
-            .await,
+        requests_of(tap, log, log.load_events_at_least_async(2)).await,
         expected(&[INFO, INFO, INFO, INFO, GET, GET]),
         "load_events_at_least"
     );
     // Open, the tail, the first sequence, each entry.
     assert_eq!(
-        observer
-            .requests_of(log, log.load_events_latest_async())
-            .await,
+        requests_of(tap, log, log.load_events_latest_async()).await,
         expected(&[INFO, GET, INFO, GET, GET]),
         "load_events_latest"
     );
     assert_eq!(
-        observer
-            .requests_of(log, log.load_window_async(None, None))
-            .await,
+        requests_of(tap, log, log.load_window_async(None, None)).await,
         expected(&[INFO, INFO, GET, GET]),
         "load_window"
     );
     assert_eq!(
-        observer.requests_of(log, log.load_entry_async(2)).await,
+        requests_of(tap, log, log.load_entry_async(2)).await,
         expected(&[INFO, GET]),
         "load_entry"
     );
     assert_eq!(
-        observer.requests_of(log, log.last_entry_async()).await,
+        requests_of(tap, log, log.last_entry_async()).await,
         expected(&[INFO, GET]),
         "last_entry"
     );
     // The stream's info, which opening it returns, holds the tail.
     assert_eq!(
-        observer.requests_of(log, log.tail_number_async()).await,
+        requests_of(tap, log, log.tail_number_async()).await,
         expected(&[INFO]),
         "tail_number"
     );
     // Open the stream, then the consumer the follower reads from.
-    let client = observer.calls.clone();
+    let client = log.jetstream().client();
     assert_eq!(
-        observer
-            .requests_of(log, log.follow_after(&client, 2, None))
-            .await,
+        requests_of(tap, log, log.follow_after(&client, 2, None)).await,
         expected(&[INFO, "CONSUMER.CREATE.S"]),
         "follow_after"
     );
     // Reopened on the log an earlier follower was on: the same requests.
     assert_eq!(
-        observer
-            .requests_of(
-                log,
-                log.follow_after(&client, 2, Some(&FollowedLog::Legacy))
-            )
-            .await,
+        requests_of(
+            tap,
+            log,
+            log.follow_after(&client, 2, Some(&FollowedLog::Legacy))
+        )
+        .await,
         expected(&[INFO, "CONSUMER.CREATE.S"]),
         "follow_after on the same log"
     );
     // Open, check for a retention gap, then as load_events_latest.
     assert_eq!(
-        observer
-            .requests_of(log, log.load_events_latest_required_async())
-            .await,
+        requests_of(tap, log, log.load_events_latest_required_async()).await,
         expected(&[INFO, INFO, GET, INFO, GET, GET]),
         "load_events_latest_required"
     );
     // Every append opens the stream and publishes.
     let tail = 2;
     assert_eq!(
-        observer
-            .requests_of(log, log.append_fenced(&user("f"), tail, "fenced"))
-            .await,
+        requests_of(tap, log, log.append_fenced(&user("f"), tail, "fenced")).await,
         expected(&[INFO, PUB]),
         "append_fenced"
     );
     assert_eq!(
-        observer
-            .requests_of(
-                log,
-                log.append_event_with_expected_last_sequence_async(&user("e"), tail + 1),
-            )
-            .await,
+        requests_of(
+            tap,
+            log,
+            log.append_event_with_expected_last_sequence_async(&user("e"), tail + 1),
+        )
+        .await,
         expected(&[INFO, PUB]),
         "append_event_with_expected_last_sequence"
     );
     assert_eq!(
-        observer
-            .requests_of(log, log.append_event_async(&user("u")))
-            .await,
+        requests_of(tap, log, log.append_event_async(&user("u"))).await,
         expected(&[INFO, PUB]),
         "append_event"
     );
     assert_eq!(
-        observer
-            .requests_of(
-                log,
-                log.append_event_with_message_id_async(&user("m"), new_id()),
-            )
-            .await,
+        requests_of(
+            tap,
+            log,
+            log.append_event_with_message_id_async(&user("m"), new_id()),
+        )
+        .await,
         expected(&[INFO, PUB]),
         "append_event_with_message_id"
     );
@@ -210,21 +166,20 @@ const PUB: &str = "PUB";
 /// dropped.
 async fn legacy_log(
     js: &async_nats::jetstream::Context,
-    observer: &mut Observer,
+    tap: &mut ApiTap,
     with_record: bool,
 ) -> (NatsSessionLog, NatsSessionLog) {
     let id = new_id();
     let creating = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
-    observer
-        .requests_of(&creating, async {
-            creating.append_event_async(&user("one")).await?;
-            creating.append_event_async(&user("two")).await?;
-            if with_record {
-                create_record(js, &record(AGENT, &id, SessionLogLayout::Legacy)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await;
+    requests_of(tap, &creating, async {
+        creating.append_event_async(&user("one")).await?;
+        creating.append_event_async(&user("two")).await?;
+        if with_record {
+            create_record(js, &record(AGENT, &id, SessionLogLayout::Legacy)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await;
     let read_only = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
     (read_only, creating)
 }
@@ -234,20 +189,18 @@ async fn legacy_logs_make_the_requests_they_always_made() {
     let Some((server, js)) = broker().await else {
         return;
     };
-    let mut observer = Observer::start(server.url(), js.client()).await;
+    let tap = &mut ApiTap::start(server.url(), js.client()).await;
     for with_record in [true, false] {
-        let (read_only, _) = legacy_log(&js, &mut observer, with_record).await;
-        assert_main_requests(&mut observer, &read_only).await;
+        let (read_only, _) = legacy_log(&js, tap, with_record).await;
+        assert_main_requests(tap, &read_only).await;
         // Another log for the creating handle, so its appends follow the
         // same two entries.
-        let (_, creating) = legacy_log(&js, &mut observer, with_record).await;
-        assert_main_requests(&mut observer, &creating).await;
+        let (_, creating) = legacy_log(&js, tap, with_record).await;
+        assert_main_requests(tap, &creating).await;
         // Only a handle with a replica count ensures a log; an existing
         // stream is found with the one lookup and no record read.
         assert_eq!(
-            observer
-                .requests_of(&creating, creating.ensure_log_async())
-                .await,
+            requests_of(tap, &creating, creating.ensure_log_async()).await,
             expected(&[INFO]),
             "ensure_log"
         );
@@ -265,26 +218,29 @@ async fn a_legacy_session_whose_record_was_purged_is_refused_as_deleted() {
     let Some((server, js)) = broker().await else {
         return;
     };
-    let mut observer = Observer::start(server.url(), js.client()).await;
+    let tap = &mut ApiTap::start(server.url(), js.client()).await;
 
-    let ensured = deleted_legacy_log(&js, &mut observer).await;
+    let ensured = deleted_legacy_log(&js, tap).await;
     assert_eq!(
-        observer
-            .requests_of(&ensured, refused_as_deleted(ensured.ensure_log_async()))
-            .await,
+        requests_of(
+            tap,
+            &ensured,
+            refused_as_deleted(ensured.ensure_log_async())
+        )
+        .await,
         expected(&[INFO, KV_INFO, KV_GET, INFO, KV_INFO, KV_GET]),
         "ensure_log"
     );
     assert!(!ensured.own_stream_exists().await.unwrap());
 
-    let appended = deleted_legacy_log(&js, &mut observer).await;
+    let appended = deleted_legacy_log(&js, tap).await;
     assert_eq!(
-        observer
-            .requests_of(
-                &appended,
-                refused_as_deleted(appended.append_event_async(&user("again")))
-            )
-            .await,
+        requests_of(
+            tap,
+            &appended,
+            refused_as_deleted(appended.append_event_async(&user("again")))
+        )
+        .await,
         expected(&[INFO, KV_INFO, KV_GET, INFO, KV_INFO, KV_GET]),
         "a first append"
     );
@@ -309,32 +265,27 @@ async fn a_deleted_legacy_session_keeps_its_stream_not_found_errors() {
     let Some((server, js)) = broker().await else {
         return;
     };
-    let mut observer = Observer::start(server.url(), js.client()).await;
+    let tap = &mut ApiTap::start(server.url(), js.client()).await;
 
-    let deleted = deleted_legacy_log(&js, &mut observer)
-        .await
-        .storage_key()
-        .to_owned();
+    let deleted = deleted_legacy_log(&js, tap).await.storage_key().to_owned();
     let open_only = NatsSessionLog::new(js.clone(), deleted);
     assert_eq!(
-        observer
-            .requests_of(&open_only, async {
-                let error = open_only.append_event_async(&user("again")).await;
-                assert!(is_stream_not_found(&error.unwrap_err()));
-                anyhow::Ok(())
-            })
-            .await,
+        requests_of(tap, &open_only, async {
+            let error = open_only.append_event_async(&user("again")).await;
+            assert!(is_stream_not_found(&error.unwrap_err()));
+            anyhow::Ok(())
+        })
+        .await,
         expected(&[INFO, KV_INFO, KV_GET, INFO]),
         "an append"
     );
     assert_eq!(
-        observer
-            .requests_of(&open_only, async {
-                let error = open_only.load_events_latest_required_async().await;
-                assert!(is_stream_not_found(&error.unwrap_err()));
-                anyhow::Ok(())
-            })
-            .await,
+        requests_of(tap, &open_only, async {
+            let error = open_only.load_events_latest_required_async().await;
+            assert!(is_stream_not_found(&error.unwrap_err()));
+            anyhow::Ok(())
+        })
+        .await,
         expected(&[INFO, KV_INFO, KV_GET]),
         "a required read"
     );
@@ -345,21 +296,20 @@ async fn a_deleted_legacy_session_keeps_its_stream_not_found_errors() {
 /// record. The setup's own requests are measured and dropped.
 async fn deleted_legacy_log(
     js: &async_nats::jetstream::Context,
-    observer: &mut Observer,
+    tap: &mut ApiTap,
 ) -> NatsSessionLog {
-    let (_, creating) = legacy_log(js, observer, true).await;
+    let (_, creating) = legacy_log(js, tap, true).await;
     let key = creating.storage_key().to_owned();
-    observer
-        .requests_of(&creating, async {
-            assert_eq!(
-                resolve(js, &key, Freshness::Fresh).await?,
-                LogLocation::Legacy
-            );
-            js.delete_stream(stream_name_for_session(&key)).await?;
-            purge_record(js, &key).await;
-            anyhow::Ok(())
-        })
-        .await;
+    requests_of(tap, &creating, async {
+        assert_eq!(
+            resolve(js, &key, Freshness::Fresh).await?,
+            LogLocation::Legacy
+        );
+        js.delete_stream(stream_name_for_session(&key)).await?;
+        purge_record(js, &key).await;
+        anyhow::Ok(())
+    })
+    .await;
     creating
 }
 
@@ -371,26 +321,24 @@ async fn asking_for_the_own_stream_is_one_lookup_that_creates_nothing() {
     let Some((server, js)) = broker().await else {
         return;
     };
-    let mut observer = Observer::start(server.url(), js.client()).await;
-    let (existing, _) = legacy_log(&js, &mut observer, false).await;
+    let tap = &mut ApiTap::start(server.url(), js.client()).await;
+    let (existing, _) = legacy_log(&js, tap, false).await;
     assert_eq!(
-        observer
-            .requests_of(&existing, async {
-                assert!(existing.own_stream_exists().await?);
-                anyhow::Ok(())
-            })
-            .await,
+        requests_of(tap, &existing, async {
+            assert!(existing.own_stream_exists().await?);
+            anyhow::Ok(())
+        })
+        .await,
         expected(&[INFO]),
         "an existing stream"
     );
     let missing = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
     assert_eq!(
-        observer
-            .requests_of(&missing, async {
-                assert!(!missing.own_stream_exists().await?);
-                anyhow::Ok(())
-            })
-            .await,
+        requests_of(tap, &missing, async {
+            assert!(!missing.own_stream_exists().await?);
+            anyhow::Ok(())
+        })
+        .await,
         expected(&[INFO]),
         "a missing stream"
     );
@@ -409,41 +357,38 @@ async fn asking_whether_the_own_stream_holds_entries_is_one_lookup_that_creates_
     let Some((server, js)) = broker().await else {
         return;
     };
-    let mut observer = Observer::start(server.url(), js.client()).await;
+    let tap = &mut ApiTap::start(server.url(), js.client()).await;
     let empty = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
-    // Measured only so the observer has read the setup's requests before the
+    // Measured only so the tap has read the setup's requests before the
     // lookup under test.
-    observer.requests_of(&empty, empty.ensure_log_async()).await;
+    requests_of(tap, &empty, empty.ensure_log_async()).await;
     assert_eq!(
-        observer
-            .requests_of(&empty, async {
-                assert!(empty.own_stream_exists().await?);
-                assert!(!empty.own_stream_holds_entries().await?);
-                anyhow::Ok(())
-            })
-            .await,
+        requests_of(tap, &empty, async {
+            assert!(empty.own_stream_exists().await?);
+            assert!(!empty.own_stream_holds_entries().await?);
+            anyhow::Ok(())
+        })
+        .await,
         expected(&[INFO, INFO]),
         "an empty stream"
     );
-    let (written, _) = legacy_log(&js, &mut observer, true).await;
+    let (written, _) = legacy_log(&js, tap, true).await;
     assert_eq!(
-        observer
-            .requests_of(&written, async {
-                assert!(written.own_stream_holds_entries().await?);
-                anyhow::Ok(())
-            })
-            .await,
+        requests_of(tap, &written, async {
+            assert!(written.own_stream_holds_entries().await?);
+            anyhow::Ok(())
+        })
+        .await,
         expected(&[INFO]),
         "a stream with an entry"
     );
     let missing = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
     assert_eq!(
-        observer
-            .requests_of(&missing, async {
-                assert!(!missing.own_stream_holds_entries().await?);
-                anyhow::Ok(())
-            })
-            .await,
+        requests_of(tap, &missing, async {
+            assert!(!missing.own_stream_holds_entries().await?);
+            anyhow::Ok(())
+        })
+        .await,
         expected(&[INFO]),
         "a missing stream"
     );

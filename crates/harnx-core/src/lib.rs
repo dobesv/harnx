@@ -13,6 +13,7 @@ pub mod attachments;
 pub mod child_process;
 pub mod cid_url;
 pub mod cli;
+pub mod coalesce;
 pub mod compaction_summary;
 pub mod config_data;
 pub mod config_paths;

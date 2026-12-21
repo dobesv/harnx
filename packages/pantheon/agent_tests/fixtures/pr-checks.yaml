@@ -1,0 +1,3 @@
+- name: github_pr_get_pull_request_checks
+  description: Read CI results.
+  parameters: {type: object}

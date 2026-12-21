@@ -530,3 +530,36 @@ fn annotated_and_wrapped_errors_keep_credentials_redactable() {
         "no reversibly encoded duplicates may survive: {rendered}"
     );
 }
+
+/// With sharing on, the serve attach paths that each resolve the cluster get
+/// one client instead of a connection apiece.
+#[tokio::test]
+async fn serve_attach_paths_share_one_client() -> anyhow::Result<()> {
+    harnx_core::require_nextest();
+    let Some(nats) = harnx_test_bins::spawn_nats_server().await? else {
+        return Ok(());
+    };
+    harnx_runtime::config::share_nats_clients();
+    let sandbox = crate::test_support::TestConfigSandbox::new();
+    sandbox.write_nats_server("shared", &format!("url: {}\n", nats.url()));
+    let config = sandbox.config();
+
+    let first = crate::nats_access::serve_nats_jetstream(&config, "shared").await?;
+    let second = crate::nats_access::serve_nats_jetstream(&config, "shared").await?;
+    let direct = crate::nats_access::serve_nats_client(&config, "shared").await?;
+    // Reaches the cluster through the same resolver; the bucket is absent.
+    assert!(
+        crate::session_access::open_session_metadata_readonly(&config, "shared")
+            .await?
+            .is_none()
+    );
+
+    let ids = [
+        first.client().server_info().client_id,
+        second.client().server_info().client_id,
+        direct.server_info().client_id,
+    ];
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[0], ids[2]);
+    Ok(())
+}

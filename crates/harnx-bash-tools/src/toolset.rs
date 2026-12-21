@@ -9,8 +9,8 @@ use crate::tool_templates;
 use async_trait::async_trait;
 use harnx_sandbox_common::SandboxConfig;
 use harnx_toolset::{
-    ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolProgressHandle, ToolProgressKind,
-    ToolSpec, Toolset,
+    CoalesceRule, ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolProgressHandle,
+    ToolProgressKind, ToolSpec, Toolset,
 };
 use rmcp::model::{CallToolResult, ErrorData, Tool};
 use rmcp::schemars::JsonSchema;
@@ -173,7 +173,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             None,
         )
         .with_script_output(read_log_script_output())
-        .with_output_schema(script_schema::read_log_schema()),
+        .with_output_schema(script_schema::read_log_schema())
+        .with_coalesce(CoalesceRule::new(["execution_id", "stream"])),
         spec::<SpawnCommandParams>(
             "spawn",
             "Spawn a background command, optionally waiting for completion with nested 'wait' options. Omit 'wait' to return an execution_id and log paths immediately. With 'wait', return completed results or partial output on expiry without stopping the process; use the 'wait' tool for more waiting, 'status' to check without waiting, or 'terminate' to stop it. 'wait: {}' waits up to 240 seconds; 'wait.seconds' sets 1 to 240 seconds and 'wait.forever: true' waits until the process exits. A new message for you may end the wait early with 'stopped_by: new_message'; the process keeps running. 'stopped_by: caller_deadline' means your own run deadline is near: report now instead of waiting again. 'timeout_secs' (1 to 86400, default 86400) kills the process at its deadline, which is separate from any wait. Nested head_lines/tail_lines/max_output_bytes/grep filter output. Output is written to separate stdout.log and stderr.log files. Supports shebang lines: if the command starts with #!, the script is executed with the named interpreter automatically.",
@@ -190,7 +191,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             None,
         )
         .with_script_output(pending_script_output())
-        .with_output_schema(script_schema::pending_schema()),
+        .with_output_schema(script_schema::pending_schema())
+        .with_coalesce(CoalesceRule::new(["execution_id"])),
         spec::<WaitParams>(
             "wait",
             "Wait for a spawned background process to exit. Returns the exit code, output metrics, and truncated output. 'seconds' (1 to 240, default 240) bounds the wait; if the process has not exited by then, returns its current status and partial output without killing it. 'forever: true' waits until the process exits. A new message for you may end the wait early with 'stopped_by: new_message'; the process keeps running. 'stopped_by: caller_deadline' means your own run deadline is near: report now instead of waiting again. Use the 'status' tool to check without waiting. Use head_lines/tail_lines/grep to filter output rather than post-processing with shell tools.",
@@ -199,7 +201,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         )
         .with_script_output(pending_script_output())
         .with_output_schema(script_schema::pending_schema())
-        .with_stop_on_new_message(),
+        .with_stop_on_new_message()
+        .with_coalesce(CoalesceRule::new(["execution_id"])),
         spec::<TerminateParams>(
             "terminate",
             "Send a signal to a spawned background process. Default signal is SIGTERM. Supported signals: SIGTERM, SIGKILL, SIGINT, SIGHUP.",
@@ -412,6 +415,28 @@ mod tests {
             .iter()
             .filter(|tool| !matches!(tool.name.as_str(), "exec" | "spawn" | "wait"))
             .all(|tool| tool.timeout_secs.is_none()));
+    }
+
+    #[test]
+    fn polling_tools_declare_coalesce_rules() {
+        let specs = builtin_tool_specs();
+        let rule = |name: &str| {
+            specs
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap()
+                .coalesce_rule()
+                .unwrap()
+        };
+        assert_eq!(rule("wait"), Some(CoalesceRule::new(["execution_id"])));
+        assert_eq!(rule("status"), Some(CoalesceRule::new(["execution_id"])));
+        assert_eq!(
+            rule("read_exec_log"),
+            Some(CoalesceRule::new(["execution_id", "stream"]))
+        );
+        for name in ["exec", "spawn", "terminate", "rollback_file"] {
+            assert_eq!(rule(name), None, "{name}");
+        }
     }
 
     #[test]

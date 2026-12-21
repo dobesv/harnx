@@ -23,6 +23,7 @@ fn result_entry(results: &[(&str, &str, Value)]) -> SessionLogEntry {
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             })
             .collect(),
         timestamp: None,

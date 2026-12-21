@@ -147,6 +147,7 @@ function useMarkdownTableComponents(): Components {
 
 interface HistoryViewerContentProps {
   contentRef: RefObject<HTMLDivElement | null>;
+  sessionKey: string;
   loadState: ReturnType<typeof useHistoryPageLoader>['loadState'];
   onRetry: () => void;
   onOpenEarlier: (seq: number) => void;
@@ -157,6 +158,7 @@ interface HistoryViewerContentProps {
 
 function HistoryViewerContent({
   contentRef,
+  sessionKey,
   loadState,
   onRetry,
   onOpenEarlier,
@@ -197,6 +199,7 @@ function HistoryViewerContent({
         <>
           <MessagesList
             data={loadState.data}
+            sessionKey={sessionKey}
             onShowEarlier={onOpenEarlier}
             markdownComponents={markdownComponents}
           />
@@ -313,6 +316,7 @@ export function ArchivedHistoryViewer({
 
         <HistoryViewerContent
           contentRef={contentRef}
+          sessionKey={`${currentTarget.agent}:${currentTarget.session}`}
           loadState={loadState}
           onRetry={handleRetry}
           onOpenEarlier={handleOpenEarlier}

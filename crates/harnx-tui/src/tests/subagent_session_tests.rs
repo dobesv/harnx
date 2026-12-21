@@ -376,6 +376,7 @@ async fn prompting_a_completed_child_restarts_monitoring_and_tracks_failure() {
             markdown: None,
             input: serde_json::json!({"session_id": key.session_id}),
             locations: vec![],
+            coalesce_key: None,
         })))
         .await
         .unwrap();
@@ -449,6 +450,7 @@ async fn nested_session_harness() -> (TuiTestHarness, MonitoredSessionKey, Monit
                         status: SubAgentStatus::Running,
                         invocation_id: None,
                         progress: None,
+                        tool_call_id: None,
                     },
                 ],
                 status: SubAgentStatus::Running,

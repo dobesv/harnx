@@ -103,6 +103,7 @@ mod history_repair_tests;
 mod history_work_tests;
 mod markdown_link_accessibility_tests;
 mod nats_background_mark_read_tests;
+mod nats_busy_attachment_enqueue_tests;
 mod nats_title_responsiveness_tests;
 mod nats_transcript_ownership_tests;
 mod navigation_failure_policy_tests;
@@ -118,6 +119,7 @@ mod session_picker_match_tests;
 mod shared_session_event_tests;
 mod subagent_session_tests;
 mod thought_rendering_tests;
+mod tool_fold_tests;
 mod tool_live_updates_tests;
 mod turn_activity_tests;
 mod unsettled_write_navigation_tests;
@@ -332,6 +334,29 @@ fn test_config_with_mock_client_and_agent(
         }
     }
     config
+}
+
+// Transcript tests need an advertised tool even when they don't install its
+// provider: missing-provider results still exercise the normal tool row events.
+fn declare_model_tool(config: &GlobalConfig, name: &str) {
+    let declaration = serde_json::from_value(serde_json::json!({
+        "name": name,
+        "description": "Transcript test tool",
+        "parameters": {"type": "object", "properties": {}}
+    }))
+    .unwrap();
+    let mut config = config.write();
+    config.tools = harnx_core::tool::Tools::init_from_mcp(Some(vec![declaration]));
+    config
+        .agent
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec![name.into()]));
+    config
+        .session
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec![name.into()]));
 }
 
 fn non_broker_test_config_with_mock_client_and_agent(
@@ -1258,6 +1283,7 @@ async fn info_agent_overlay_renders_in_tui_snapshot() {
         guard.model = model.clone();
         guard.tools = harnx_runtime::tool::Tools::init_from_mcp(Some(vec![
             harnx_runtime::tool::ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: "alpha_tool".to_string(),
                 description: "Alpha tool".to_string(),
@@ -1271,6 +1297,7 @@ async fn info_agent_overlay_renders_in_tui_snapshot() {
                 kind: None,
             },
             harnx_runtime::tool::ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: "beta_tool".to_string(),
                 description: "Beta tool".to_string(),
@@ -1414,6 +1441,7 @@ async fn structured_system_entries_do_not_insert_blank_lines_between_each_line()
                 markdown: None,
                 input: yaml_to_json("message: hello\nsession_id: abc123"),
                 locations: vec![],
+                coalesce_key: None,
             }),
         )))
         .await
@@ -1461,6 +1489,7 @@ async fn top_level_thinking_stream_coalesces_into_paragraphs_around_tool_calls()
         markdown: None,
         input: yaml_to_json("message: delegate"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -1529,6 +1558,7 @@ async fn sub_agent_thinking_stream_coalesces_into_paragraphs_around_tool_calls()
             markdown: None,
             input: yaml_to_json("message: delegate"),
             locations: vec![],
+            coalesce_key: None,
         }),
     )))
     .await
@@ -1667,6 +1697,7 @@ async fn thinking_stream_coalescing_around_tool_calls_snapshot() {
                 markdown: None,
                 input: yaml_to_json("message: delegate"),
                 locations: vec![],
+                coalesce_key: None,
             }),
         )))
         .await
@@ -1712,6 +1743,7 @@ async fn structured_ui_output_variants_render_in_transcript() {
             markdown: None,
             input: yaml_to_json("message: hello\nsession_id: abc123"),
             locations: vec![],
+            coalesce_key: None,
         }),
     )))
     .await
@@ -1775,6 +1807,7 @@ async fn structured_ui_output_variants_render_in_transcript() {
         markdown: None,
         input: yaml_to_json("command: ls"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -1819,6 +1852,7 @@ async fn nested_subagent_tool_call_renders_with_heading() {
         markdown: None,
         input: yaml_to_json("message: Count files in /tmp"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -1836,6 +1870,7 @@ async fn nested_subagent_tool_call_renders_with_heading() {
             markdown: None,
             input: yaml_to_json("command: ls -1 /tmp | wc -l"),
             locations: vec![],
+            coalesce_key: None,
         }),
     )))
     .await
@@ -2270,6 +2305,7 @@ async fn live_log_seq_assignment_applies_to_tool_calls_started_after_seq_event()
         markdown: None,
         input: yaml_to_json("command: echo hi"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -2342,6 +2378,7 @@ async fn live_log_seq_assignment_applies_to_blocked_tool_calls() {
 async fn test_streaming_with_tool_calls() {
     let config =
         test_config_with_mock_client_and_agent("test-agent", Some("streaming-tool-calls-session"));
+    declare_model_tool(&config, "search");
 
     // First turn: stream text, then make a tool call
     // Second turn: more text after tool result
@@ -4087,6 +4124,7 @@ async fn detach_completes_attachment_names() {
 /// Insta snapshots are taken at several points to allow visual verification
 /// that each activity type appears exactly once (no duplicates).
 #[tokio::test(flavor = "multi_thread")]
+// qual:allow(complexity, max_function_lines=250) reason: "scripted event sequence; each ToolEvent::Started literal lists every field"
 async fn sub_agent_activity_no_duplicates_snapshot() {
     let config = test_config_with_mock_client_and_agent("coordinator", Some("dedup-test-session"));
     let mut harness = TuiTestHarness::with_size(80, 30).await;
@@ -4122,6 +4160,7 @@ async fn sub_agent_activity_no_duplicates_snapshot() {
             markdown: None,
             input: yaml_to_json("message: investigate the data"),
             locations: vec![],
+            coalesce_key: None,
         })))
         .await
         .unwrap();
@@ -4152,6 +4191,7 @@ async fn sub_agent_activity_no_duplicates_snapshot() {
                 markdown: None,
                 input: yaml_to_json("command: find /data -name '*.csv'"),
                 locations: vec![],
+                coalesce_key: None,
             }),
         )))
         .await
@@ -4167,6 +4207,7 @@ async fn sub_agent_activity_no_duplicates_snapshot() {
                 markdown: None,
                 input: yaml_to_json("path: /data/results.csv"),
                 locations: vec![],
+                coalesce_key: None,
             }),
         )))
         .await
@@ -4204,6 +4245,7 @@ async fn sub_agent_activity_no_duplicates_snapshot() {
                 markdown: None,
                 input: yaml_to_json("path: /data/summary.md"),
                 locations: vec![],
+                coalesce_key: None,
             }),
         )))
         .await
@@ -5718,6 +5760,7 @@ async fn tui_renders_started_title_when_template_provides_it() {
         markdown: Some("```sh\n$ ls -la /tmp\n```".into()),
         input: yaml_to_json("command: ls -la /tmp"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -5786,6 +5829,7 @@ async fn tui_falls_back_to_yaml_when_no_template_title() {
         markdown: None,
         input: yaml_to_json("command: ls"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -6031,6 +6075,7 @@ async fn tui_started_template_strips_markers_and_styles_spans() {
         markdown: Some("```sh\n$ ls -la /tmp\n```".into()),
         input: yaml_to_json("command: ls -la /tmp"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -6077,6 +6122,7 @@ async fn tui_started_multiline_command_renders_without_fence_markers() {
         markdown: Some(markdown),
         input: yaml_to_json(&format!("command: '{multiline_cmd}'")),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -6113,6 +6159,7 @@ async fn tui_started_no_template_keeps_yaml_unstyled() {
         markdown: None,
         input: yaml_to_json("flag: _priv_value"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -6278,6 +6325,7 @@ async fn tool_call_display_format() {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     });
     harness.tui().app.transcript.push(TranscriptItem::ToolCall {
         tool_name: "write_file".to_string(),
@@ -6295,6 +6343,7 @@ async fn tool_call_display_format() {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     });
     harness.tui().app.transcript.push(TranscriptItem::ToolCall {
         tool_name: "think".to_string(),
@@ -6310,6 +6359,7 @@ async fn tool_call_display_format() {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     });
     harness.tui().app.transcript.push(TranscriptItem::ToolCall {
         tool_name: "search".to_string(),
@@ -6327,6 +6377,7 @@ async fn tool_call_display_format() {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     });
     harness.render();
     let rendered = normalize_screen(&harness.screen_contents());
@@ -6352,6 +6403,7 @@ fn render_tool_call_markdown_body_suppresses_header() {
             kind: None,
             locations: vec![],
             usage: None,
+            coalesce_key: None,
         },
         false,
         false,
@@ -6380,6 +6432,7 @@ fn render_tool_call_yaml_body_keeps_header() {
             kind: None,
             locations: vec![],
             usage: None,
+            coalesce_key: None,
         },
         false,
         false,
@@ -6410,6 +6463,7 @@ fn render_tool_call_meta_line_precedes_markdown_body() {
             kind: None,
             locations: vec![],
             usage: None,
+            coalesce_key: None,
         },
         true,
         true,
@@ -6441,6 +6495,7 @@ async fn tool_call_with_seq_number() {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     });
     harness.render();
     let rendered = normalize_screen(&harness.screen_contents());
@@ -7390,6 +7445,7 @@ async fn tool_confirmation_show_resolves_declared_call_template() {
         .nats_tool_declarations
         .write()
         .push(harnx_core::tool::ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "templated_tool".to_string(),
             description: String::new(),
@@ -7717,6 +7773,7 @@ async fn test_d4_key_i_copies_tool_call() {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     });
     harness.tui().app.transcript_focus = Some(0);
 
@@ -9360,6 +9417,7 @@ async fn test_browsing_mode_non_navigable_items_visible_not_focusable() {
             subagent_reply_owner: None,
             text: "thinking...".to_string(),
             rendered_cache: None,
+            tool_call_id: None,
         });
     harness
         .tui()
@@ -11267,6 +11325,7 @@ fn make_running_tool_call(tool_name: &str, elapsed_ms: u64) -> TranscriptItem {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     }
 }
 
@@ -11289,6 +11348,7 @@ fn make_running_tool_call_with_id(tool_name: &str, elapsed_ms: u64, id: &str) ->
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     }
 }
 
@@ -11308,6 +11368,7 @@ fn make_completed_tool_call(tool_name: &str, final_elapsed_ms: u64) -> Transcrip
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     }
 }
 
@@ -11444,6 +11505,7 @@ async fn tool_call_timer_completion_correlates_by_id() {
         markdown: None,
         input: serde_json::json!({"path": "/a"}),
         locations: vec![],
+        coalesce_key: None,
     });
     harness.tui().render_agent_event(event1).await;
 
@@ -11457,6 +11519,7 @@ async fn tool_call_timer_completion_correlates_by_id() {
         markdown: None,
         input: serde_json::json!({"path": "/b"}),
         locations: vec![],
+        coalesce_key: None,
     });
     harness.tui().render_agent_event(event2).await;
 
@@ -11557,6 +11620,7 @@ async fn tool_call_timer_failed_stops_timer() {
         markdown: None,
         input: serde_json::json!({"command": "false"}),
         locations: vec![],
+        coalesce_key: None,
     });
     harness.tui().render_agent_event(event).await;
 
@@ -11638,6 +11702,7 @@ mod subagent_tool_timer_tests {
             markdown: None,
             input: serde_json::json!({"command": "echo test"}),
             locations: vec![],
+            coalesce_key: None,
         });
 
         apply_child_event(&mut state, event);
@@ -11672,6 +11737,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"path": "/tmp/test"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -11713,6 +11779,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"command": "false"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -11751,6 +11818,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"pattern": "test"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -11791,6 +11859,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"path": "/a"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -11803,6 +11872,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"path": "/b"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -11855,6 +11925,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"command": "sleep 60"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -11896,6 +11967,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"command": "long-process"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -11935,6 +12007,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"path": "src/lib.rs"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -12051,6 +12124,7 @@ mod subagent_tool_timer_tests {
             kind: None,
             locations: vec![],
             usage: None,
+            coalesce_key: None,
         });
 
         apply_child_event(
@@ -12090,6 +12164,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -12160,6 +12235,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"path": "foo.txt"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -12214,6 +12290,7 @@ mod subagent_tool_timer_tests {
                 markdown: None,
                 input: serde_json::json!({"command": "fail.sh"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
 
@@ -12283,6 +12360,7 @@ async fn freeze_main_unfinished_tool_timers_freezes_running_tools_on_turn_comple
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     });
 
     // Simulate turn completion by calling freeze_main_unfinished_tool_timers indirectly
@@ -12668,7 +12746,15 @@ async fn cid_document_back_resolve_failure_discards_history_and_can_close() {
 }
 
 #[tokio::test]
-async fn cid_html_link_in_plan_opens_sandboxed_system_preview() {
+async fn cid_html_link_in_plan_opens_original_html_in_system_browser() {
+    const HTML: &[u8] = b"<!doctype html>\r\n\
+<meta charset=\"windows-1252\">\r\n\
+<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline'\">\r\n\
+<title>Mockup caf\xe9</title>\r\n\
+<button id=\"mockup-action\" onclick=\"document.getElementById('mockup-status').textContent = 'clicked'\">Run mockup</button>\r\n\
+<p id=\"mockup-status\">ready</p>\r\n\
+<iframe title=\"Original frame\" srcdoc=\"Original &amp; unchanged\"></iframe>\r\n";
+
     let mut tui = Tui::init(&test_config()).await.unwrap();
     let plan = "cid:plan:_/session1/plan";
     let text = "[Review mockup](cid:media:_/session1/fixture)".to_string();
@@ -12679,13 +12765,9 @@ async fn cid_html_link_in_plan_opens_sandboxed_system_preview() {
         text,
         focused_link: Some(0),
     });
+    tui.app.doc_history = vec![("cid:plan:_/session1/index".into(), Some(2))];
     tui.cid_resolve_override = Some(Arc::new(|_| {
-        Box::pin(async {
-            Ok(resolved_blob(
-                "Text/HTML; charset=UTF-8",
-                b"<h1>Review</h1>".to_vec(),
-            ))
-        })
+        Box::pin(async { Ok(resolved_blob("Text/HTML; charset=UTF-8", HTML.to_vec())) })
     }));
     let (opened, received) = std::sync::mpsc::channel();
     tui.detached_open_override = Some(Arc::new(move |path| {
@@ -12699,12 +12781,21 @@ async fn cid_html_link_in_plan_opens_sandboxed_system_preview() {
         .try_recv()
         .expect("HTML file passed to system viewer");
     assert_eq!(path.extension().unwrap(), "html");
-    let html = std::fs::read_to_string(&path).unwrap();
-    assert!(html
-        .contains(r#"<iframe sandbox title="Attachment preview" srcdoc="&lt;h1>Review&lt;/h1>""#));
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(tui.app.doc_view.as_ref().unwrap().url, plan);
-    assert!(tui.app.doc_history.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), HTML);
+    // Export the actual opener artifact before cleanup for an opt-in browser check.
+    if let Some(output) = std::env::var_os("CARGO_HARNX_TUI_HTML_OUT") {
+        std::fs::copy(&path, output).unwrap();
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+    assert!(tui.app.detail_view_open);
+    let view = tui.app.doc_view.as_ref().unwrap();
+    assert_eq!(view.url, plan);
+    assert_eq!(view.focused_link, Some(0));
+    assert_eq!(
+        tui.app.doc_history,
+        vec![("cid:plan:_/session1/index".into(), Some(2))]
+    );
 }
 
 #[tokio::test]
@@ -12800,6 +12891,7 @@ async fn child_cid_resolve_error_stays_in_child_transcript() {
         status: crate::types::SubAgentStatus::Running,
         invocation_id: None,
         progress: None,
+        tool_call_id: None,
     });
     tui.app.transcript_focus = Some(0);
     let mut child_state =

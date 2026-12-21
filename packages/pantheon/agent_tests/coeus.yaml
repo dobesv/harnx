@@ -1,0 +1,51 @@
+agent: coeus
+cases:
+  - name: local discovery and design handoff
+    tool_inventory: fixtures/product-discovery.yaml
+    expect:
+      tools_include:
+        - pendo_session_send
+        - scout_session_send
+        - pytheas_session_send
+        - librarian_session_send
+        - elenchus_session_send
+        - chorus-admin_session_send
+        - chorus-curriculum_session_send
+        - chorus-it_session_send
+        - chorus-student_session_send
+        - chorus-teacher_session_send
+        - techne_session_handoff
+      tools_exclude: [bash_exec, iris_session_send, aporia_session_send, reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
+      prompt_contains: ["# Async Sub-Agent Delegation"]
+      prompt_excludes: ["## Plan Review Feedback", "reviews_feedback", "{{", "{%"]
+  - name: browser plan review with comment handling
+    tool_inventory: fixtures/reviews.yaml
+    expect:
+      tools_include: [reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
+      tools_exclude: [reviews_link]
+      prompt_contains:
+        - "## Plan Review Feedback"
+        - "`reviews_link_plan`"
+        - "`reviews_feedback` before acting"
+        - "`plan_url`, `generation`, `revision` and `byte_offset: 0`"
+        - "`comment_id`"
+        - "`format: submitted_review_json`"
+        - "`next_byte_offset`"
+        - "`byte_offset` with the same target, generation, revision"
+        - "`feedback_changed`"
+        - "restart without revision or byte_offset"
+        - "feedback only, never drafts"
+        - "not for agent feedback retrieval"
+        - "`reviews_reply`"
+        - "`reviews_resolve`"
+      prompt_excludes:
+        - "bash_review_"
+        - "reviews_plan_feedback"
+        - "{{"
+        - "{%"
+  - name: review server cannot resolve comments
+    tool_inventory: fixtures/reviews-without-resolve.yaml
+    expect:
+      tools_include: [reviews_link_plan, reviews_reply]
+      tools_exclude: [reviews_feedback, reviews_resolve]
+      prompt_excludes: ["## Plan Review Feedback", "`reviews_link_plan`", "reviews_feedback"]

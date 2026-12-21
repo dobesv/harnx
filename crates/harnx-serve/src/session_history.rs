@@ -141,3 +141,6 @@ fn query_params(query: Option<&str>) -> anyhow::Result<HistoryParams> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use groups::runtime_note_test_projection;

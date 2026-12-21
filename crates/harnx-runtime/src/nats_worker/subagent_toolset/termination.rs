@@ -415,9 +415,6 @@ async fn finish_completed_turn(
     let cancelled =
         params.result.was_cancelled || params.toolset.turn_has_cancel(&params.result).await;
     let spec = completed_termination_spec(&params.result);
-    let budget_exceeded = spec
-        .as_ref()
-        .is_some_and(|spec| spec.kind == TerminationKind::BudgetExceeded);
     let pending = if !cancelled && spec.is_none() && params.result.error.is_none() {
         pending_summary(params.toolset, &params.result).await?
     } else {
@@ -426,7 +423,7 @@ async fn finish_completed_turn(
     let status = if pending.is_some() {
         SubAgentProgressStatus::Running
     } else {
-        completed_progress_status(&params.result, cancelled, budget_exceeded)
+        completed_progress_status(&params.result, cancelled, spec.as_ref())
     };
     params.reporter.set_pending_interaction(pending);
     let progress = finish_progress(&params.reporter, status).await?;
@@ -506,17 +503,25 @@ fn completed_termination_spec(result: &NatsTurnResult) -> Option<TerminationSpec
             budget: terminal.budget(),
             repetition: terminal.repetition(),
             timeout: terminal.timeout(),
+            compaction_limit: terminal.compaction_limit(),
         })
 }
 
 fn completed_progress_status(
     result: &NatsTurnResult,
     cancelled: bool,
-    budget_exceeded: bool,
+    spec: Option<&TerminationSpec>,
 ) -> SubAgentProgressStatus {
+    // Budget and compaction-limit stops are resumable pauses, not crashes.
+    let resumable_pause = spec.is_some_and(|spec| {
+        matches!(
+            spec.kind,
+            TerminationKind::BudgetExceeded | TerminationKind::CompactionLimit
+        )
+    });
     if cancelled {
         SubAgentProgressStatus::Cancelled
-    } else if budget_exceeded {
+    } else if resumable_pause {
         SubAgentProgressStatus::Done
     } else if super::subagent_turn_failed(result, cancelled) {
         SubAgentProgressStatus::Failed
@@ -568,6 +573,7 @@ struct TerminationSpec {
     kind: TerminationKind,
     budget: Option<u64>,
     repetition: Option<harnx_core::loop_guard::RepetitionTerminal>,
+    compaction_limit: Option<crate::CompactionLimitTerminal>,
 }
 
 fn synthesize_termination(
@@ -592,6 +598,7 @@ fn synthesize_termination(
         thinking_excerpt: None,
         budget: spec.budget,
         repetition: spec.repetition,
+        compaction_limit: spec.compaction_limit,
     })
 }
 
@@ -684,6 +691,7 @@ mod tests {
             TerminationKind::Timeout,
             TerminationKind::BudgetExceeded,
             TerminationKind::Repetition,
+            TerminationKind::CompactionLimit,
         ] {
             let result = synthesize_termination(
                 TerminationSpec {
@@ -693,6 +701,12 @@ mod tests {
                     repetition: (kind == TerminationKind::Repetition).then(|| {
                         harnx_core::loop_guard::RepetitionTerminal::tool_calls("fs_read", 4)
                     }),
+                    compaction_limit: (kind == TerminationKind::CompactionLimit).then_some(
+                        crate::CompactionLimitTerminal {
+                            limit: 2,
+                            compactions: 2,
+                        },
+                    ),
                 },
                 "child",
                 &progress,
@@ -769,7 +783,7 @@ mod tests {
             Some("fs_read")
         );
         assert_eq!(
-            completed_progress_status(&result, false, false),
+            completed_progress_status(&result, false, Some(&spec)),
             SubAgentProgressStatus::Failed
         );
     }
@@ -782,6 +796,58 @@ mod tests {
         assert_eq!(budget.kind, TerminationKind::BudgetExceeded);
         assert_eq!(budget.budget, Some(20));
         assert!(budget.repetition.is_none());
+        let budget_turn = turn_with_error(&crate::budget_terminal_message(21, 20));
+        assert_eq!(
+            completed_progress_status(&budget_turn, false, Some(&budget)),
+            SubAgentProgressStatus::Done
+        );
         assert!(completed_termination_spec(&turn_with_error("boom")).is_none());
+    }
+
+    #[test]
+    fn compaction_limit_stop_is_a_done_compaction_limit_termination() {
+        // The rendered error as recorded by the worker, including overflow wrapping.
+        let error = crate::terminated_result::compaction_limit_error(3, 3)
+            .context("Context overflow: compaction was tried but failed (original error: x)");
+        let result = turn_with_error(&format!("{error:#}"));
+        let spec = completed_termination_spec(&result).expect("compaction-limit spec");
+        assert_eq!(spec.kind, TerminationKind::CompactionLimit);
+        assert_eq!(spec.budget, None);
+        assert!(spec.repetition.is_none());
+        let details = spec
+            .compaction_limit
+            .as_ref()
+            .expect("compaction-limit details");
+        assert_eq!((details.limit, details.compactions), (3, 3));
+        // A resumable pause: the child reports Done, not Failed.
+        assert_eq!(
+            completed_progress_status(&result, false, Some(&spec)),
+            SubAgentProgressStatus::Done
+        );
+        assert_eq!(
+            completed_progress_status(&result, false, None),
+            SubAgentProgressStatus::Failed,
+            "without the stop's spec the same error is an ordinary failure"
+        );
+
+        let sink = InvocationBufferingSink::new(Arc::new(harnx_core::event::NullSink));
+        let progress = SubAgentProgress {
+            pending_interaction: None,
+            invocation_id: "invocation".into(),
+            agent: "helper".into(),
+            session_id: "child".into(),
+            status: SubAgentProgressStatus::Done,
+            elapsed_ms: 10,
+            usage: Default::default(),
+            tool_call_count: 1,
+            title: None,
+            tool_call_id: Some("parent-call".into()),
+        };
+        let synthesized = synthesize_termination(spec, "child", &progress, &sink, None);
+        assert_eq!(synthesized.termination_json()["kind"], "compaction_limit");
+        assert!(synthesized
+            .termination
+            .retry_hint
+            .contains("Send another message to session id `child`"));
     }
 }

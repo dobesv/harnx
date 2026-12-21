@@ -46,6 +46,9 @@ pub(crate) fn fold_new_user_messages_since(
     let mut messages = Vec::new();
     let mut latest_seq = cursor;
     for (seq, entry) in effective_entries {
+        if is_own_turn_resume_row(&entry) {
+            continue;
+        }
         let harnx_core::session::SessionLogEntry::Message {
             id,
             role,
@@ -74,6 +77,23 @@ pub(crate) fn fold_new_user_messages_since(
         latest_seq = Some(advance_cursor(latest_seq, seq));
     }
     (messages, latest_seq)
+}
+
+/// A stop-hook or pending-context resume logs its own user row under a
+/// turn-resume id through the worker's fenced append. That row continues the
+/// running turn: it reached the model already, so it is neither a prompt to
+/// inject mid-turn nor outside input that waits behind the turn (which would
+/// exempt an over-limit compaction from the hard stop and rerun the row as a
+/// new turn). A client's lookalike row has no fence token and stays a prompt.
+fn is_own_turn_resume_row(entry: &harnx_core::session::SessionLogEntry) -> bool {
+    match entry {
+        harnx_core::session::SessionLogEntry::Message {
+            id: Some(id),
+            fence_token: Some(_),
+            ..
+        } => harnx_core::runtime_note::is_turn_resume_message_id(id),
+        _ => false,
+    }
 }
 
 fn advance_cursor(cursor: Option<u64>, seq: u64) -> u64 {
@@ -254,6 +274,38 @@ mod timing_fold_tests {
         // The cursor tracks executable prompts only; the skipped row is
         // re-examined and re-skipped by id on every later fold.
         assert_eq!(latest_seq, Some(1));
+    }
+
+    #[test]
+    fn fold_skips_the_workers_fenced_turn_resume_row_only() {
+        let resume_row = |seq: u64, fence_token: Option<u64>, text: &str| {
+            (
+                seq,
+                SessionLogEntry::Message {
+                    id: Some(harnx_core::runtime_note::new_turn_resume_message_id()),
+                    role: MessageRole::User,
+                    content: MessageContent::Text(text.to_string()),
+                    timestamp: None,
+                    fence_token,
+                },
+            )
+        };
+        let entries: Vec<(u64, SessionLogEntry)> = vec![
+            user_prompt(1, "admitted prompt"),
+            resume_row(2, Some(4), "stop hook says keep going"),
+            resume_row(3, None, "client lookalike"),
+        ];
+
+        let (messages, latest_seq) = fold_new_user_messages_since(&entries, Some(1));
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.content.to_text())
+                .collect::<Vec<_>>(),
+            vec!["client lookalike".to_string()],
+            "the worker's own resume row is not new input; an unfenced lookalike is"
+        );
+        assert_eq!(latest_seq, Some(3));
     }
 
     #[test]

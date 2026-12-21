@@ -70,7 +70,7 @@ use metadata::ensure_session_metadata_claim;
 pub use metadata::{create_or_read_session_metadata, SessionMetadataClaim};
 pub mod interrupt;
 mod observed;
-pub use observed::{ObservedEventSink, ObservedPrompt};
+pub use observed::{observed_activation_may_be_pending, ObservedEventSink, ObservedPrompt};
 mod prompt_append;
 mod steering;
 mod surface_action;
@@ -83,7 +83,7 @@ pub mod fixed_admission;
 pub mod fixed_admission_faults;
 pub use interrupt::{interrupt_session, InterruptOutcome, InterruptRequest};
 #[cfg(test)]
-pub(crate) mod cohort_layout_support;
+mod cohort_layout_support;
 #[cfg(test)]
 mod replay_tests;
 
@@ -738,7 +738,11 @@ impl NatsSession {
         .expect("session_id is valid")
     }
 
-    pub(crate) async fn new_with_resolved_replicas(
+    /// [`Self::new`] for a deployment whose session buckets and logs use
+    /// `replicas` replicas. Public so a service outside the worker, such as
+    /// harnx-review delivering submitted feedback, can append a prompt to an
+    /// existing session the way the worker's own handoff dispatch does.
+    pub async fn new_with_resolved_replicas(
         config: NatsSessionConfig,
         replicas: usize,
         client: async_nats::Client,
@@ -1555,13 +1559,54 @@ impl NatsSession {
         .await
     }
 
+    /// Queue a composed input, such as text with attachments, into the active
+    /// session the same way [`Self::enqueue_text_with_tool_confirmation`]
+    /// queues plain text. Attachments are externalized to the session's
+    /// object store before the append, so the durable row carries `cid:`
+    /// references rather than inline bytes. As with text, the returned
+    /// sequence is authoritative once the append succeeds: on an activation
+    /// error, retry activation only.
+    pub async fn enqueue_input_with_tool_confirmation(
+        &self,
+        input: &crate::config::Input,
+        route: &crate::nats_tool_confirmation::ToolConfirmationRoute,
+    ) -> Result<DurableTextEnqueue> {
+        let mut content = input.message_content();
+        crate::nats_attachments::externalize_message_attachments(
+            crate::nats_attachments::AttachmentLocation::new(
+                &self.jetstream,
+                self.attachment_replicas,
+                &self.session_ref(),
+            ),
+            &mut content,
+            None,
+        )
+        .await?;
+        self.enqueue_content_with_confirmation_subject(content, Some(route.subject()), None)
+            .await
+    }
+
     async fn enqueue_text_with_confirmation_subject(
         &self,
         user_message: &str,
         confirmation_subject: Option<&str>,
         submission_id: Option<&str>,
     ) -> Result<DurableTextEnqueue> {
-        let content = MessageContent::Text(user_message.to_string());
+        self.enqueue_content_with_confirmation_subject(
+            MessageContent::Text(user_message.to_string()),
+            confirmation_subject,
+            submission_id,
+        )
+        .await
+    }
+
+    // qual:allow(iosp) — Moved unchanged from the text-only enqueue: pick the append path for the caller's id, then publish activation separately so an activation failure never re-appends.
+    async fn enqueue_content_with_confirmation_subject(
+        &self,
+        content: MessageContent,
+        confirmation_subject: Option<&str>,
+        submission_id: Option<&str>,
+    ) -> Result<DurableTextEnqueue> {
         let appended = if let Some(submission_id) = submission_id {
             self.append_user_content_with_id(content, submission_id.to_string())
                 .await?
@@ -2212,8 +2257,79 @@ pub fn replay_entries_to_sink_with_decls(
     sink: Arc<dyn AgentEventSink>,
 ) {
     let history_window = active_context_window(entries);
-    for (seq, entry) in entries {
-        render_log_entry_to_sink(entry, *seq, &history_window, decl_map, sink.clone());
+    let replay = ReplayRender::new(decl_map, entries);
+    for (index, (seq, entry)) in entries.iter().enumerate() {
+        render_log_entry_to_sink(
+            entry,
+            *seq,
+            &history_window,
+            &replay.entry(index),
+            sink.clone(),
+        );
+    }
+}
+
+/// Display inputs shared by every entry of one replay.
+struct ReplayRender<'a> {
+    decl_map: &'a HashMap<String, ToolDeclaration>,
+    /// Coalescing keys persisted on the replayed tool results, by the index
+    /// of the `ToolCalls` entry they answer and then by call ID. Providers
+    /// may reuse call IDs across rounds, so a result pairs with the latest
+    /// earlier round holding its ID. Replay never recomputes a key from the
+    /// current declarations: a call whose result has no persisted key
+    /// (legacy, interrupted, refused, or not yet in this slice) replays
+    /// unkeyed.
+    round_keys: HashMap<usize, HashMap<String, String>>,
+}
+
+/// The replay inputs for one entry: shared display state plus the keys
+/// persisted for that entry's round, when it is a `ToolCalls` entry.
+struct ReplayEntry<'a> {
+    decl_map: &'a HashMap<String, ToolDeclaration>,
+    coalesce_keys: Option<&'a HashMap<String, String>>,
+}
+
+impl<'a> ReplayRender<'a> {
+    fn new(
+        decl_map: &'a HashMap<String, ToolDeclaration>,
+        entries: &[(u64, SessionLogEntry)],
+    ) -> Self {
+        let mut open_rounds: HashMap<&str, usize> = HashMap::new();
+        let mut round_keys: HashMap<usize, HashMap<String, String>> = HashMap::new();
+        for (index, (_, entry)) in entries.iter().enumerate() {
+            match entry {
+                SessionLogEntry::ToolCalls { calls, .. } => {
+                    for id in calls.iter().filter_map(|call| call.id.as_deref()) {
+                        open_rounds.insert(id, index);
+                    }
+                }
+                SessionLogEntry::ToolResults { results, .. } => {
+                    for output in results {
+                        let (Some(id), Some(key)) = (&output.id, &output.coalesce_key) else {
+                            continue;
+                        };
+                        if let Some(&round) = open_rounds.get(id.as_str()) {
+                            round_keys
+                                .entry(round)
+                                .or_default()
+                                .insert(id.clone(), key.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            decl_map,
+            round_keys,
+        }
+    }
+
+    fn entry(&self, index: usize) -> ReplayEntry<'_> {
+        ReplayEntry {
+            decl_map: self.decl_map,
+            coalesce_keys: self.round_keys.get(&index),
+        }
     }
 }
 
@@ -2221,7 +2337,7 @@ fn render_log_entry_to_sink(
     entry: &SessionLogEntry,
     physical_seq: u64,
     history_window: &ActiveContextWindow<'_, (u64, SessionLogEntry)>,
-    decl_map: &HashMap<String, ToolDeclaration>,
+    replay: &ReplayEntry<'_>,
     sink: Arc<dyn AgentEventSink>,
 ) {
     let rendered = match entry {
@@ -2230,11 +2346,11 @@ fn render_log_entry_to_sink(
             true
         }
         SessionLogEntry::ToolCalls { text, calls, .. } => {
-            render_tool_calls_entry(text, calls, decl_map, &sink);
+            render_tool_calls_entry(text, calls, replay, &sink);
             true
         }
         SessionLogEntry::ToolResults { results, .. } => {
-            render_tool_results_entry(results, decl_map, &sink);
+            render_tool_results_entry(results, replay.decl_map, &sink);
             false
         }
         SessionLogEntry::Cancel { .. } => {
@@ -2433,11 +2549,17 @@ fn render_message_entry(
 fn render_tool_calls_entry(
     text: &str,
     calls: &[ToolCall],
-    decl_map: &HashMap<String, ToolDeclaration>,
+    replay: &ReplayEntry<'_>,
     sink: &Arc<dyn AgentEventSink>,
 ) {
     use harnx_core::event::{ContentBlock, ToolEvent, ToolKind};
 
+    // Emit calls before the round's text even though live turns stream text
+    // first: moving `text` above `calls` changes `harnx dump session`, ACP
+    // `session/load`, and TUI `session_overlay` ordering. Folding renderers
+    // (`lifecycle.rs`, `history_projection.rs`) read the log directly; ACP
+    // clients handle load order per `crates/harnx-serve/docs/clients.md`.
+    let decl_map = replay.decl_map;
     for call in calls {
         let raw_fallback = match &call.arguments {
             serde_json::Value::Null => String::new(),
@@ -2456,6 +2578,10 @@ fn render_tool_calls_entry(
             markdown,
             input: call.arguments.clone(),
             locations: vec![],
+            coalesce_key: call
+                .id
+                .as_ref()
+                .and_then(|id| replay.coalesce_keys?.get(id).cloned()),
         }));
     }
 
@@ -2615,11 +2741,33 @@ pub(crate) mod test_support {
         agent: &str,
         id: &str,
     ) -> (NatsSession, NatsSessionLog) {
+        let initializer = SessionInitializer::named(agent, Default::default());
+        Box::pin(session_with_log_from(server, initializer, id)).await
+    }
+
+    /// [`session_with_log`] with a stream of its own, for tests of what only
+    /// that layout allows: deleting the stream or single messages from it.
+    pub(crate) async fn legacy_session_with_log(
+        server: &crate::nats_test_common::NatsServerHandle,
+        agent: &str,
+        id: &str,
+    ) -> (NatsSession, NatsSessionLog) {
+        let initializer = SessionInitializer::named(agent, Default::default())
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)
+            .unwrap();
+        Box::pin(session_with_log_from(server, initializer, id)).await
+    }
+
+    async fn session_with_log_from(
+        server: &crate::nats_test_common::NatsServerHandle,
+        initializer: SessionInitializer,
+        id: &str,
+    ) -> (NatsSession, NatsSessionLog) {
         let client = async_nats::connect(server.url()).await.unwrap();
         let js = jetstream::new(client.clone());
         let config = NatsSessionConfig {
             cluster: "local".into(),
-            initializer: SessionInitializer::named(agent, Default::default()),
+            initializer,
             session_id: Some(id.into()),
             activation_route: SessionActivationRoute::ClusterShared,
         };
@@ -3022,7 +3170,13 @@ mod tests {
         };
         let empty: Vec<(u64, SessionLogEntry)> = vec![];
         let window = active_context_window(&empty);
-        render_log_entry_to_sink(&entry, 0, &window, &HashMap::new(), sink.clone());
+        render_log_entry_to_sink(
+            &entry,
+            0,
+            &window,
+            &ReplayRender::new(&HashMap::new(), &[]).entry(0),
+            sink.clone(),
+        );
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         // Test user message
@@ -3035,7 +3189,13 @@ mod tests {
         };
         let empty: Vec<(u64, SessionLogEntry)> = vec![];
         let window = active_context_window(&empty);
-        render_log_entry_to_sink(&entry, 0, &window, &HashMap::new(), sink.clone());
+        render_log_entry_to_sink(
+            &entry,
+            0,
+            &window,
+            &ReplayRender::new(&HashMap::new(), &[]).entry(0),
+            sink.clone(),
+        );
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
@@ -3244,12 +3404,19 @@ mod tests {
                 markdown: Some("rendered summary".to_string()),
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         };
         let empty: Vec<(u64, SessionLogEntry)> = vec![];
         let window = active_context_window(&empty);
-        render_log_entry_to_sink(&entry, 0, &window, &HashMap::new(), sink.clone());
+        render_log_entry_to_sink(
+            &entry,
+            0,
+            &window,
+            &ReplayRender::new(&HashMap::new(), &[]).entry(0),
+            sink.clone(),
+        );
         assert_eq!(count.load(Ordering::SeqCst), 1);
         let events = sink.events.lock().unwrap();
         assert_eq!(events.len(), 1);

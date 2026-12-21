@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use harnx_runtime::observer_replay::ReplayPlan;
 use harnx_runtime::{
     nats_session_log::{DurableObserver, NatsSessionLog, ObserverCut, ObserverIdentityLost},
-    nats_session_metadata::SessionMetadataStore,
+    nats_session_metadata::{SessionMetadata, SessionMetadataStore},
     observer_replay::{EntryDescriptor, EntryKind},
 };
 use std::sync::Arc;
@@ -31,28 +31,18 @@ impl LocalRead {
             .await?
             .ok_or(ObserverIdentityLost::SessionMissing)?;
         let storage_key = key.storage_key();
-        let metadata = store
-            .get(&storage_key)
-            .await?
-            .ok_or(ObserverIdentityLost::SessionMissing)?
-            .metadata;
-        // A cohort cut can read the tail entry. Check the record before
-        // capturing it, then DurableObserver pins that same timestamp.
-        anyhow::ensure!(
-            crate::session_access::AuthorizedIncarnation::admits(
-                authorized,
-                Some(metadata.created_at)
-            ),
-            crate::ag_ui_rpc::INCARNATION_CHANGED
-        );
-        anyhow::ensure!(
-            metadata.base_session().agent_name.as_deref() == Some(key.agent()),
-            ObserverIdentityLost::SessionChanged
-        );
-        let lease = crate::worker_lease_sample(&js, &storage_key, key.session()).await?;
+        // The first lease sample must land before the cut freezes the log's
+        // bound, or a worker that appends its last entries and lets go in
+        // between leaves an in-flight tool call looking abandoned. It can
+        // overlap the record read; a refused record doesn't wait for it.
+        let (metadata, lease) =
+            tokio::try_join!(authorized_record(&store, key, authorized), async {
+                anyhow::Ok(crate::worker_lease_sample(&js, &storage_key, key.session()).await)
+            },)?;
+        let lease = lease?;
         let log = NatsSessionLog::new(js.clone(), storage_key);
         let cut = DurableObserver::new(log, store.clone(), metadata.created_at)
-            .capture_cut_through(through.unwrap_or(u64::MAX))
+            .capture_cut_through_with(&metadata, through.unwrap_or(u64::MAX))
             .await?;
         Ok((
             Self {
@@ -67,8 +57,10 @@ impl LocalRead {
     }
 
     pub async fn finish(self, mut replay: ReplayPlan) -> Result<LocalObserver> {
+        let layout_error = replay.resolve_layout().err();
+        // The negative recheck comes last, so a worker that takes the lease
+        // while attention is repaired still counts as active.
         repair_attention(&replay, &self.store, &self.key.storage_key()).await;
-        let layout_error = Box::pin(replay.resolve_layout()).await.err();
         let worker_active = self.worker_active().await?;
         let admitted_at = self.admission_age(&replay, worker_active).await;
         LocalObserver::from_replay(
@@ -104,6 +96,30 @@ impl LocalRead {
         )
         .await
     }
+}
+
+/// Read the session's record and check it admits this attach. A cohort cut
+/// can read the tail entry, so the record is checked before the capture,
+/// which then pins that same incarnation.
+async fn authorized_record(
+    store: &SessionMetadataStore,
+    key: &SessionKey,
+    authorized: Option<DateTime<Utc>>,
+) -> Result<SessionMetadata> {
+    let metadata = store
+        .get(&key.storage_key())
+        .await?
+        .ok_or(ObserverIdentityLost::SessionMissing)?
+        .metadata;
+    anyhow::ensure!(
+        crate::session_access::AuthorizedIncarnation::admits(authorized, Some(metadata.created_at)),
+        crate::ag_ui_rpc::INCARNATION_CHANGED
+    );
+    anyhow::ensure!(
+        metadata.base_session().agent_name.as_deref() == Some(key.agent()),
+        ObserverIdentityLost::SessionChanged
+    );
+    Ok(metadata)
 }
 
 // Repair follows successful raw coverage, even when later canonical replay fails.

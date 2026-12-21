@@ -65,7 +65,7 @@ jobs:
         # 32-bit Windows (i686-pc-windows-msvc) is dropped too: it is a niche
         # platform now, and the job took 35 minutes of Windows runner time.
 
-        # Every platform builds its binaries in three parallel jobs. With fat
+        # Every platform builds its binaries in four parallel jobs. With fat
         # LTO, each binary's link does whole-program optimisation and codegen
         # on its own, and those links were most of a release build: on the
         # 4-CPU runners, x86_64 Linux spent ~315s on dependencies then 3192
@@ -76,9 +76,14 @@ jobs:
         # harnx-worker, ~2x the others). Putting all of them and
         # harnx-k8s-sandbox-tools in one shard ran their links at once and
         # made the Windows shard take 51 minutes, likely from running out of
-        # the runner's 16 GB. Each package ships the binary named after it,
-        # except harnx-sandbox-common (harnx-sandbox-exec) and
-        # harnx-credentials (harnx-credentials-keygen).
+        # the runner's 16 GB. harnx-review links harnx-runtime for its agent
+        # tools, which took its fat-LTO link from 1.9 to 5.2 GB peak RSS; next to
+        # harnx-worker and harnx-k8s-sandbox-tools that put the worker shard at
+        # about 16.5 GB, so it builds in its own shard. harnx-github-pr-tools
+        # links harnx-runtime too, so it joins harnx-review there rather than
+        # the worker shard. Each package ships the binary
+        # named after it, except harnx-sandbox-common (harnx-sandbox-exec)
+        # and harnx-credentials (harnx-credentials-keygen).
         shard:
         - name: harnx
           packages: >-
@@ -94,6 +99,9 @@ jobs:
           packages: >-
             harnx-worker harnx-k8s-sandbox-tools harnx-grep-tools harnx-mcp-bridge
             harnx-time-tools harnx-pkg harnx-claude-hook-tools
+        - name: review
+          packages: >-
+            harnx-review harnx-github-pr-tools
 
     runs-on: ${{ matrix.platform.os }}
     env:
@@ -262,7 +270,9 @@ jobs:
         with:
           node-version: '26.15.0'
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            review-web/pnpm-lock.yaml
 
       - name: Check Tag
         id: vars
@@ -284,6 +294,14 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
+      - name: Build Review Web UI
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd review-web
+          pnpm install --frozen-lockfile
+          pnpm build
+
       - name: Stage Web UI artifact
         shell: bash
         run: |
@@ -292,11 +310,27 @@ jobs:
           rm -f web-assets-dist/mockServiceWorker.js
           find web-assets-dist -type f -name '*.map' -delete
 
+      - name: Stage Review Web UI artifact
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cp -a review-web/dist/. review-web-assets-dist/
+          rm -f review-web-assets-dist/mockServiceWorker.js
+          find review-web-assets-dist -type f -name '*.map' -delete
+
       - name: Upload Web UI artifact
         uses: actions/upload-artifact@v7
         with:
           name: web-assets-dist
           path: web-assets-dist/
+          if-no-files-found: error
+          include-hidden-files: true
+
+      - name: Upload Review Web UI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-web-assets-dist
+          path: review-web-assets-dist/
           if-no-files-found: error
           include-hidden-files: true
 
@@ -320,6 +354,18 @@ jobs:
           tar -tzf "harnx-web-assets-$VERSION.tar.gz" | grep -E '^\./assets/.*\.js$' > /dev/null
           unzip -Z1 "harnx-web-assets-$VERSION.zip" | grep -Ex '(\./)?index\.html' > /dev/null
 
+          tar --exclude='mockServiceWorker.js' --exclude='*.map' -czf "harnx-review-web-assets-$VERSION.tar.gz" -C review-web/dist .
+          (
+            cd review-web/dist
+            zip -r "$OLDPWD/harnx-review-web-assets-$VERSION.zip" . -x 'mockServiceWorker.js' '*.map'
+          )
+          test -s "harnx-review-web-assets-$VERSION.tar.gz"
+          test -s "harnx-review-web-assets-$VERSION.zip"
+          tar -tzf "harnx-review-web-assets-$VERSION.tar.gz" | grep -x './index.html' > /dev/null
+          tar -tzf "harnx-review-web-assets-$VERSION.tar.gz" | grep -E '^\./assets/.*\.js$' > /dev/null
+          tar -tzf "harnx-review-web-assets-$VERSION.tar.gz" | grep -E '^\./assets/pierreWorker-.*\.js$' > /dev/null
+          unzip -Z1 "harnx-review-web-assets-$VERSION.zip" | grep -Ex '(\./)?index\.html' > /dev/null
+
       - name: Publish Web UI assets
         uses: softprops/action-gh-release@v3
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
@@ -328,6 +374,8 @@ jobs:
           files: |
             harnx-web-assets-${{ steps.vars.outputs.version }}.tar.gz
             harnx-web-assets-${{ steps.vars.outputs.version }}.zip
+            harnx-review-web-assets-${{ steps.vars.outputs.version }}.tar.gz
+            harnx-review-web-assets-${{ steps.vars.outputs.version }}.zip
           prerelease: ${{ steps.vars.outputs.rc == 'true' }}
 
   docker:
@@ -394,7 +442,7 @@ jobs:
         run: |
           missing=0
           for dir in linux-amd64 linux-arm64; do
-            for bin in harnx harnx-serve harnx-worker harnx-attachment-tools harnx-bash-tools harnx-fs-tools harnx-exa-tools harnx-fetch-tools harnx-grep-tools harnx-plans-tools harnx-mcp-bridge harnx-mcp-remote harnx-a2a-server harnx-time-tools harnx-claude-hook-tools harnx-aws-creds harnx-k8s-creds harnx-k8s-sandbox-tools harnx-openapi-tools harnx-pkg harnx-proxy-auth harnx-sandbox-run harnx-sandbox-exec harnx-credentials-keygen; do
+            for bin in harnx harnx-serve harnx-worker harnx-review harnx-github-pr-tools harnx-attachment-tools harnx-bash-tools harnx-fs-tools harnx-exa-tools harnx-fetch-tools harnx-grep-tools harnx-plans-tools harnx-mcp-bridge harnx-mcp-remote harnx-a2a-server harnx-time-tools harnx-claude-hook-tools harnx-aws-creds harnx-k8s-creds harnx-k8s-sandbox-tools harnx-openapi-tools harnx-pkg harnx-proxy-auth harnx-sandbox-run harnx-sandbox-exec harnx-credentials-keygen; do
               if [ ! -f "$dir/$bin" ]; then
                 echo "ERROR: missing $dir/$bin"
                 missing=1
@@ -411,6 +459,15 @@ jobs:
 
       - name: Verify Web UI artifact
         run: test -f web-assets/index.html
+
+      - name: Download Review Web UI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: review-web-assets-dist
+          path: review-web-assets/
+
+      - name: Verify Review Web UI artifact
+        run: test -f review-web-assets/index.html
 
       - name: Build and push harnx-plans-tools
         uses: docker/build-push-action@v7

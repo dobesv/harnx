@@ -77,11 +77,11 @@ async fn preflight_subscription(subscription: &SubscribeResult) -> Result<(), Ag
 }
 
 async fn preflight(read: &LocalObserver) -> anyhow::Result<()> {
-    read.replay.cut().validate().await?;
-    if let Ok(source) = read.source() {
-        source.preflight().await?;
+    // The source's preflight checks the cut's identity itself.
+    match read.source() {
+        Ok(source) => source.preflight().await,
+        Err(_) => read.replay.cut().validate().await,
     }
-    Ok(())
 }
 
 pub(crate) fn same_incarnation(
@@ -105,16 +105,17 @@ async fn hydrate(
     features: SnapshotFeatures,
 ) -> io::Result<()> {
     if let Ok(source) = read.source() {
-        let tokens = source
-            .context_usage(&read.base.model)
-            .await
-            .map_err(io::Error::other)?;
         source
-            .write_hydration(writer, features, Some(tokens), Some(read.base.id.clone()))
+            .write_hydration_for_model(
+                writer,
+                features,
+                &read.base.model,
+                Some(read.base.id.clone()),
+            )
             .await
     } else {
         for event in crate::transcript_snapshot::HistorySnapshot::default().events_for(features) {
-            writer.event(event, false, false).await?;
+            writer.ag_ui_event(event, false, false).await?;
         }
         write_warnings(writer, &read.warnings(&read.base.id)).await?;
         read.controls()

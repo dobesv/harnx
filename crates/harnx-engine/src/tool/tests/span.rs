@@ -35,7 +35,8 @@ fn attribute<'a>(span: &'a SpanData, key: &str) -> Option<&'a OtelValue> {
 fn dispatch_spans(provider: MockToolProvider, call: ToolCall) -> Vec<SpanData> {
     harnx_telemetry::collect_test_spans(|| {
         block_on(async {
-            let ctx = test_context(vec![Arc::new(provider)]);
+            let mut ctx = test_context(vec![Arc::new(provider)]);
+            ctx.allowed_tool_names.insert(call.name.clone());
             let abort_signal = create_abort_signal();
             let parent = tracing::info_span!("parent");
             let _ = eval_tool_calls(&ctx, vec![call], &abort_signal)

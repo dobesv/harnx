@@ -43,7 +43,11 @@ prompt. The body's **last supported message** selects the mode:
   agent/global timeout policy. A deadline stop ends the stream with `RUN_ERROR`;
   manual cancellation still ends with `RUN_FINISHED`.
 - **Promptless join** (no non-empty trailing user message): hydrates with a
-  synthetic `RUN_STARTED` → `session_attach_boundary` → `session_compaction` → `MESSAGES_SNAPSHOT`.
+  synthetic `RUN_STARTED` → `session_attach_boundary` → replacement unit.
+  Without `runtime-notes`, replacement starts `session_compaction` → `MESSAGES_SNAPSHOT`;
+  with it, [explicit snapshot ordering](history.md#runtime-note-display-companions)
+  starts `history_snapshot_start` → `MESSAGES_SNAPSHOT` → `session_compaction`
+  and finishes with `history_runtime_notes` after enabled companions.
   For an idle session it appends
   a synthetic `RUN_FINISHED` and closes, whatever the last turn's outcome
   (`session/get`'s `last_turn` reports it); for a running or interrupted session it
@@ -72,9 +76,13 @@ Same canonical session URL, negotiated into programmatic control.
   ```json
   { "jsonrpc": "2.0", "id": 1, "method": "session/get" }
   ```
-  **Result:** `{ "state": { … }, "history_snapshot": [...], "history_reasoning": { … }, "compaction": { … }, "last_turn": { … }, "history_warnings": [], "capabilities": { "multiClient": true, "persistence": "nats" } }`
+  **Result:** `{ "state": { … }, "history_snapshot": [...], "history_reasoning": { … }, "history_tool_coalesce": { … }, "history_runtime_notes": { … }, "compaction": { … }, "last_turn": { … }, "history_warnings": [], "capabilities": { "multiClient": true, "persistence": "nats" } }`
   `history_reasoning` maps assistant row IDs to the reasoning removed from their
   `content`, or is `{}`. See [Snapshot reasoning](history.md#snapshot-reasoning).
+  `history_tool_coalesce` maps tool call IDs in `history_snapshot` to their
+  coalescing keys, or is `{}`. See [Tool call coalescing](clients.md#tool-call-coalescing).
+  `history_runtime_notes` maps classified user wire IDs in that response to
+  bounded compact labels, or is `{}`. See [Runtime-note display companions](history.md#runtime-note-display-companions).
   `compaction` is optional and omitted until the session has been compacted. See
   [Compacted history snapshots](history.md#compacted-history-snapshots) for its shape.
 

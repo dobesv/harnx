@@ -190,6 +190,8 @@ Sometimes you need agent behavior to adapt based on which tools are available. F
 
 **Single-pass rendering constraint.** File-backed variables (those with `path:` in front-matter) are substituted as literal strings without MiniJinja re-evaluation. Template tags (`{% if %}`, `{{ var }}`) inside fragment files are emitted verbatim, not evaluated. If you need conditional branching, place the `{% if %}` block in the agent body and keep fragments as pure Markdown.
 
+**One workflow per branch (no silent fallback).** When branching on a tool server's resolved tools, have the configured-server branch describe only that server's tools, without fallback or failure-recovery instructions pointing back to an alternative toolset. Leaving fallback advice in the prompt blurs which workflow the model picks and hides a broken tool server instead of surfacing its error (for example, `packages/pantheon/agents/atlas.md` and `sisyphus.md` render `shared/review-feedback-reviews.md` only when `reviews_link` is in `tools`, and say nothing about reviews otherwise).
+
 **Workflow categories.** Pantheon agents use three patterns for sandbox-adaptive prompts:
 
 | Category | When to use | Workflow fragment |

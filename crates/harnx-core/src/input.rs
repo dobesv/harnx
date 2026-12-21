@@ -97,6 +97,18 @@ pub struct Input {
     /// preflight takes it, so it fires at most once and never outlives the
     /// in-memory turn (a cancelled round or a restart doesn't compact).
     pub agent_compaction: Option<crate::tool::AgentCompactRequest>,
+    /// Whether this round delivers new outside input, which exempts it from
+    /// the compaction-without-input limit. `None` lets the loop infer it from
+    /// the input's shape (a fresh local prompt or folded steering counts);
+    /// `Some(true)` marks a worker turn derived from newly admitted messages;
+    /// `Some(false)` marks rounds that carry no new input (tool rounds,
+    /// resumed turns, hook resumes).
+    pub outside_input: Option<bool>,
+    /// Set on the input a stop-hook or pending-context resume starts its new
+    /// round with. `begin_turn` logs that round's user row under a
+    /// turn-resume id (`runtime_note::TURN_RESUME_ID_PREFIX`), so a replay
+    /// after a restart doesn't restart the compaction count at it.
+    pub turn_resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +151,8 @@ impl Input {
             context_size_note: None,
             hook_context: None,
             agent_compaction: None,
+            outside_input: None,
+            turn_resume: false,
         }
     }
 

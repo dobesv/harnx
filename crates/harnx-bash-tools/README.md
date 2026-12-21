@@ -98,6 +98,32 @@ output remains status JSON, not finished-command stdout/stderr. Non-strict
 running script results remain status-only. Fixed-policy templates and JSONL are unchanged.
 See [shared semantics and native/MCP boundaries](../harnx-structure/README.md#explicit-complete-or-error-reads).
 
+## Capture storage privacy
+
+`exec`, `spawn` and command templates always capture stdout and stderr for later
+inspection. Omitting log hints only changes result presentation; it does not
+prevent storage. Captures can contain private review bodies, identities, quoted
+source and replies, as well as other command output.
+
+On Unix, new server log directories and per-execution directories are created
+with mode `0700` before either stream file is opened. The per-execution directory
+blocks traversal by unrelated local users even when its parent is searchable
+and the process uses an ordinary `022` umask. Output, log paths, retention and
+`read_exec_log` behavior are unchanged. This does not isolate processes running
+as the same UID or privileged administrators.
+
+Use a trusted temporary directory: a service-owned private directory or a shared
+sticky directory such as `/tmp`. Do not let unrelated users replace entries in
+its non-sticky ancestors. On non-Unix systems, provision owner-only inheritable
+filesystem ACLs on the server's temporary directory **before startup**, so new
+capture directories and files are private from creation. Filesystems with native
+or extended ACLs must provide equivalent protection; the server does not attest
+ACL grants. Restrictive process umask alone is not the deployment contract.
+
+Existing captures are not migrated or chmodded by this change. Retire previously
+readable logs according to your data-retention policy; restarting the server does
+not revoke access to copies or already-open file descriptors.
+
 ## Output in `bash` scripts
 
 Inside a `bash` tool script, `bash_exec` and the command templates behave like `bash -c`. The command's stdout goes to the script's stdout, its stderr to the script's stderr, and the script sees the command's exit status. A direct call is unchanged: it returns the model-facing report.
@@ -143,6 +169,7 @@ Each command template file contains the following fields:
 | `description` | String (optional) | Human-readable description of the tool advertised to MCP clients. |
 | `parameters` | Map (optional) | Parameter definitions for the tool schema. Defaults to no parameters. |
 | `env` | Map (optional) | Key-value pairs injected directly into the script environment as fixed environment variables. |
+| `env_passthrough` | List of strings (optional) | Host variable names inherited only by this template, including with `--no-sandbox` or `sandbox.enabled: false`. Unset names are omitted. |
 | `sandbox` | Map (optional) | Sandbox capabilities for this template. Omitting this field uses the server's default sandbox allowlist. |
 | `template` | Boolean (optional) | Enable Minijinja rendering of `script` before execution. Default is `false`. |
 | `on_user_message` | String (optional) | Action when a new user message arrives: `ignore` (default) or `terminate` (terminate and reap the foreground process group). Unknown values fail template loading. |
@@ -195,10 +222,15 @@ The `sandbox` block grants template-specific capabilities:
 
 ### Environment key distinction (`env:` vs `sandbox.env:`)
 
-Command templates contain two distinct environment keys that serve different purposes:
+Command templates distinguish fixed values, tool-scoped inheritance, and sandbox-only inheritance:
 
-- **Top-level `env:`** is a map (`{KEY: value}`) that **injects** fixed, static key-value pairs into the script execution environment.
-- **`sandbox.env:`** is a list (`[NAME, ...]`) that **allows through** ambient host environment variables (such as `GH_TOKEN`) that already exist in the server process environment, past the sandbox's deny-by-default environment filter.
+- **Top-level `env:`** is a map (`{KEY: value}`) that injects fixed values into this template's execution environment.
+- **Top-level `env_passthrough:`** is a list (`[NAME, ...]`) that inherits named host values at invocation time, only for this template. It works in both sandboxed and unsandboxed modes. Unset variables stay absent. Names must be nonempty without `=` or NUL. Fixed `env:` values override inherited values; parameters cannot collide with either declaration.
+- **`sandbox.env:`** remains sandbox-only: it inherits named host values only when filesystem sandbox enforcement is enabled for this invocation. `--no-sandbox`, non-Unix platforms, and `sandbox.enabled: false` ignore it, like other sandbox grants.
+
+Template values override server-wide child environment settings; fixed/parameter values override sandbox-only inheritance. Sandbox helpers start with a fixed minimal environment and an absolute helper path pinned at server startup, independent of command `PATH` or `working_dir`. Allowed child values travel through a bounded anonymous stdin file, not the helper's startup environment or argv; the helper consumes and closes that transport before containment and child startup. Generic `exec`/`spawn` never inherit a template's declarations.
+
+Do not put reusable tokens in server-wide `--env`, `HARNX_BASH_ENV_PASSTHROUGH`, or `.env.bash` to authenticate one template: those settings enroll every command. Keep ordinary GitHub auth proxy-mediated and grant raw tokens only to trusted fixed tools that need them. Tool-scoped inheritance prevents automatic forwarding, not access by arbitrary same-UID processes to host secrets: `--no-sandbox` has no filesystem/process isolation, and broad read grants can expose credential files.
 
 ### Canonical example
 

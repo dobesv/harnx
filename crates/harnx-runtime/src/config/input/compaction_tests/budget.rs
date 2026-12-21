@@ -39,6 +39,24 @@ fn budgeted_session(stream: bool) -> (GlobalConfig, Arc<CaptureLog>, Vec<Message
     (config, log, expected)
 }
 
+/// Room the tight budget leaves for the transcript: enough for the kept
+/// context and a shrunk stub, far too little for the 10000-word output.
+const TIGHT_TRANSCRIPT_TOKENS: usize = 200;
+
+/// A summarizer limit whose 90% compaction budget fits the default system
+/// prompt, the 1024-token request overhead and `TIGHT_TRANSCRIPT_TOKENS`.
+/// Derived from the prompt so the test keeps exercising transcript reduction
+/// when the prompt's wording changes; a fixed limit stops fitting the prompt
+/// at all once it grows, and then only the minimum transcript is sent.
+fn tight_limit() -> usize {
+    let model = Model::new("mock", "summarizer");
+    let prompt = model.messages_tokens(&[Message::new(
+        MessageRole::System,
+        MessageContent::Text(crate::config::compaction::DEFAULT_COMPACT_SYSTEM_PROMPT.into()),
+    )]);
+    (prompt + 1024 + TIGHT_TRANSCRIPT_TOKENS) * 100 / 90 + 1
+}
+
 fn summary_client(limit: usize) -> Arc<MockClient> {
     let mut model = Model::new("mock", "summarizer");
     model.data_mut().max_input_tokens = Some(limit);
@@ -122,7 +140,7 @@ fn assert_retention_and_reload(config: &GlobalConfig, log: &CaptureLog, expected
 async fn compaction_budgets_sanitized_complement_without_changing_kept_set() {
     for stream in [false, true] {
         let (config, log, expected) = budgeted_session(stream);
-        let client = summary_client(2400);
+        let client = summary_client(tight_limit());
         let _guard = TestStateGuard::new(Some(client.clone())).await;
         Config::compact_session(&config).await.unwrap();
         let transcript = assert_sanitized_request(&client);

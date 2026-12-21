@@ -1,0 +1,28 @@
+command: harnx-github-pr-tools
+description: >-
+  GitHub pull request tools — watch a pull request so new comments, reviews,
+  failed checks, merge conflicts and its merge or close arrive in the session
+  as messages; read its details, diff, checks, comments and artifacts; edit its
+  title or description, comment on it and publish artifacts.
+
+# Credentials come from the worker's environment: GH_TOKEN, then GITHUB_TOKEN,
+# then `gh auth token`. With none, the server starts and the tools say so.
+# See docs/github-pr-tools.md for the watch settings (HARNX_GITHUB_PR_WATCH_*).
+
+# The poller only runs while this process does. Workers count only running
+# turns as users, so the default 60 s linger would stop it between turns and no
+# watched pull request would be polled while the session waits.
+linger: never
+
+middleware:
+  # Appends the attribution footer to comments posted with
+  # comment_on_pull_request, like the bash_gh_* comment tools in bash.yaml.
+  # Pull request descriptions (update_pull_request) and artifacts stay unfooted.
+  # Opt out per agent with `- name: github-pr-attribution` + `enabled: false`
+  # in its front matter `middleware:`.
+  - name: github-pr-attribution
+    match: '^(?:pantheon__)?github_pr_comment_on_pull_request$'
+    script: middleware/github-attribution.py
+    # Includes time in next, which posts to GitHub.
+    timeout: 10m
+    on_error: deny

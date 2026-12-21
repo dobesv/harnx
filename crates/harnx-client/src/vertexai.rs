@@ -1546,6 +1546,7 @@ mod tests {
     fn tools_are_declared_with_their_full_json_schema() {
         let declaration =
             |name: &str, parameters: serde_json::Value| harnx_core::tool::ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: name.into(),
                 description: format!("{name} tool"),

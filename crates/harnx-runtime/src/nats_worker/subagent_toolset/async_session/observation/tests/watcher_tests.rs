@@ -725,6 +725,7 @@ async fn publish_child_tool_start(client: &async_nats::Client, subject: &str) ->
             markdown: None,
             input: serde_json::json!({}),
             locations: vec![],
+            coalesce_key: None,
         }),
     );
     let bytes = envelope.to_bytes().expect("serialize child advisory");
@@ -823,7 +824,7 @@ async fn watcher_publishes_terminal_for_a_child_settling_after_many_pass_limits(
 /// without inventing a terminal, and its registry entry goes away.
 #[tokio::test]
 async fn mid_run_evidence_gap_stops_the_watcher_without_a_terminal() -> Result<()> {
-    let f = Fixture::new().await?;
+    let f = Fixture::legacy().await?;
     let original = f.dispatch().await?;
     assert_eq!(original.prompt.user_msg_seq(), 1);
     // The hole exists before the watcher starts, but beyond the log's last
@@ -858,7 +859,7 @@ async fn mid_run_evidence_gap_stops_the_watcher_without_a_terminal() -> Result<(
 /// forever (R2-N5).
 #[tokio::test]
 async fn bind_time_evidence_gap_announces_nothing() -> Result<()> {
-    let f = Fixture::new().await?;
+    let f = Fixture::legacy().await?;
     let original = f.dispatch().await?;
     assert_eq!(original.prompt.user_msg_seq(), 1);
     f.append(message("hole", MessageRole::Assistant, "vanishes"))

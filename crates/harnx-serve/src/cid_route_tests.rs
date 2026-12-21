@@ -17,6 +17,8 @@ use crate::{
     cid::CID_CONTENT_SECURITY_POLICY, test_support::TestConfigSandbox, AppResponse, Server,
 };
 
+const HTML_BYTES: &[u8] = b"<!doctype html>\r\n<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline'\"><button onclick=\"this.textContent='clicked'\">Click</button><script>window.mockup = true;</script><!-- caf\xc3\xa9 -->";
+const HTML_MIME: &str = "Text/HTML; charset=utf-8";
 const IMAGE_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const HTML_HASH: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 const MISSING_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -59,13 +61,7 @@ async fn cid_route_fixture() -> Result<Option<CidRouteFixture>> {
     let html = media_url(&session, HTML_HASH);
     let media_store = ensure_attachments_bucket(&jetstream, 1).await?;
     put_media(&media_store, &image, b"png bytes", "image/png").await?;
-    put_media(
-        &media_store,
-        &html,
-        b"<script>alert(1)</script>",
-        "text/html",
-    )
-    .await?;
+    put_media(&media_store, &html, HTML_BYTES, HTML_MIME).await?;
 
     let plan = CidUrl::Plan {
         session,
@@ -211,27 +207,47 @@ async fn get_cid_html_downloads_unless_preview_requested() -> Result<()> {
         return Ok(());
     };
 
-    let response = fixture.get(&fixture.html, None).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
-    assert_eq!(
-        response.headers()[header::CONTENT_DISPOSITION],
-        "attachment"
-    );
-    assert_security_headers(&response);
-    let request = hyper::Request::get(format!("{}?preview", cid_path(&fixture.html)))
-        .body(Full::new(Bytes::new()))?;
-    let preview = fixture.server.get_cid_blob(request).await?;
-    assert_eq!(preview.headers()[header::CONTENT_DISPOSITION], "inline");
-    assert_eq!(preview.headers()[header::CONTENT_TYPE], "text/html");
-    let policy = preview.headers()["Content-Security-Policy"].to_str()?;
-    assert!(policy
-        .split(';')
-        .any(|directive| directive.trim() == "sandbox"));
-    assert_eq!(
-        response_body(preview).await?.as_ref(),
-        b"<script>alert(1)</script>"
-    );
+    for query in [
+        "",
+        "?preview",
+        "?preview=2",
+        "?preview=3",
+        "?preview=2&other=1",
+    ] {
+        let request = hyper::Request::get(format!("{}{query}", cid_path(&fixture.html)))
+            .header(header::IF_NONE_MATCH, format!("\"{HTML_HASH}\""))
+            .body(Full::new(Bytes::new()))?;
+        let response = fixture.server.get_cid_blob(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], HTML_MIME);
+        assert_eq!(response.headers()[header::ETAG], format!("\"{HTML_HASH}\""));
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(response.headers()["X-Content-Type-Options"], "nosniff");
+        if matches!(query, "?preview" | "?preview=2") {
+            assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "inline");
+            assert!(!response.headers().contains_key("Content-Security-Policy"));
+        } else {
+            assert_eq!(
+                response.headers()[header::CONTENT_DISPOSITION],
+                "attachment"
+            );
+            assert_security_headers(&response);
+        }
+        assert_eq!(response_body(response).await?.as_ref(), HTML_BYTES);
+    }
+    for query in ["?preview", "?preview=2"] {
+        let request = hyper::Request::get(format!("{}{query}", cid_path(&fixture.image)))
+            .body(Full::new(Bytes::new()))?;
+        let response = fixture.server.get_cid_blob(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "inline");
+        assert_security_headers(&response);
+        assert_eq!(response_body(response).await?.as_ref(), b"png bytes");
+    }
     Ok(())
 }
 

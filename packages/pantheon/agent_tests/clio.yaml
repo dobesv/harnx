@@ -1,0 +1,20 @@
+agent: clio
+cases:
+  - name: read full records and publish a plan
+    tool_inventory: fixtures/plans.yaml
+    expect:
+      tools_include:
+        - plans_get_plan
+        - plans_get_task
+        - plans_get_note
+        - plans_list_tasks
+        - plans_list_notes
+        - bash_publish_plan
+        - stage_plan_visual
+      prompt_contains:
+        - "`plans_get_plan`"
+        - "`plans_get_task`"
+        - "`plans_get_note`"
+        - 'on_overflow: "error"'
+        - "plan_url:"
+        - "head_sha:"

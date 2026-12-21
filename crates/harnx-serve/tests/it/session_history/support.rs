@@ -130,3 +130,58 @@ pub(super) fn contents(rows: &[Value]) -> Vec<&str> {
 pub(super) fn storage_key(id: &str) -> String {
     harnx_core::session_identity::session_key(Some("allowed"), id)
 }
+
+/// Promptless AG-UI SSE attach, optionally negotiating snapshot features.
+pub(super) async fn attach(f: &Fixture, features: Option<&str>) -> Result<Vec<Value>> {
+    let mut request = f
+        .http
+        .client
+        .post(format!(
+            "{}/v1/agents/allowed/sessions/history",
+            f.http.base
+        ))
+        .header("x-user", "alice")
+        .header("accept", "text/event-stream")
+        .json(&json!({"messages":[]}));
+    if let Some(features) = features {
+        request = request.header("x-harnx-snapshot-features", features);
+    }
+    let response = request.send().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+        .text()
+        .await?
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+pub(super) fn snapshot_index(events: &[Value]) -> usize {
+    events
+        .iter()
+        .position(|event| event["type"] == "MESSAGES_SNAPSHOT")
+        .unwrap()
+}
+
+pub(super) async fn delete_history(f: &Fixture) -> Result<()> {
+    let config = harnx_runtime::config::Config {
+        nats_servers: vec![harnx_runtime::config::NatsServerConfig {
+            user_id: None,
+            name: "local".into(),
+            url: f._nats.url().into(),
+            token: None,
+            replicas: None,
+            tls: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+            ignore_discovered_servers: None,
+            agents: vec![],
+        }],
+        ..Default::default()
+    };
+    harnx_runtime::nats_admin::delete_remote_session(&config, "local", "allowed", "history")
+        .await?;
+    Ok(())
+}

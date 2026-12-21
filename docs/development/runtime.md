@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Contributor guide](README.md)
 
-Change loop guards, invocation deadlines, interruption, or compaction.
+Change tool admission, loop guards, invocation deadlines, interruption, or compaction.
 
 ### Session transcript and middleware argument mutation
 
@@ -12,6 +12,58 @@ already gone (see [Tool parameter schemas](providers.md#tool-parameter-schemas))
 (`crates/harnx-runtime/src/tool.rs`) appends calls before middleware modifies
 arguments before `next`. To assert middleware-injected env or args, read `ToolResults`
 or process output instead.
+
+### Model tool admission and round snapshots
+
+See [Agent tools](../agents/tools.md#tools) for user-facing `use_tools` and `bash_tools` behavior. At runtime, enforcement splits admission, snapshot capture, and inner/operator paths:
+
+- **Exact model admission.** `prepare_tool_call` (`crates/harnx-engine/src/tool.rs`)
+  checks `ctx.allowed_tool_names.contains(&call.name)` when
+  `origin == ToolMiddlewareOrigin::Model` before `work_boundary`, argument
+  parsing, UI emission, middleware, or provider dispatch, returning a recoverable
+  `ToolAdmission::Immediate` error. `ToolCallNext(Value)` rewrites arguments only
+  and `normalize_outer_result` restores the admitted `call`, so one initial gate
+  holds across middleware. `ToolEvalRenderContext::decl_map` keeps broader
+  rendering/provider declarations and is not the admission authority.
+- **Completion snapshots vs. `None` fallback.** `prepare_completion_data`
+  (`crates/harnx-runtime/src/config/input.rs`) stores
+  `Some(select_tools(...).unwrap_or_default())` in `input.resolved_tools`.
+  `model_tool_selection` (`crates/harnx-runtime/src/tool.rs`) takes `Some(...)`
+  verbatim—including `Some(vec![])`, which yields an empty
+  `allowed_tool_names` even if config or NATS discovery changed. Only `None`
+  (HITL resume, orphan repair, or contexts without `model_input`) falls back to
+  `fallback_model_tool_selection`, which reselects against
+  `model_tool_selection_agent` over an isolated `model_tool_selection_catalog`
+  snapshot (provider route names exclude colliding local tools there without
+  authorizing undeclared raw aliases).
+- **Independent `Inner`, `Operator`, and replay paths.** `Inner` calls
+  (`eval_inner_tool_call`) bypass the `Model` gate in `prepare_tool_call`
+  because their callers enforce their own inner allowlists first. `Operator`
+  calls (`eval_operator_tool_call`) enforce `ctx.allowed_tool_names` at entry.
+  In `interaction::evaluate_round` (`crates/harnx-engine/src/tool/interaction.rs`),
+  supplied `completed` results skip `prepare_tool_call`. Journal replay is a
+  separate recovery path: `repair_single_orphan`
+  (`crates/harnx-runtime/src/nats_worker/agent_loop/tool_recovery.rs`) calls
+  `replay_tool_call` directly, outside `evaluate_round`. Unjournaled orphan
+  reruns go through model admission.
+- **Synthetic `bash` slot reservation.** When `model_tools` includes the
+  synthesized `bash` declaration (`synthesized_bash_inner_tools` in
+  `crates/harnx-runtime/src/config/bash_declaration.rs`),
+  `assemble_tool_eval_context` populates `model_bash` so `build_tool_providers`
+  places `BashProvider` active and first ahead of NATS, including on cold
+  resume before live helper discovery. Contexts without a `BashEvalContextSlot`
+  (such as orphan repair) still keep that reservation and fail closed in
+  `BashProvider::context_slot` instead of falling through to a raw `bash` alias.
+- **Captured local Bash helpers fail closed on discovery drift.**
+  `reconcile_captured_bash_helpers` (`crates/harnx-runtime/src/tool.rs`)
+  matches captured helpers against local script declarations and the round's
+  accepted `script_tools` view, without removing distinct base tools whose
+  names already collided with disabled local scripts at preparation. If
+  discovery displaces a local helper with a same-name NATS route, that helper
+  is removed from Bash's inner catalog, so
+  it cannot pass inner admission and silently invoke the replacement alias.
+  Surviving local helpers stay callable. The reconciled catalog remains
+  `Some(...)` even when empty, so synthetic outer `bash` stays reserved.
 
 ### Loop protection
 
@@ -47,10 +99,11 @@ escalates:
   that call can run. That is acceptable because a person is in the loop.
 - A stop persists as the turn's `Error` entry: a sentence plus a
   `harnx:repetition {...}` marker. Match the marker only with
-  `harnx_core::loop_guard::parse_repetition_terminal`. To classify a failed
-  turn, call `harnx_runtime::parse_worker_terminal`, which tries the budget
-  marker and then that one. The sub-agent tool and the CLI one-shot turn the
-  result into `TerminationKind::Repetition`.
+  `harnx_core::loop_guard::parse_repetition_terminal`. To classify any failed
+  turn, call `harnx_runtime::parse_worker_terminal`, which tries timeout,
+  budget, compaction-limit and repetition markers in that order. The sub-agent
+  tool and the CLI one-shot turn a repetition stop into
+  `TerminationKind::Repetition`.
 - `loop_detection.tool_calls` (global or agent front matter) and
   `HARNX_LOOP_DETECTION=0` turn it off. The variable sets all three global
   values, `tool_calls`, `output` and `repeated_results`, and an agent's front
@@ -94,36 +147,81 @@ cannot see it, because it starts over at each compaction. `ResultRepeatGuard`
 its state through a compaction instead. `loop_detection.repeated_results`
 switches it and the list below.
 
-- Results are compared by content alone (`fingerprint_sized` of the output),
-  not by call. The repeats in real sessions used different arguments for the
-  same content, such as another `max_length` on the same URL.
-- Only results of `RESULT_REPEAT_MIN_BYTES` (8 KiB) or more are tracked, at
-  most `RESULT_REPEAT_MAX_TRACKED` per turn, so status polls and small reads
-  are never touched. A result this turn has not seen since the last compaction
-  is `Fresh`, even when it repeats: that is the call guard's business.
-- The first time content from before a compaction comes back, it is returned
-  in full with a note (`ResultVerdict::Reread`). After that it is replaced by
-  a pointer (`EarlierResult::pointer_output`, `"loop_guard": "unchanged"`)
-  carrying the arguments that read the earlier result with
-  `harnx_agent_session_history_read`. `tool_loop_guard::begin_round` allows
-  pointers only when that tool is in the round's `allowed_tool_names`; an agent
-  without it always gets the body, because a pointer it cannot follow is a
-  refusal.
-- `harnx_agent_session_history_read` results are never tracked, so they never
-  get a note or a pointer. A pointer to a history read names another history
-  read, whose result wraps the first one in a log entry: content that is never
-  the same twice, so the pointers only nested. In one Pytheas session the
-  history tool returned 5.2 MB over 288 calls this way, more than `fs_read`.
+- Ordinary results are compared by content alone (`fingerprint_sized` of the
+  output), not by call. The repeats in real sessions used different arguments
+  for the same content, such as another `max_length` on the same URL.
+- `harnx_agent_session_history_read` results are compared by delivered content
+  (`history_read::history_fingerprint`), using `normalize_history_output` to
+  strip only the top-level envelope fields that drift between identical reads:
+  `scanned_through`, `effective_index_max`, and `budget`. It strips them from
+  a page envelope in a `content[].text` JSON object; nested payload keys with
+  those names are kept, and `next_index`/`truncated`/`omitted_ranges`/source
+  fields stay so a read offering new entries is fresh. `structuredContent`,
+  the copy a script's call also gets, is dropped whenever a text block is
+  present (and stripped the same way when it's the only representation), so
+  the same read from a script and from the model hash alike. Plain-text
+  outputs (`view: "body"`) are hashed as they are, except that a header's
+  `; held to N of M bytes to leave room before compaction` budget note is
+  removed; the body, the rest of the header and the continuation stay.
+  History fingerprints use a separate hash domain
+  (`fingerprint_sized_in("harnx-history-read", ...)`), so a history read never
+  shares ladder state with an ordinary tool result holding the same bytes.
+  `ToolRepeatGuard` still receives `fingerprint_sized` of the raw output,
+  unchanged, so drifting metadata keeps unpinned history reads distinct to the
+  call guard.
+- Only results of `RESULT_REPEAT_MIN_BYTES` (8 KiB) or more are tracked (using
+  the normalized size for history reads), at most `RESULT_REPEAT_MAX_TRACKED` per
+  turn, so status polls and small reads are never touched. A result this turn has
+  not seen since the last compaction is `Fresh`, even when it repeats: that is
+  the call guard's business. History reads under 8 KiB — including 4 KiB
+  (`HEADROOM_FLOOR_BYTES`) clamped reads in sessions near or past their
+  compaction threshold — stay `Untracked`. An accepted miss: when the headroom
+  clamp (`session_history/budget.rs`) cuts a page differently (most often just
+  before compaction), the normalized output differs and counts as `Fresh`;
+  post-compaction re-reads normally run with headroom (default 32 KiB pages),
+  so cut points after each compaction match.
+- For ordinary tools, the first time content from before a compaction comes
+  back, it is returned in full with a note (`ResultVerdict::Reread`). After
+  that it is replaced by a pointer (`EarlierResult::pointer_output`,
+  `"loop_guard": "unchanged"`) carrying the arguments that read the earlier
+  result with `harnx_agent_session_history_read`. `tool_loop_guard::begin_round`
+  allows pointers only when that tool is in the round's `allowed_tool_names`;
+  an agent without it always gets the body, because a pointer it cannot follow
+  is a refusal.
+- `harnx_agent_session_history_read` follows a modified ladder
+  (`ResultRepeatGuard::record_history`): `Fresh` (full result) ->
+  `ResultVerdict::Reread` (full result plus a history-specific re-read note
+  starting with `HISTORY_REREAD_NOTE_PREFIX`, which a replay's `strip_note`
+  removes only from history-read results) ->
+  `ResultVerdict::Withheld` (`EarlierResult::withheld_output`, `"loop_guard":
+  "withheld"`). History reads are withheld rather than replaced with a pointer,
+  regardless of `pointers` mode. A pointer to a history read would name another
+  history read whose result wraps the first one in a log entry, so pointers
+  would only nest (PR #3189; the earlier exclusion hid history loops—in one
+  Pytheas session the history tool returned 5.2 MB over 288 calls). The withheld
+  marker carries no `read_arguments` or `search_arguments`, and no
+  `earlier_call_id` or `earlier_entry`: reading that entry back returns the
+  content in a new envelope, which counts as fresh and starts the nesting
+  again. The note tells the model to rely on its notes or narrow with
+  `view: "body"` + `grep`, `offset`, `index_min`, or `select`.
+  `record_history` skips `by_call` `Changed` tracking because the same
+  arguments can legitimately read different rows as the log grows.
 - Three responses in a row that only ask again for results already pointed to
-  end the turn (`POINTER_ROUNDS_BEFORE_STOP`, `RepetitionSource::RepeatedResults`).
-  A first pointer does not count. Counting every pointer ended a replayed
-  review session after three first-time pointers to three different notes,
-  before the agent had been told anything twice. The stop is raised after the
-  round's results are persisted (`FinishedRound::stop` in
+  or history reads already withheld end the turn (`POINTER_ROUNDS_BEFORE_STOP`,
+  `RepetitionSource::RepeatedResults`). A first pointer and a first
+  withholding of a given history item both count as other work (`round.others`,
+  resetting the streak); only subsequent requests for an already pointed or
+  already withheld item increment `round.repeat_pointers`. Counting every first
+  pointer ended a replayed review session after three first-time pointers to
+  three different notes, before the agent had been told anything twice. The stop
+  is raised after the round's results are persisted (`FinishedRound::stop` in
   `execute_tool_round_with_persistence`), so the transcript holds the pointers
-  it follows.
+  and withheld markers it follows.
 - A stored pointer carries `sha256` and `bytes` so the replay knows which
-  content the tool returned. Keep both when changing the pointer's shape.
+  content the tool returned. A withheld history marker carries `sha256` and
+  `bytes` for the normalized history content plus `raw_sha256` and `raw_bytes`
+  for the raw output the call guard saw (`history_read::stored_content`). Keep
+  these fields when changing either marker's shape.
 - Each request after a compaction lists the large archived results after the
   summary (`config/session/earlier_results.rs`, called from
   `config::input::build_messages`). The list is derived from
@@ -190,9 +288,20 @@ switches it and the list below.
   runtime-note row (reserved id) are ignored, as the live guard never sees
   them as messages. `Compress` is the compaction; a manual compaction's
   `CompactRequest` and `CompactResult` restart only the count of identical
-  calls. A stored pointer counts as an execution of its call with the content
-  it names (`record_stored_pointer`), and a result that got a pointer or a
-  repeated-result note reports no call-repeat note, matching `note_repeats`.
+  calls. A stored pointer or withheld marker counts as an execution of its call
+  with the digests it names (`record_stored_pointer` via
+  `history_read::stored_content`: pointers pass the same digest to both guards,
+  while withheld markers pass `raw_sha256` to the call guard and
+  `sha256`/`bytes` to the result guard; a withheld marker is decoded only on a
+  history-read call, since on any other tool those fields came from the
+  tool, and such a result is hashed as that tool's ordinary output, as the
+  live guard does; `history_read::is_harnx_marker`). A withheld read's
+  `withheld_bytes` adds the raw output's size (`raw_bytes` on a stored
+  marker, the serialized output otherwise), the bytes the live run left out;
+  its event's `bytes` is the normalized content size the marker's note names.
+  A result that got a pointer,
+  withheld marker, or repeated-result note reports no call-repeat note, matching
+  `note_repeats`.
 - The guard sees the model's own tool calls. A fetch inside a `bash` script
   is an inner call it never sees, and the script's result differs every time,
   so re-fetching through scripts is not caught.
@@ -386,6 +495,30 @@ A summary is the only place a tool result survives compaction, so `render_tool_o
 To recognize a compaction loop, read the stored summaries (`harnx dump session`): a loop's summaries name files without what they say. `--check-loop-detection` undercounts one, because most re-reads are whole files under `RESULT_REPEAT_MIN_BYTES`. A clearer measure is the share of each compaction cycle's result bytes whose content an earlier cycle already returned: 55 to 80% in looping sessions, near 0% in healthy ones.
 
 Compaction trace rendering is separate from live summarizer media handling. Capture settings must not change summarizer prompts; apply named tool exclusions to the trace copy before flattening. See [tracing](tracing.md).
+
+### Compaction limit (`max_compactions_without_input`)
+
+User-facing behavior is in [Compaction limit](../configuration/behavior.md#compaction-limit). This section covers the mechanism.
+
+**Count.** `Session::compactions_since_prompt` adds one each time a compaction's `Compress` marker is appended, for every compaction kind (threshold, overflow recovery, `CompactRequest`, post-turn maintenance, agent self-compaction). It resets when new outside input reaches the model. Replay rebuilds it (`config/session/replay.rs::ReplayState::count_compactions_since_prompt`), in log order and before row ordering:
+
+- a first-seen executable user prompt with an id sets it to 0;
+- `Compress` adds one;
+- `Clear` sets it to 0 and forgets the seen ids;
+- a prompt id seen before doesn't reset it, because `CompactionLog::append` re-logs kept prompts with their original ids;
+- a prompt without an id doesn't reset it, because legacy and re-logged rows carry none.
+
+**Turn-resume ids.** A stop-hook or pending-context resume logs a user row for its new round. The live count doesn't reset there, so replay mustn't either, or a crash would grant a fresh allowance. `agent_loop/compaction_limit.rs::resume_input` sets `Input::turn_resume`, and `append_user_turn_message` (`config/session/input_append.rs`) then logs the row with the id `turn-resume-v1-<uuid>` (`harnx_core::runtime_note::{TURN_RESUME_ID_PREFIX, new_turn_resume_message_id, is_turn_resume_message_id}`). Replay skips the reset for that prefix. The prefix is deliberately not in `is_runtime_context_id` or `is_reserved_message_id`, so every other consumer still sees an executable prompt. A client that forges the prefix can only stop a replay reset, which makes the rebuilt count higher than the live one. `clear_persisted_round_context` clears `turn_resume`, so later rounds don't inherit it.
+
+**Delivery rounds.** `Input::outside_input` says whether a round delivers new outside input: `None` infers it from the input's shape (a fresh local prompt, folded steering with durable ids, or injected local text), `Some(true)` marks a worker turn derived from newly admitted messages (`nats_worker/daemon_turn_input.rs`), and `Some(false)` marks tool rounds, approval continuations and hook resumes (`compaction_limit::continuation`). Delivery rounds skip all three checks, but compactions inside them still count. Folded steering resets the live count at the start of the round (`begin_round`), because the worker logged those rows before this round's preflight could append a `Compress`. Injected local text and a fresh local prompt are logged only after preflight, so the reset happens where their row is appended (`restart_compaction_count_at_logged_prompt` in `config/session/input_append.rs`, same rule as replay). A preflight compaction in that round counts toward the earlier input, live and in replay alike. A worker delivery round doesn't reset the count in memory. Replay at activation restarts the count at the new prompt, but compactions logged after that prompt (for example, ones a previous turn ran while the prompt waited in the queue) still count, so the restored count can be above 0; the delivery round's exemption is what lets that prompt reach the model.
+
+**Check points.** `compaction_limit::enforce` runs (1) in `begin_round`, from `prepare_round_input`, before preflight compaction can call the summarizer, (2) in `pre_model_call_boundary_passes`, before each model call, and (3) in `agent_loop/overflow.rs::recover`, after the forced compaction and before the retry. It stops when the count reaches the limit (`Config::compaction_limit_for`: agent value, else global, `0` means off).
+
+**Unfolded input.** Worker turns set `AgentLoopContext::pending_input_probe` (`nats_worker/agent_loop`), which reads the durable log for admitted input the turn hasn't folded. When it reports some, `enforce` lets the call through. The next round folds the input and resets the count. The probe uses the same fold as mid-turn steering (`fold_new_user_messages_since` in `nats_worker/agent_loop/selected_input.rs`), which skips the turn's own resume row: a `turn-resume-v1-` id on a row with a fence token, which only the worker's fenced append writes. Without that, a stop-hook or pending-context resume round would look like it had input waiting and skip the stop. An unfenced client row with the same prefix still counts as input. If the probe can't read the log, it reports no pending input and the turn stops. Local modes set no probe, because they fold pending input at the start of the next round.
+
+**Stop.** `terminated_result::compaction_limit_error` returns an `anyhow` error whose text ends with `harnx:compaction_limit {"limit":N,"compactions":M}`. `parse_compaction_limit_terminal` finds the marker with `rfind`, so it survives context wrapping such as the one `overflow::call` adds. `parse_worker_terminal` (`terminated_result/worker_terminal.rs`) maps it to `TerminationKind::CompactionLimit`, serialized as `compaction_limit`. `synthesize_terminated_result` builds the result, and the CLI (`oneshot_nats.rs`) and the sync child path (`subagent_toolset/termination.rs`) map it to exit code 2 and `Done` progress. Asynchronous `session_send`/`session_wait` doesn't go through that parse, so it reports the raw error text as `failure`.
+
+**Known edges.** A crash before any response of a turn can grant at most one extra delivery round, and a test pins that bound. Tests (`agent_loop/tests/compaction_limit_tests.rs`, `tests/it/nats_worker/compaction_limit.rs`) use synthesized crashed logs.
 
 ### Context overflow recovery
 

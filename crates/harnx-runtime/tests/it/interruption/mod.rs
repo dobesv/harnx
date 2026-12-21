@@ -26,7 +26,7 @@ use harnx_core::tool::ToolCall;
 use harnx_runtime::config::session::{SessionAppendSink, INTERRUPTED_TOOL_RESPONSE_ERROR};
 use harnx_runtime::nats_lease::NatsSessionLease;
 use harnx_runtime::nats_session::InterruptOutcome;
-use harnx_runtime::nats_session_log::{stream_name_for_session, NatsSessionLog};
+use harnx_runtime::nats_session_log::NatsSessionLog;
 use harnx_runtime::nats_session_metadata::{SessionInitializer, SessionOverrides};
 use harnx_runtime::nats_worker::{
     publish_session_activate, run_worker_daemon, targeted_worker_ready_subject,
@@ -93,6 +93,7 @@ fn tool_results(id: &str, output: serde_json::Value) -> Entry {
             markdown: None,
             content: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     }
@@ -768,13 +769,9 @@ async fn one_tool_round_adds_bounded_stream_entries_and_no_control_plane_keys() 
     assert_eq!(result.response.as_deref(), Some("counted"));
     assert_eq!(tool.calls.load(Ordering::SeqCst), ROUNDS);
 
-    let messages = js
-        .get_stream(stream_name_for_session(session.storage_key()))
-        .await?
-        .info()
-        .await?
-        .state
-        .messages;
+    // The log's newest entry number is its entry count, wherever the record
+    // says the log is: entries are numbered from 1 and none is deleted here.
+    let messages = log(&js, session.storage_key()).tail_number_async().await?;
     assert!(
         (2 * ROUNDS as u64..=(3 * ROUNDS + 4) as u64).contains(&messages),
         "{ROUNDS} tool rounds cost a call and a result each and no more than {} entries \

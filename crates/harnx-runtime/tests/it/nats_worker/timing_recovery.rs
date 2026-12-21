@@ -476,6 +476,7 @@ async fn direct_turn(
         after_seq_observer: None,
         session_metadata: Some(&store),
         on_tool_round: None,
+        pending_input_probe: None,
         working_dir: None,
     })
     .await

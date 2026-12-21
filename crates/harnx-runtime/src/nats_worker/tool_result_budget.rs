@@ -140,6 +140,7 @@ fn size_error_output(original: &ToolOutput, message: String) -> ToolOutput {
         content: Vec::new(),
         user_surfaces: original.user_surfaces.clone(),
         switch_agent: original.switch_agent.clone(),
+        coalesce_key: original.coalesce_key.clone(),
     }
 }
 
@@ -196,6 +197,7 @@ mod tests {
             markdown: Some("stale markdown".to_string()),
             content: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }
     }
 
@@ -240,7 +242,9 @@ mod tests {
 
     #[tokio::test]
     async fn biggest_output_degrades_and_smaller_siblings_survive() {
-        let entry = tool_results(vec![small("small"), big("big", 4096)]);
+        let mut keyed = big("big", 4096);
+        keyed.coalesce_key = Some("wait-key".to_string());
+        let entry = tool_results(vec![small("small"), keyed]);
         let budget = serialized_len(&entry).unwrap() - 2048;
         let bounded = bound(budget, &entry).await;
         let SessionLogEntry::ToolResults { results, .. } = &bounded else {
@@ -256,6 +260,8 @@ mod tests {
                 .contains("exceeded storage/transport size limit"),
             "{error}"
         );
+        // The degraded result still folds with the run its call started in.
+        assert_eq!(results[1].coalesce_key.as_deref(), Some("wait-key"));
         // The degraded result carries no bulk of its own.
         assert_eq!(results[1].markdown, None);
         assert!(results[1].content.is_empty());

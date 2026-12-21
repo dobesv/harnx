@@ -1,0 +1,15 @@
+- name: metis_session_prompt
+  description: Consult Metis.
+  parameters: {type: object}
+- name: pytheas_session_prompt
+  description: Ask Pytheas to research.
+  parameters: {type: object}
+- name: momus_session_prompt
+  description: Request plan review.
+  parameters: {type: object}
+- name: plans_add_plan
+  description: Create a plan.
+  parameters: {type: object}
+- name: bash_publish_plan
+  description: Publish a plan.
+  parameters: {type: object}

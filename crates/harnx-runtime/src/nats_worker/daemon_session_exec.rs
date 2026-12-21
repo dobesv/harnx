@@ -1361,10 +1361,16 @@ mod attention_tests {
         );
 
         // An ordinary failure still lands in an existing transcript. Failure
-        // recording must not create a stream for an uninitialized session.
-        log.clone()
-            .with_replicas(1)
-            .last_entry_async()
+        // recording must not create a log for an uninitialized session, so the
+        // transcript is made to exist by its first prompt.
+        backend
+            .append_event(&harnx_core::session::SessionLogEntry::Message {
+                id: None,
+                role: harnx_core::message::MessageRole::User,
+                content: harnx_core::message::MessageContent::Text("go".to_string()),
+                timestamp: None,
+                fence_token: None,
+            })
             .await
             .unwrap();
         assert!(WorkerRuntime::record_session_error(

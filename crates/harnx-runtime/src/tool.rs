@@ -15,11 +15,11 @@ pub use harnx_core::tool::{
     extract_user_display_text, render_tool_call_template, render_tool_result_template, JsonSchema,
     SwitchAgentData, ToolCall, ToolDeclaration, ToolResult, ToolUpdatePatch, Tools,
 };
-use harnx_engine::tool::ToolEvalRenderContext;
 pub use harnx_engine::tool::{
     eval_tool_calls, ConfirmToolUseFn, PrepareHandoffFn, PreparedHandoff, ToolCallEmitFn,
     ToolEvalContext, ToolUpdateEmitFn, ToolUseConfirmation,
 };
+use harnx_engine::tool::{StartedCoalesceKeys, ToolEvalRenderContext};
 
 /// The LLM text completion that immediately preceded a tool round.
 /// Groups the assistant output text and optional chain-of-thought together
@@ -301,6 +301,7 @@ async fn build_round_eval_context(
         config: params.config,
         instance_id: params.instance_id,
         agent_use_tools: agent_use_tools.as_deref(),
+        model_input: Some(params.input),
         current_agent_package,
         working_dir: params.working_dir,
         prepare_handoff_fn: params.prepare_handoff_fn.clone(),
@@ -492,8 +493,9 @@ async fn persist_stopped_tool_results(
 }
 
 /// Build tool lifecycle emit closures over a shared declaration map.
-fn build_emit_fns(
+pub(crate) fn build_emit_fns(
     decl_map: &Arc<HashMap<String, ToolDeclaration>>,
+    started_keys: &StartedCoalesceKeys,
 ) -> (
     Arc<ToolCallEmitFn>,
     Arc<ToolCallEmitFn>,
@@ -501,9 +503,10 @@ fn build_emit_fns(
     Arc<ToolUpdateEmitFn>,
 ) {
     let m1 = Arc::clone(decl_map);
+    let keys = started_keys.clone();
     let emit_tool_call_fn: Arc<ToolCallEmitFn> =
         Arc::new(move |call: &ToolCall, json_data: &Value| {
-            emit_tool_call_with_template(call, json_data, &m1);
+            emit_tool_call_with_template(call, json_data, &m1, &keys);
         });
     let m2 = Arc::clone(decl_map);
     let emit_tool_result_fn: Arc<ToolCallEmitFn> =
@@ -619,21 +622,98 @@ async fn build_tool_eval_context_inner(
         params.current_agent_package.as_deref(),
         script_tools_enabled,
     );
-    assemble_tool_eval_context(params, snapshot, provider)
+    let model_tools = model_tool_selection(&params, &config, provider.as_deref());
+    assemble_tool_eval_context(params, snapshot, provider, &model_tools)
+}
+
+fn model_tool_selection<'a>(
+    params: &BuildToolEvalContextParams<'a>,
+    config: &Config,
+    provider: Option<&NatsToolProvider>,
+) -> std::borrow::Cow<'a, [ToolDeclaration]> {
+    // Exact completion names win even when empty or discovery/config changed.
+    // Provider routes and the rendering catalog include undeclared aliases.
+    params
+        .model_input
+        .and_then(|input| input.resolved_tools.as_ref())
+        .map(|tools| std::borrow::Cow::Borrowed(tools.as_slice()))
+        .unwrap_or_else(|| fallback_model_tool_selection(params, config, provider).into())
+}
+
+// HITL resume and orphan reruns may start before completion preparation.
+fn fallback_model_tool_selection(
+    params: &BuildToolEvalContextParams<'_>,
+    config: &Config,
+    provider: Option<&NatsToolProvider>,
+) -> Vec<ToolDeclaration> {
+    let selection = model_tool_selection_catalog(config, provider);
+    let agent = model_tool_selection_agent(params, &selection);
+    selection
+        .select_tools(&agent)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            params
+                .command_bash
+                .as_ref()
+                .map(|inputs| inputs.bash_declaration()),
+        )
+        .collect()
+}
+
+fn model_tool_selection_catalog(config: &Config, provider: Option<&NatsToolProvider>) -> Config {
+    // Isolate this discovery snapshot from the live catalog. Provider routes
+    // exclude colliding local tools but do not authorize undeclared aliases.
+    provider.map_or_else(
+        || config.clone(),
+        |provider| {
+            let mut selection = config.clone();
+            let mut declarations = config.nats_tool_declarations_snapshot();
+            declarations.extend(provider.declarations_for_use_tools(Some("*")));
+            selection.nats_tool_declarations = Arc::new(parking_lot::RwLock::new(declarations));
+            let mut served = config.nats_served_tool_names.read().clone();
+            served.extend(provider.route_names());
+            selection.nats_served_tool_names = Arc::new(parking_lot::RwLock::new(served));
+            selection
+        },
+    )
+}
+
+fn model_tool_selection_agent(
+    params: &BuildToolEvalContextParams<'_>,
+    selection: &Config,
+) -> harnx_core::agent_config::AgentConfig {
+    let mut agent = params
+        .model_input
+        .map(|input| input.agent().clone())
+        .unwrap_or_else(|| selection.tool_selection_agent().into_config());
+    // Explicit round selectors apply only when no model input owns the agent.
+    if let (None, Some(selectors)) = (params.model_input, params.agent_use_tools) {
+        agent.set_use_tools(Some(
+            harnx_core::agent_config::split_tool_selectors(selectors)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ));
+    }
+    agent
 }
 
 fn assemble_tool_eval_context(
     params: BuildToolEvalContextParams<'_>,
     snapshot: ToolRoundSnapshot,
     provider: Option<Arc<NatsToolProvider>>,
+    model_tools: &[ToolDeclaration],
 ) -> ToolEvalContext {
+    let allowed_tool_names = model_tools.iter().map(|tool| tool.name.clone()).collect();
     let decl_map = Arc::new(build_context_decl_map(
         snapshot.declarations,
         &snapshot.provider_declarations,
         params.command_bash.as_ref(),
     ));
+    let started_coalesce_keys = StartedCoalesceKeys::default();
     let (emit_tool_call_fn, emit_tool_result_fn, emit_tool_blocked_fn, emit_tool_update_fn) =
-        build_emit_fns(&decl_map);
+        build_emit_fns(&decl_map, &started_coalesce_keys);
     let mut ctx = ToolEvalContext {
         structured_results: false,
         on_tool_call_completed: None,
@@ -644,13 +724,23 @@ fn assemble_tool_eval_context(
         tool_round: None,
         render: Some(ToolEvalRenderContext {
             decl_map: Arc::clone(&decl_map),
+            started_coalesce_keys,
         }),
-        allowed_tool_names: decl_map.keys().cloned().collect(),
+        allowed_tool_names,
         providers: build_tool_providers(BuildToolProvidersParams {
             config: params.config,
             nats_provider: provider,
             bash_context_slot: params.bash_context_slot,
             command_bash: params.command_bash,
+            model_bash: crate::config::synthesized_bash_inner_tools(model_tools).map(
+                |inner_declarations| crate::bash_provider::CommandBashInputs {
+                    inner_declarations: reconcile_captured_bash_helpers(
+                        &snapshot.config,
+                        &snapshot.script_tools,
+                        inner_declarations,
+                    ),
+                },
+            ),
             extra_base_providers: params.extra_base_providers,
             script_tools: snapshot.script_tools,
             nats_declarations: snapshot.nats_declarations,
@@ -816,6 +906,9 @@ struct BuildToolProvidersParams<'a> {
     nats_provider: Option<Arc<crate::nats_tool_provider::NatsToolProvider>>,
     bash_context_slot: Option<Arc<crate::bash_provider::BashEvalContextSlot>>,
     command_bash: Option<crate::bash_provider::CommandBashInputs>,
+    /// Captured with model admission, including discovered-only helpers on
+    /// cold resume. Some(empty) still reserves synthetic dispatch.
+    model_bash: Option<crate::bash_provider::CommandBashInputs>,
     extra_base_providers: Vec<Arc<dyn ToolProvider>>,
     script_tools: Vec<Arc<crate::config::script_tools::ResolvedScriptTool>>,
     nats_declarations: Vec<ToolDeclaration>,
@@ -827,12 +920,13 @@ fn build_tool_providers(params: BuildToolProvidersParams<'_>) -> Vec<Arc<dyn Too
         nats_provider,
         bash_context_slot,
         command_bash,
+        model_bash,
         extra_base_providers,
         script_tools,
         nats_declarations,
     } = params;
     let operator_command = command_bash.is_some();
-    let (bash_active, bash_inner_declarations) = match command_bash {
+    let (bash_active, bash_inner_declarations) = match command_bash.or(model_bash) {
         Some(inputs) => (true, inputs.inner_declarations),
         None => {
             let guard = config.read();
@@ -1040,6 +1134,50 @@ pub(crate) fn session_json_output(
     result.into()
 }
 
+/// Captured local helpers must still have a dispatchable script implementation.
+/// Match the local declaration, not just its name: a base tool that already
+/// disabled a colliding local script at preparation remains a valid helper.
+fn reconcile_captured_bash_helpers(
+    config: &Config,
+    script_tools: &[Arc<crate::config::script_tools::ResolvedScriptTool>],
+    declarations: Vec<ToolDeclaration>,
+) -> Vec<ToolDeclaration> {
+    declarations
+        .into_iter()
+        .filter(|declaration| {
+            let Some(local) = config.script_tool_catalog().get(&declaration.name) else {
+                return true;
+            };
+            script_tools
+                .iter()
+                .any(|tool| tool.definition().name == declaration.name)
+                || !matches_local_script_declaration(declaration, local.definition())
+        })
+        .collect()
+}
+
+fn matches_local_script_declaration(
+    declaration: &ToolDeclaration,
+    definition: &harnx_core::script_tool::ScriptToolDefinition,
+) -> bool {
+    declaration.description == definition.description
+        && declaration.parameters.as_value() == definition.parameters.as_value()
+        && declaration.call_template == definition.call_template
+        && declaration.result_template == definition.result_template
+        && matches!(
+            (
+                &declaration.prompt,
+                &declaration.mcp_tool_name,
+                &declaration.mcp_server_name,
+                declaration.idempotent_hint,
+                declaration.read_only_hint,
+                &declaration.kind,
+                &declaration.coalesce,
+            ),
+            (None, None, None, Some(false), Some(false), None, None)
+        )
+}
+
 /// Drop declarations whose names belong to script tools, for contexts whose
 /// script provider holds no tools (N1).
 fn filter_script_tools(
@@ -1092,6 +1230,11 @@ fn script_provider_for_round(
     )) as Arc<dyn ToolProvider>
 }
 
+/// Render each result's display markdown from its tool's result template.
+///
+/// Also sets `coalesce_key` from the key the call's Started event carried
+/// (see [`attach_started_coalesce_key`]), so every path that persists results
+/// through here logs the same key the live row was folded under.
 pub(crate) fn populate_result_markdown(
     results: Vec<ToolResult>,
     eval_ctx: &ToolEvalContext,
@@ -1100,6 +1243,7 @@ pub(crate) fn populate_result_markdown(
         .into_iter()
         .map(|mut result| {
             let raw_fallback = tool_result_raw_fallback(&result.output);
+            attach_started_coalesce_key(&mut result, eval_ctx);
             result.markdown = eval_ctx.render.as_ref().and_then(|render| {
                 render_result_for_display(
                     &result.call,
@@ -1111,6 +1255,18 @@ pub(crate) fn populate_result_markdown(
             result
         })
         .collect()
+}
+
+/// Persist the key the call's Started event carried. A call that never
+/// started has none recorded and keeps whatever it had (unkeyed, or a key
+/// restored from a checkpoint).
+pub(crate) fn attach_started_coalesce_key(result: &mut ToolResult, eval_ctx: &ToolEvalContext) {
+    if let Some(key) = eval_ctx.render.as_ref().and_then(|render| {
+        let id = result.call.id.as_deref()?;
+        render.started_coalesce_keys.get(id)
+    }) {
+        result.coalesce_key = Some(key);
+    }
 }
 
 fn tool_result_raw_fallback(output: &Value) -> String {
@@ -1160,10 +1316,15 @@ fn render_result(
 }
 
 /// Emit a tool call event with optional template rendering.
+///
+/// The call's coalescing key is computed here, once, from the parsed
+/// arguments and recorded in `started_keys` so the persisted result carries
+/// the same key the live Started event did.
 fn emit_tool_call_with_template(
     call: &ToolCall,
     json_data: &Value,
     decl_map: &HashMap<String, ToolDeclaration>,
+    started_keys: &StartedCoalesceKeys,
 ) {
     use harnx_core::event::{AgentEvent, ToolEvent, ToolKind};
 
@@ -1174,10 +1335,16 @@ fn emit_tool_call_with_template(
 
     let markdown = render_call(call, json_data, &raw_fallback, decl_map);
 
-    let kind = decl_map
-        .get(&call.name)
-        .and_then(|decl| decl.kind)
-        .unwrap_or(ToolKind::Other);
+    let decl = decl_map.get(&call.name);
+    let kind = decl.and_then(|decl| decl.kind).unwrap_or(ToolKind::Other);
+    let coalesce_key = harnx_core::coalesce::coalesce_key(
+        decl.and_then(|decl| decl.coalesce.as_ref()),
+        &call.name,
+        json_data,
+    );
+    if let Some(id) = call.id.as_deref() {
+        started_keys.record(id, coalesce_key.clone());
+    }
 
     let event = AgentEvent::Tool(ToolEvent::Started {
         id: call.id.clone().unwrap_or_default(),
@@ -1186,6 +1353,7 @@ fn emit_tool_call_with_template(
         markdown,
         input: json_data.clone(),
         locations: Vec::new(),
+        coalesce_key,
     });
 
     if !harnx_core::sink::emit_agent_event(event) && *IS_STDOUT_TERMINAL {
@@ -1340,6 +1508,7 @@ fn default_confirm_tool_use(
 
 #[cfg(test)]
 mod tests {
+    mod model_permissions;
     use super::*;
     use crate::config::Config;
     use crate::config::ConfigLock;
@@ -1389,6 +1558,7 @@ mod tests {
             nats_provider: None,
             bash_context_slot: None,
             command_bash: None,
+            model_bash: None,
             extra_base_providers: Vec::new(),
             script_tools: Vec::new(),
             nats_declarations: Vec::new(),
@@ -1402,6 +1572,7 @@ mod tests {
             nats_provider: None,
             bash_context_slot: None,
             command_bash: None,
+            model_bash: None,
             extra_base_providers: Vec::new(),
             script_tools: Vec::new(),
             nats_declarations: Vec::new(),
@@ -1426,6 +1597,7 @@ mod tests {
             command_bash: Some(crate::bash_provider::CommandBashInputs {
                 inner_declarations: Vec::new(),
             }),
+            model_bash: None,
             extra_base_providers: Vec::new(),
             script_tools: Vec::new(),
             nats_declarations: Vec::new(),
@@ -1649,6 +1821,7 @@ mod tests {
         result_template: Option<&str>,
     ) -> ToolDeclaration {
         ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: name.to_string(),
             description: String::new(),
@@ -1710,7 +1883,7 @@ mod tests {
         let args = json!({"command": "ls -la"});
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_call_with_template(&call, &args, &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1, "expected one Started event");
             match &events[0] {
@@ -1741,7 +1914,7 @@ mod tests {
         let args = json!({"x": 1});
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_call_with_template(&call, &args, &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1759,6 +1932,7 @@ mod tests {
 
         // Declaration with kind
         let decl = ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "fs_read".to_string(),
             description: String::new(),
@@ -1781,7 +1955,12 @@ mod tests {
         );
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &json!({"path": "/tmp/file.txt"}), &decl_map);
+            emit_tool_call_with_template(
+                &call,
+                &json!({"path": "/tmp/file.txt"}),
+                &decl_map,
+                &Default::default(),
+            );
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1800,6 +1979,7 @@ mod tests {
 
         // Declaration without kind
         let decl = ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "unknown_tool".to_string(),
             description: String::new(),
@@ -1822,7 +2002,7 @@ mod tests {
         );
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &json!({}), &decl_map);
+            emit_tool_call_with_template(&call, &json!({}), &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1848,7 +2028,7 @@ mod tests {
         );
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &json!({}), &decl_map);
+            emit_tool_call_with_template(&call, &json!({}), &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1947,6 +2127,33 @@ mod tests {
         assert!(result.is_none(), "no result_template => should return None");
     }
 
+    /// Started keys are keyed by call id. A later call that reuses an id but
+    /// has no key must clear the earlier entry, or its result would persist
+    /// a key its Started event never carried.
+    #[test]
+    fn an_unkeyed_call_reusing_an_id_clears_the_earlier_started_key() {
+        let mut keyed = make_decl_with_templates("keyed_tool", None, None);
+        keyed.coalesce = Some(harnx_core::tool::CoalesceRule::new(Vec::<String>::new()));
+        let mut decl_map = HashMap::new();
+        decl_map.insert("keyed_tool".to_string(), keyed);
+        decl_map.insert(
+            "plain_tool".to_string(),
+            make_decl_with_templates("plain_tool", None, None),
+        );
+        let decl_map = Arc::new(decl_map);
+        let keys = StartedCoalesceKeys::default();
+        let (emit_call, ..) = build_emit_fns(&decl_map, &keys);
+        with_recording_sink(|_sink| {
+            let first = ToolCall::new("keyed_tool".into(), json!({}), Some("c1".into()), None);
+            emit_call(&first, &json!({}));
+            assert!(keys.get("c1").is_some(), "the keyed call recorded its key");
+
+            let reused = ToolCall::new("plain_tool".into(), json!({}), Some("c1".into()), None);
+            emit_call(&reused, &json!({}));
+        });
+        assert_eq!(keys.get("c1"), None);
+    }
+
     #[test]
     fn populate_result_markdown_renders_templates_and_leaves_missing_templates_none() {
         let mut decl_map = HashMap::new();
@@ -1964,6 +2171,7 @@ mod tests {
             tool_round: None,
             render: Some(ToolEvalRenderContext {
                 decl_map: Arc::new(decl_map),
+                started_coalesce_keys: Default::default(),
             }),
             providers: Vec::new(),
             allowed_tool_names: HashSet::new(),
@@ -2010,7 +2218,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let captured = harnx_core::sink::with_agent_event_sink(sink.clone(), async {
             let declarations = Arc::new(HashMap::new());
-            build_emit_fns(&declarations).3
+            build_emit_fns(&declarations, &Default::default()).3
         })
         .await;
 
@@ -2100,7 +2308,7 @@ result_template: >-
         let result = json!({"issues": [{"key": "X-1"}, {"key": "X-2"}]});
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_call_with_template(&call, &args, &decl_map, &Default::default());
             emit_tool_result_with_template(&call, &result, &decl_map);
             // A failed run has no `issues`; the template shows its error.
             let failure = json!({"is_error": true, "error": "script tool 'jira_issue_search' timed out after 5s"});

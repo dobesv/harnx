@@ -34,11 +34,14 @@ pub(crate) mod session_persistence;
 pub(crate) mod session_timing;
 pub(crate) mod session_tool_results;
 mod settings_split;
+mod shared_nats_clients;
 mod tool_selection;
 pub(crate) use tool_selection::{is_bash_inner_tool_allowed, selector_matcher};
 mod tool_servers_split;
 
-pub(crate) use self::bash_declaration::{synthesize_bash_declaration, BASH_TOOL_NAME};
+pub(crate) use self::bash_declaration::{
+    synthesize_bash_declaration, synthesized_bash_inner_tools, BASH_TOOL_NAME,
+};
 pub(crate) use self::compaction::is_turn_prompt;
 pub use self::env_split::load_env_file;
 pub use self::event_hooks::{ResolvedEventHook, ResolvedEventHooks};
@@ -47,7 +50,8 @@ pub use self::nats_split::{
     nats_routing_from_env, resolve_local_nats_server_config, NatsRouting, NatsServerConfig,
 };
 pub use self::paths_split::SessionAttachmentPath;
-pub use self::tool_servers_split::ToolServerConfig;
+pub use self::shared_nats_clients::share_nats_clients;
+pub use self::tool_servers_split::{ToolServerConfig, ToolServerLinger};
 
 // Re-export for test access to classify_compaction_error
 pub use self::session_ops_compaction::classify_compaction_error;
@@ -361,6 +365,7 @@ fn handoff_tool_declarations_for_agents(
                 });
 
             ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name,
                 description: handoff_description(&agent_name, catalog_description),

@@ -7,6 +7,7 @@ model_fallbacks:
 - openai:gpt-6.2-sol
 - claude:claude-sonnet-5-5
 compaction_agent: compact-reviewer
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec
@@ -31,7 +32,7 @@ description: "Skeptical investigator \u2014 pressure-tests code review findings 
   \ challenging assumptions, searching for mitigating factors, and catching false\
   \ positives. Named after Rhadamanthus (rad-uh-MAN-thus), the strictest judge of\
   \ the Underworld.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

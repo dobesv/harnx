@@ -19,6 +19,7 @@ async fn middleware_rewrites_skips_and_repeats_with_one_outer_publication() {
             arguments.clone(),
             json!({"raw": true}),
         ))]);
+        ctx.allowed_tool_names.insert("tool".into());
         let published = events.clone();
         ctx.emit_tool_result_fn = Arc::new(move |_, result| {
             assert_eq!(result, &json!({"effective": count}));
@@ -113,6 +114,7 @@ async fn middleware_cannot_swallow_typed_fatal_dispatch() {
         Duration::ZERO,
         ToolError::Fatal(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
     ))]);
+    ctx.allowed_tool_names.insert("tool".into());
     ctx.middleware_fn = Some(Arc::new(|prepared, _, next| {
         Box::pin(async move {
             let _ = next(prepared.arguments).await;
@@ -141,6 +143,7 @@ async fn middleware_cancellation_between_next_calls_prevents_second_dispatch() {
         arguments.clone(),
         json!("ok"),
     ))]);
+    ctx.allowed_tool_names.insert("tool".into());
     let abort = create_abort_signal();
     let cancel = abort.clone();
     ctx.middleware_fn = Some(Arc::new(move |prepared, _, next| {
@@ -185,6 +188,7 @@ async fn middleware_revalidates_ownership_before_every_next() {
         arguments.clone(),
         json!("ok"),
     ))]);
+    ctx.allowed_tool_names.insert("tool".into());
     ctx.middleware_fn = Some(Arc::new(|prepared, _, next| {
         Box::pin(async move {
             next(prepared.arguments.clone()).await?;
@@ -246,6 +250,7 @@ async fn middleware_next_retains_private_execution_context() {
     let mut ctx = test_context(vec![Arc::new(PrivateContextProvider {
         observation: observation.clone(),
     })]);
+    ctx.allowed_tool_names.insert("context_tool".into());
     ctx.middleware_fn = Some(Arc::new(move |prepared, _, next| {
         let observation = observation.clone();
         Box::pin(async move {
@@ -274,6 +279,7 @@ async fn middleware_is_polled_while_next_is_pending() {
         Duration::from_secs(100),
         json!("too late"),
     ))]);
+    ctx.allowed_tool_names.insert("tool".into());
     ctx.middleware_fn = Some(Arc::new(|prepared, _, next| {
         Box::pin(async move {
             tokio::select! {
@@ -295,6 +301,7 @@ async fn escaped_middleware_continuation_cannot_dispatch() {
     let saved: Arc<StdMutex<Option<Arc<ToolCallNext>>>> = Arc::default();
     let captured = saved.clone();
     let mut ctx = test_context(vec![Arc::new(MockToolProvider::panic("tool"))]);
+    ctx.allowed_tool_names.insert("tool".into());
     ctx.middleware_fn = Some(Arc::new(move |prepared, _, next| {
         *captured.lock().unwrap() = Some(next);
         Box::pin(async move {
@@ -320,6 +327,7 @@ async fn middleware_next_materializes_images_before_callback_unwinds() {
         Arc::default(),
         json!({"content": [{"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}]}),
     ))]);
+    ctx.allowed_tool_names.insert("tool".into());
     ctx.middleware_fn = Some(Arc::new(|prepared, _, next| {
         Box::pin(async move {
             let result = completed(next(prepared.arguments).await?);
@@ -342,6 +350,7 @@ async fn middleware_next_materializes_null_without_publishing_it() {
             Duration::ZERO,
             Value::Null,
         ))]);
+        ctx.allowed_tool_names.insert("tool".into());
         let published = Arc::new(StdMutex::new(Vec::new()));
         let captured = published.clone();
         ctx.emit_tool_result_fn =
@@ -377,7 +386,7 @@ async fn middleware_handoff_round_waits_for_sibling_chain() {
     let callback_release = release.clone();
     let mut ctx = test_context(vec![]);
     ctx.allowed_tool_names
-        .insert("atlas_session_handoff".into());
+        .extend(["atlas_session_handoff".into(), "sibling".into()]);
     ctx.middleware_fn = Some(Arc::new(move |prepared, _, next| {
         let ready = callback_ready.clone();
         let release = callback_release.clone();
@@ -431,6 +440,7 @@ async fn middleware_rechecks_work_admission_with_effective_arguments() {
         arguments.clone(),
         json!("ok"),
     ))]);
+    ctx.allowed_tool_names.insert("tool".into());
     ctx.work_boundary = Some(Arc::new(|boundary, call| {
         Box::pin(async move {
             if matches!(boundary, WorkBoundary::Start) && call.arguments["denied"] == true {
@@ -496,6 +506,7 @@ async fn middleware_next_preserves_host_operation_task_context() {
         Duration::ZERO,
         json!("ok"),
     ))]);
+    ctx.allowed_tool_names.insert("tool".into());
     ctx.work_boundary = Some(Arc::new(|boundary, _| {
         Box::pin(async move {
             if matches!(boundary, WorkBoundary::Start) {

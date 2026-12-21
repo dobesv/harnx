@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+max_compactions_without_input: 30
 compact_notice_tokens: 180000
 compress_threshold: 600000
 use_tools:
@@ -47,7 +48,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Default implementation specialist — owns work that needs judgment end-to-end: features that cross subsystems, large refactors, migrations, hard debugging, and tasks a lighter agent could not finish. Named after Hephaestus (heh-FES-tus), the Divine Blacksmith.\n"
-version: '0.6.0'
+version: '0.6.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

@@ -5,6 +5,7 @@ use harnx_runtime::{
     nats_session::fixed_admission::{FixedAdmissionOutcome as Outcome, FixedAdmissionTicket},
     nats_session_log::NatsSessionLog,
     nats_session_metadata::{AdmissionAuthority, InvocationAdmission, SessionInitializer},
+    session_log_layout::SessionLogLayout,
     NatsSession, NatsSessionConfig, SessionActivationRoute,
 };
 use std::sync::{
@@ -34,12 +35,28 @@ fn assert_single_user_and_timing_notice(entries: &[(u64, SessionLogEntry)], timi
     );
 }
 
+fn initializer() -> SessionInitializer {
+    SessionInitializer::inline("", Default::default(), Default::default())
+}
 async fn open(url: &str, id: &str) -> Result<NatsSession> {
+    open_with(url, id, initializer()).await
+}
+/// A session on the legacy layout, for a test that purges and deletes the
+/// session's own `SESSION_` stream.
+async fn open_legacy(url: &str, id: &str) -> Result<NatsSession> {
+    open_with(
+        url,
+        id,
+        initializer().with_log_layout(SessionLogLayout::Legacy)?,
+    )
+    .await
+}
+async fn open_with(url: &str, id: &str, initializer: SessionInitializer) -> Result<NatsSession> {
     let client = async_nats::connect(url).await?;
     NatsSession::new(
         NatsSessionConfig {
             cluster: "local".into(),
-            initializer: SessionInitializer::inline("", Default::default(), Default::default()),
+            initializer,
             session_id: Some(id.into()),
             activation_route: SessionActivationRoute::ClusterShared,
         },

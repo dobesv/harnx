@@ -15,21 +15,22 @@ use harnx_core::{
 use harnx_engine::tool::{InnerToolCallStatus, MaterializedToolResult, ToolCallCheckpoint};
 use serde_json::json;
 
-struct Fixture {
+/// Shared with the deadline recovery tests, which read the same checkpoints.
+pub(crate) struct Fixture {
     storage_key: String,
     store: CheckpointStore,
-    backend: NatsSessionLogBackend,
-    config: GlobalConfig,
-    js: jetstream::Context,
-    round: u64,
-    call: ToolCall,
+    pub(crate) backend: NatsSessionLogBackend,
+    pub(crate) config: GlobalConfig,
+    pub(crate) js: jetstream::Context,
+    pub(crate) round: u64,
+    pub(crate) call: ToolCall,
     prefix: String,
     _broker: crate::nats_worker::tests::TestNatsServer,
     _dir: tempfile::TempDir,
 }
 
 impl Fixture {
-    async fn new() -> Result<Self> {
+    pub(crate) async fn new() -> Result<Self> {
         let (url, _broker, _dir) = spawn_test_nats()
             .await
             .context("NATS test binary is required")?;
@@ -191,7 +192,7 @@ impl Fixture {
             .await
     }
 
-    async fn complete(&self, result: &ToolResult, suffix: &str) -> Result<String> {
+    pub(crate) async fn complete(&self, result: &ToolResult, suffix: &str) -> Result<String> {
         let snapshot = ResultSnapshot::new(&MaterializedToolResult::new(
             result.clone(),
             InnerToolCallStatus::Ok,
@@ -269,7 +270,14 @@ impl Fixture {
 #[tokio::test]
 async fn completed_call_restores_snapshot_and_matches_identity() -> Result<()> {
     let f = Fixture::new().await?;
-    let result = ToolResult::new(f.call.clone(), json!({"output": "hello"}));
+    let mut result = ToolResult::new(f.call.clone(), json!({"output": "hello"}));
+    // Recovered rows keep the key the call started with, so a fold run
+    // does not split at a recovery.
+    result.coalesce_key = Some("wait-key".into());
+    assert_eq!(
+        super::public_output(&result).coalesce_key.as_deref(),
+        Some("wait-key")
+    );
     f.complete(&result, "completions.1").await?;
 
     let recovery = f.classify().await?;

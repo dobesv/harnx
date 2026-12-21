@@ -1,14 +1,14 @@
 //! Which layout a session's log uses, as its metadata record says.
 //!
 //! A process that has not read a session's record takes it for a legacy
-//! session and makes no request to find out: every log in this release is
-//! legacy, and a legacy log keeps working without the metadata bucket. The
-//! session's own `SESSION_<hash>` stream is tried first, and only when it
-//! is missing is the record read ([`Freshness::Fresh`]). That rests on one
-//! invariant: **a cohort session never has a `SESSION_<hash>` stream.**
-//! Nothing creates one before a fresh read of the record says the session
-//! is legacy, and a release that creates cohort sessions must refuse to
-//! while a legacy stream exists for the storage key.
+//! session and makes no request to find out, so a legacy log keeps working
+//! without the metadata bucket. The session's own `SESSION_<hash>` stream
+//! is tried first, and only when it is missing is the record read
+//! ([`Freshness::Fresh`]). That rests on one invariant: **a cohort session
+//! never has a `SESSION_<hash>` stream.** Nothing creates one before a
+//! fresh read of the record says the session is legacy, and creation
+//! writes no cohort record for a storage key whose own stream exists: the
+//! session is created legacy instead.
 //!
 //! Once a deleted cohort session's record is purged, a fresh read says
 //! legacy too. A process that knew the session as cohort remembers that
@@ -80,16 +80,20 @@ use async_nats::jetstream::{
 };
 use harnx_nats_common::leader_reads;
 use harnx_nats_common::recovery::{retry_until, RECOVERY_TIMEOUT};
-use indexmap::IndexMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as _;
 use std::future::Future;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use tokio::time::Instant;
 
-/// Answers one process keeps, across all the servers it connects to. A
-/// worker holds far fewer live sessions than this; an evicted session costs
-/// one more KV read.
-const CACHE_CAPACITY: usize = 4096;
+/// Answers one process keeps, across all the servers it connects to. They
+/// are keyed by server and storage key, so on a three-server cluster one
+/// session can hold three entries. Every operation on a cohort session whose
+/// entry was evicted costs a lookup of its missing own stream and a record
+/// read, so the cache is sized well above what a worker holds live. An entry
+/// is a storage key and a location, about 300 bytes, plus a pointer to its key
+/// in the eviction order, so a full cache is about 5 MB.
+const CACHE_CAPACITY: usize = 16384;
 
 static CACHE: LazyLock<Mutex<LocationCache>> =
     LazyLock::new(|| Mutex::new(LocationCache::new(CACHE_CAPACITY)));
@@ -166,9 +170,7 @@ pub(super) async fn record_state(
 /// new process would start.
 #[cfg(test)]
 pub(crate) fn forget(storage_key: &str) {
-    lock_cache()
-        .entries
-        .retain(|(_, key), _| key != storage_key);
+    lock_cache().forget(storage_key);
 }
 
 /// The server an answer was read from. Two clusters never share a server
@@ -400,10 +402,15 @@ fn bucket_lookup_error(error: &KeyValueError) -> Option<&GetStreamError> {
 }
 
 /// Answers by server and storage key, evicting the oldest-inserted key
-/// when full.
+/// when full. Eviction runs under the process-wide lock on every insert of
+/// a new key into a full cache, so it takes constant time.
 struct LocationCache {
     capacity: usize,
-    entries: IndexMap<CacheKey, Observation>,
+    entries: HashMap<Arc<CacheKey>, Observation>,
+    /// The keys of `entries`, each once, in the order they were first
+    /// inserted: replacing an answer keeps its key's place, and a key
+    /// removed and inserted again goes to the back.
+    order: VecDeque<Arc<CacheKey>>,
     /// The last ticket issued.
     issued: u64,
     /// The latest ticket among evicted entries. A read that started at or
@@ -416,10 +423,27 @@ impl LocationCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            entries: IndexMap::new(),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
             issued: 0,
             evicted_up_to: 0,
         }
+    }
+
+    /// Drop every server's answer for `storage_key`.
+    #[cfg(test)]
+    fn forget(&mut self, storage_key: &str) {
+        self.entries.retain(|held, _| held.1 != storage_key);
+        self.order.retain(|held| held.1 != storage_key);
+    }
+
+    /// How many answers are held, checking that the eviction order names
+    /// each of them once.
+    #[cfg(test)]
+    fn held_answers(&self) -> usize {
+        assert_eq!(self.order.len(), self.entries.len());
+        assert!(self.order.iter().all(|key| self.entries.contains_key(key)));
+        self.entries.len()
     }
 
     fn issue_ticket(&mut self) -> u64 {
@@ -466,11 +490,21 @@ impl LocationCache {
             }
             return;
         }
-        let held = held.as_deref();
-        observed.after_cohort = observed.location.is_none() && held.is_some_and(was_cohort);
+        observed.after_cohort =
+            observed.location.is_none() && held.as_deref().is_some_and(was_cohort);
+        if let Some(held) = held {
+            *held = observed;
+            return;
+        }
+        let key: Arc<CacheKey> = key.into();
+        self.order.push_back(key.clone());
         self.entries.insert(key, observed);
         if self.entries.len() > self.capacity {
-            if let Some((_, evicted)) = self.entries.shift_remove_index(0) {
+            let evicted = self
+                .order
+                .pop_front()
+                .and_then(|oldest| self.entries.remove(&oldest));
+            if let Some(evicted) = evicted {
                 self.evicted_up_to = self.evicted_up_to.max(evicted.ticket);
             }
         }
@@ -617,7 +651,55 @@ mod tests {
         cache.remember(key("c"), record(4, 4, "c"));
         assert_eq!(cache.answer(&key("a")), None);
         assert!(cache.answer(&key("b")).is_some() && cache.answer(&key("c")).is_some());
-        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.held_answers(), 2);
+    }
+
+    /// A key dropped from the middle frees its place: the next insert
+    /// evicts nothing, later ones evict in first-insert order, and the
+    /// dropped key, inserted again, is the newest.
+    #[test]
+    fn a_key_removed_from_the_middle_leaves_the_eviction_order() {
+        let mut cache = LocationCache::new(3);
+        for (ticket, name) in [(1, "a"), (2, "b"), (3, "c")] {
+            cache.remember(key(name), record(ticket, ticket, name));
+        }
+        cache.forget("b");
+        cache.remember(key("d"), record(4, 4, "d"));
+        assert_eq!(cache.held_answers(), 3);
+        assert!(["a", "c", "d"]
+            .iter()
+            .all(|name| cache.answer(&key(name)).is_some()));
+
+        cache.remember(key("e"), record(5, 5, "e"));
+        assert_eq!(cache.answer(&key("a")), None);
+        cache.remember(key("b"), record(6, 6, "b"));
+        assert_eq!(cache.answer(&key("c")), None);
+        cache.remember(key("f"), record(7, 7, "f"));
+        assert_eq!(cache.answer(&key("d")), None);
+        assert!(["e", "b", "f"]
+            .iter()
+            .all(|name| cache.answer(&key(name)).is_some()));
+        assert_eq!(cache.held_answers(), 3);
+    }
+
+    /// Keys removed and inserted again, over and over, never leave the
+    /// cache holding more than its capacity or forgetting a live key early.
+    #[test]
+    fn insert_and_remove_cycles_stay_within_capacity() {
+        let mut cache = LocationCache::new(4);
+        for ticket in 1..=2_000u64 {
+            let name = format!("k{}", ticket % 7);
+            cache.remember(key(&name), record(ticket, ticket, &name));
+            if ticket % 3 == 0 {
+                cache.forget(&format!("k{}", (ticket + 1) % 7));
+            }
+            assert!(
+                cache.held_answers() <= 4,
+                "{} answers held",
+                cache.held_answers()
+            );
+            assert!(cache.answer(&key(&name)).is_some(), "{name} was dropped");
+        }
     }
 
     fn bucket_error(opening: GetStreamErrorKind) -> KeyValueError {

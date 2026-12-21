@@ -441,6 +441,40 @@ pub struct ToolOutput {
     pub user_surfaces: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_agent: Option<SwitchAgentData>,
+    /// Copy of `ToolResult::coalesce_key`: the key emitted when this call
+    /// started. Replay and history use it as the only key source for a
+    /// settled call. Absent on sessions recorded before keys existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_key: Option<String>,
+}
+
+/// The persisted projection of a result: its call's identity and the public
+/// fields, including the coalesce key the call started with. Runtime-only
+/// fields (`execution_context`, `agent_compact`) are not persisted.
+///
+/// New `ToolResult` → `ToolOutput` paths must use these `From` impls rather
+/// than field-by-field struct construction so `coalesce_key` (and future
+/// persisted fields) aren't silently dropped; cover every copy or recovery
+/// path with a key-preservation test.
+impl From<crate::tool::ToolResult> for ToolOutput {
+    fn from(result: crate::tool::ToolResult) -> Self {
+        Self {
+            id: result.call.id,
+            name: result.call.name,
+            output: result.output,
+            markdown: result.markdown,
+            content: result.content,
+            user_surfaces: result.user_surfaces,
+            switch_agent: result.switch_agent,
+            coalesce_key: result.coalesce_key,
+        }
+    }
+}
+
+impl From<&crate::tool::ToolResult> for ToolOutput {
+    fn from(result: &crate::tool::ToolResult) -> Self {
+        result.clone().into()
+    }
 }
 
 /// See [`Session::executing_tool_round`].
@@ -500,6 +534,11 @@ pub struct Session {
     /// reloaded session gets the same number the live one had.
     #[serde(skip)]
     pub compaction_count: u64,
+    /// Compactions since the last outside input (a first-seen executable
+    /// user prompt). Replay rebuilds it from the log in log order; the
+    /// `max_compactions_without_input` limit compares against it.
+    #[serde(skip)]
+    pub compactions_since_prompt: u64,
 
     /// Archived messages, which can be a non-contiguous dropped set when
     /// compaction keeps a prompt plus a tail. Replay archives the whole old
@@ -1024,6 +1063,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_output_coalesce_key_is_optional_on_the_wire() {
+        let legacy = json!({"id": "c1", "name": "wait", "output": {"ok": true}});
+        let output: ToolOutput = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(output.coalesce_key, None);
+        // Unkeyed outputs serialize exactly as before keys existed.
+        assert_eq!(serde_json::to_value(&output).unwrap(), legacy);
+
+        let keyed = ToolOutput {
+            coalesce_key: Some("k".into()),
+            ..output
+        };
+        let value = serde_json::to_value(&keyed).unwrap();
+        assert_eq!(value["coalesce_key"], json!("k"));
+        let back: ToolOutput = serde_json::from_value(value).unwrap();
+        assert_eq!(back.coalesce_key.as_deref(), Some("k"));
+    }
 
     #[test]
     fn session_log_entry_message_timestamp_serde_round_trip() {
