@@ -233,6 +233,9 @@ def _variant_from_base(
 def apply_base_thinking(model: dict[str, Any], provider: str) -> None:
     """Apply Claude thinking and token-limit rules to a base model."""
     name = model["name"]
+    # Bedrock Converse defaults maxTokens to the model maximum. Only its
+    # :thinking alias needs an explicit limit for the smaller output budget.
+    # https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InferenceConfiguration.html
     if provider not in ("claude", "vertexai"):
         return
     if is_generated_variant_name(provider, name):
@@ -298,18 +301,16 @@ def apply_gemini_thoughts(model: dict[str, Any], provider: str) -> None:
     """
     if provider not in ("gemini", "vertexai"):
         return
-    # Helium has no numeric version in its ID. Both clients use GenerateContent.
-    if model["name"] == "gemini-helium" or (
-        provider == "gemini" and model["name"] in GEMINI_4_REQUEST_PATCHES
-    ):
-        apply_gemini_4_limits(model)
+    name = model.get("real_name", model["name"])
+    if name == "gemini-helium" or (provider == "gemini" and name in GEMINI_4_REQUEST_PATCHES):
+        apply_gemini_4_limits(model, GEMINI_4_REQUEST_PATCHES[name])
     elif provider == "gemini" and model["name"] == "gemini-3.8-flash":
         model["patches"] = [GEMINI_SAMPLING_THOUGHTS_PATCH]
     elif "patches" not in model and gemini_thinks(model):
         model["patches"] = [GEMINI_THOUGHTS_PATCH]
 
 
-def apply_gemini_4_limits(model: dict[str, Any]) -> None:
+def apply_gemini_4_limits(model: dict[str, Any], request_patch: str) -> None:
     """Replace owned Gemini 4 rules once, retaining unrelated curated patches."""
     # Input, thinking and output share one 1,048,576-token window. The registry
     # lists that whole window as the output limit, which is only reachable with
@@ -325,7 +326,7 @@ def apply_gemini_4_limits(model: dict[str, Any]) -> None:
         *GEMINI_4_REQUEST_PATCHES.values(),
     }
     curated = [patch for patch in model.get("patches", []) if patch not in owned]
-    model["patches"] = [*curated, GEMINI_4_REQUEST_PATCHES[model["name"]]]
+    model["patches"] = [*curated, request_patch]
 
 
 def apply_bedrock_base_patches(model: dict[str, Any], provider: str) -> None:

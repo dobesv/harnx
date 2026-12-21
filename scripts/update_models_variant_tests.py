@@ -367,8 +367,7 @@ class TestProviderModelRegeneration(unittest.TestCase):
         models = [
             {"name": "gemini-4-argon-cyber-permissive"},
             {"name": "gemini-2.5-flash"},
-            {"name": "argon-latest", "real_name": "gemini-4-argon"},
-            {"name": "helium-latest", "real_name": "gemini-helium"},
+            {"name": "flash-latest", "real_name": "gemini-2.5-flash"},
         ]
         for provider in ("gemini", "vertexai"):
             regenerated = self._regenerate_new_models(provider, models)
@@ -377,6 +376,23 @@ class TestProviderModelRegeneration(unittest.TestCase):
                     self.assertEqual(
                         regenerated[model["name"]].get("patches"), [GEMINI_THOUGHTS_PATCH]
                     )
+
+    def test_gemini_aliases_inherit_the_target_request_limits(self) -> None:
+        for provider, target in (
+            ("gemini", "gemini-helium"),
+            ("vertexai", "gemini-helium"),
+            ("gemini", "gemini-4-carbon"),
+        ):
+            with self.subTest(provider=provider, target=target):
+                models = self._regenerate_new_models(provider, [
+                    {"name": target},
+                    {"name": "latest", "real_name": target, "max_output_tokens": 1048576},
+                ])
+                alias = models["latest"]
+                self.assertEqual(alias["max_output_tokens"], 65536)
+                self.assertEqual(alias["max_input_tokens"], 983040)
+                self.assertTrue(alias["require_max_tokens"])
+                self.assertEqual(alias["patches"], models[target]["patches"])
 
     def _refresh_gemini_4(self, name: str, provider: str = "gemini") -> dict:
         """`name` as a refresh leaves it, from the limits the registry lists."""
