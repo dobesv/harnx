@@ -1,6 +1,6 @@
 ---
 role: assistant
-model: claude:claude-opus-5-5
+model: claude:claude-opus-5-6
 model_fallbacks:
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol

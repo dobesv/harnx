@@ -11,9 +11,9 @@ results, and a multi-agent code review pipeline.
 
 | Agent | Model | Role |
 |-------|-------|------|
-| `sisyphus` | claude-opus-5-5 | Main assistant — persistent task executor. Breaks tasks into plans, delegates to specialists, runs quality gates. |
-| `daedalus` | claude-opus-5-5 | Strategic planner — interviews users, researches codebases, produces implementation plans, then hands off to Atlas. |
-| `atlas` | claude-opus-5-5 | Plan execution orchestrator — takes Daedalus plans and drives them to completion via specialist delegation. |
+| `sisyphus` | claude-opus-5-6 | Main assistant — persistent task executor. Breaks tasks into plans, delegates to specialists, runs quality gates. |
+| `daedalus` | claude-opus-5-6 | Strategic planner — interviews users, researches codebases, produces implementation plans, then hands off to Atlas. |
+| `atlas` | claude-opus-5-6 | Plan execution orchestrator — takes Daedalus plans and drives them to completion via specialist delegation. |
 
 ### Product Discovery and Design
 
@@ -80,11 +80,11 @@ agents:
 |-------|-------|----------|
 | `hermes` | gpt-6-luna | Quick fixes, one-liners, config tweaks, mechanical chores |
 | `arachne` | claude-sonnet-5-5 | Well-specified changes that follow existing patterns, test fixes, dependency updates |
-| `hephaestus` | claude-opus-5-5 | The default implementer: work that needs judgment, large refactors, migrations, hard debugging |
+| `hephaestus` | claude-opus-5-6 | The default implementer: work that needs judgment, large refactors, migrations, hard debugging |
 | `plato` | gpt-6.2-astra:max | Architecture, data modeling, complex algorithms |
-| `iris` | gemini-4-hydrogen | UI, frontend, visual engineering |
-| `apollo` | gemini-4-hydrogen | Creative solutions, novel UX |
-| `peitho` | gemini-4-hydrogen | Documentation, READMEs, release notes |
+| `iris` | gemini-helium | UI, frontend, visual engineering |
+| `apollo` | gemini-helium | Creative solutions, novel UX |
+| `peitho` | gemini-helium | Documentation, READMEs, release notes |
 
 `hermes`, `arachne`, `hephaestus` and `plato` share the core engineering tools
 and differ in model strength and cost, cheapest first (`hephaestus`, like
@@ -95,13 +95,13 @@ orchestrators pick the lowest one that fits the task and default to `hephaestus`
 
 | Agent | Model | Role |
 |-------|-------|------|
-| `pytheas` | gemini-4-hydrogen | Reconnaissance — fast codebase + GitHub/issue context lookup |
+| `pytheas` | gemini-helium | Reconnaissance — fast codebase + GitHub/issue context lookup |
 | `zosimus` | gpt-6.2-sol | Deep investigation — bug reproduction, hypothesis validation |
-| `librarian` | gemini-4-hydrogen | External knowledge — web search, docs, GitHub |
+| `librarian` | gemini-helium | External knowledge — web search, docs, GitHub |
 | `oracle` | gpt-6.2-astra:max | Architectural decisions and consultation |
-| `argus` | gemini-4-hydrogen | Independent verification — PASS/FAIL with evidence |
-| `mnemosyne` | gemini-4-hydrogen | Knowledge compounding — reconciles durable knowledge into the authoritative docs, instructions, comments and tests |
-| `clio` | gemini-4-hydrogen | Git operations — squash, rebase, push |
+| `argus` | gemini-helium | Independent verification — PASS/FAIL with evidence |
+| `mnemosyne` | gemini-helium | Knowledge compounding — reconciles durable knowledge into the authoritative docs, instructions, comments and tests |
+| `clio` | gemini-helium | Git operations — squash, rebase, push |
 
 ### Code Review Pipeline (Aristarchus)
 
@@ -202,7 +202,7 @@ entries (the `else .` is implicit when omitted).
 
 ```yaml
 agents:
-  - '.model = "claude:claude-opus-5-5"'   # override model for every agent
+  - '.model = "claude:claude-opus-5-6"'   # override model for every agent
   - 'if .name == "hephaestus" then .model = "openai:gpt-6.2-astra" end'
   - 'if .name == "zosimus" then .model = "openai:gpt-6.2-astra" end'
 ```

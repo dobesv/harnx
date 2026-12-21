@@ -202,8 +202,17 @@ mod tests {
             ..CodexConfig::default()
         })];
 
-        let model = retrieve_model(&clients, "codex:gpt-5", ModelType::Chat)
-            .expect("codex client should resolve gpt-5 from the OpenAI catalog");
+        let source = catalog_models("openai", "openai", None, &[])
+            .into_iter()
+            .find(|model| {
+                model.endpoint() == Some("responses")
+                    && model.supports_tool_use()
+                    && model.max_input_tokens().is_some()
+            })
+            .expect("OpenAI Responses model with tool support and context limit");
+        let id = format!("codex:{}", source.name());
+        let model = retrieve_model(&clients, &id, ModelType::Chat)
+            .expect("codex client should resolve the OpenAI catalog model");
 
         assert_eq!(model.endpoint(), Some("responses"));
         assert!(model.supports_tool_use());
@@ -211,7 +220,7 @@ mod tests {
         assert!(
             list_all_models(&clients)
                 .iter()
-                .any(|model| model.id() == "codex:gpt-5"),
+                .any(|model| model.id() == id),
             "catalog models should be listed under the codex client name"
         );
     }

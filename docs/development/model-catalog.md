@@ -53,6 +53,14 @@ which the catalog stores as type `reranker`. Before accepting a removal, check
 that the registry stopped listing the model rather than listing it under a
 name or mode the script doesn't read.
 
+When a removal is intentional, search for the exact ID in tests as well as
+agent files. The workflow runs only `models_yaml_patches` after generation.
+An Argon assertion there blocked the refresh, while GPT-5 fixtures in client
+and runtime tests broke CI on an earlier refresh (#3496). Run affected tests
+against the full refresh before narrowing the diff. For config tests, declare
+a local model. For catalog inheritance, select a model by the capability the
+test exercises.
+
 A model the registry adds starts with no `patches`, because only an existing
 entry has any to carry over. The refresh gives new models the patches harnx
 needs: `scripts/model_variants.py` adds `includeThoughts` to Gemini thinking
@@ -75,6 +83,9 @@ names in `scripts/model_variants.py` (`OPENAI_EFFORT_VARIANTS`,
 for a model missing from them. GPT-6.2 arrived without `:high` and `:max`
 aliases, and Gemini 4 Carbon with its whole 1,048,576-token window as its
 output limit. Read a new model's catalog entry before an agent selects it.
+`gemini-helium` has no numeric version for `gemini_version` to parse. Check
+both the generator and the Rust guard when a new naming scheme appears, or
+both can silently skip a thinking model.
 
 Claude thinking aliases come from the registry's flags rather than model
 names. `ThinkingSupport.from_registry` (`scripts/model_variants.py`) reads

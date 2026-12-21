@@ -2,7 +2,7 @@
 role: subagent
 model: bedrock:us.zai.glm-5.3
 model_fallbacks:
-- gemini:gemini-4-hydrogen
+- gemini:gemini-helium
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
 - claude:claude-sonnet-5-5
