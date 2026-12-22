@@ -158,7 +158,9 @@ with a `by_type` split and `ready_ms` in `summary.json`. Reads of the session
 log's stream are `log_walk` (next by subject), `log_point` (one entry, by subject
 or sequence) and `log_tail` (a cohort prefix's newest entry, read once per attach
 to bound its cut); `raw_get_requests` counts the first two. The other types are
-`kv_meta_get` (the session record), `kv_other_get` (any other bucket),
+`kv_meta_get` (the session record), `kv_session_get` (the session bucket's
+other keys, such as admissions and prompt bindings), `kv_other_get` (any other
+bucket),
 `consumer_create`, `consumer_next` and `other`. An idle attach also reports
 `initial_output_api_requests` and `initial_output_by_type`, counted through its
 `RUN_FINISHED`, which can come after the `attach` phase ends. Two flags shape a

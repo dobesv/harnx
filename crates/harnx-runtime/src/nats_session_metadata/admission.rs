@@ -13,6 +13,7 @@ use harnx_core::session::SessionLogEntry;
 use serde::{Deserialize, Serialize};
 
 mod joined;
+mod prompt_scan;
 pub(crate) mod view;
 pub(crate) use view::AdmissionView;
 
@@ -223,31 +224,6 @@ impl SessionMetadataStore {
     ) -> Result<Option<u64>> {
         self.invocation_prompt_seq_view(storage, id, AdmissionView::Materialized(entries))
             .await
-    }
-
-    pub(crate) async fn invocation_prompt_seq_view(
-        &self,
-        storage: &str,
-        id: &str,
-        view: AdmissionView<'_>,
-    ) -> Result<Option<u64>> {
-        for (seq, prompt) in view.candidates()? {
-            if prompt == id
-                || self
-                    .prompt_admission(storage, &prompt)
-                    .await?
-                    .is_some_and(|admission| admission.invocation_id.as_str() == id)
-            {
-                return Ok(Some(seq));
-            }
-        }
-        // Removing or editing the root prompt does not remove its admission or
-        // mint a fresh run. Keep the immutable raw root binding as a fallback.
-        let fixed = self
-            .admission(storage, id)
-            .await?
-            .and_then(|a| a.fixed_ticket);
-        Ok(view.root(id, fixed.as_ref().map(|ticket| ticket.prompt_id())))
     }
 
     /// Reserve one execution invocation. Its log terminal permits replacement.
