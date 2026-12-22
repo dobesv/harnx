@@ -142,9 +142,51 @@ fn marked_rows(rendered: &str) -> Vec<&str> {
         .collect()
 }
 
+#[tokio::test]
+async fn short_session_picker_keeps_selected_context_below_long_title() {
+    let mut harness = TuiTestHarness::with_size(56, 12).await;
+    let mut entries = sessions();
+    entries[2].title = Some("長い".repeat(40));
+    harness.tui().app.modal = Some(ModalState::SessionPicker {
+        sessions: entries,
+        selected: 3,
+        origin_agent: None,
+        origin_session: None,
+        error: None,
+        match_context: None,
+    });
+    harness.render();
+    let rendered = normalize_screen(&harness.screen_contents());
+    let mut lines = rendered
+        .lines()
+        .skip_while(|line| !line.contains("s-branch"));
+    assert!(lines.next().unwrap().contains('…'), "{rendered}");
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .contains("github.com/elsewhere/tool @ feat-x"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Esc cancel"), "{rendered}");
+
+    // With space for only one line, preserve the selected heading and
+    // show that more sessions are reachable in either direction.
+    if let Some(ModalState::SessionPicker { selected, .. }) = &mut harness.tui().app.modal {
+        *selected = 2;
+    }
+    harness.terminal.backend_mut().resize(56, 5);
+    harness.render();
+    let tiny = harness.screen_contents();
+    for expected in ["s-main", "↑ more", "↓ more", "Esc cancel"] {
+        assert!(tiny.contains(expected), "{tiny}");
+    }
+    assert!(!tiny.contains("github.com"), "{tiny}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn session_picker_marks_matching_rows_after_load_and_fenced_refresh() {
-    let mut harness = TuiTestHarness::with_size(80, 14).await;
+    let mut harness = TuiTestHarness::with_size(80, 16).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_hook = calls.clone();
     harness.tui().picker_sessions_override = Some(Arc::new(move |_cfg, _abort| {

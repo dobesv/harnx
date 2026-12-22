@@ -58,7 +58,7 @@ fn plan_detail_lines(plan: &[harnx_core::event::PlanEntry], label: Style) -> Vec
 /// function stays within clippy's `too_many_arguments` limit.
 struct ListModalOpts<'a> {
     title: &'a str,
-    footer: &'a str,
+    footer: &'static str,
     /// Optional live-filter query. When `Some`, renders a `🔍 <query>█` search
     /// row above the list and a "No matches" placeholder when the list is empty.
     query: Option<&'a str>,
@@ -1326,7 +1326,7 @@ impl Tui {
         &self,
         frame: &mut Frame<'_>,
         screen_size: ratatui::layout::Rect,
-        items: &[String],
+        items: &[PickerRow],
         selected: usize,
         opts: ListModalOpts<'_>,
     ) {
@@ -1337,68 +1337,29 @@ impl Tui {
             notice,
         } = opts;
         let notice = notice.map(|error| format!("⚠ {error}"));
-        let max_item_len = items.iter().map(|s| s.len()).max().unwrap_or(0);
-        // Search row looks like "🔍 <query>█"; ensure minimum comfortable width.
-        let query_row_width: u16 = query.map(|q| (q.len() as u16 + 4).max(24)).unwrap_or(0);
-        let notice_width = notice.as_ref().map_or(0, |n| n.len() as u16 + 4);
-        let modal_width = (max_item_len as u16 + 6)
-            .max(notice_width)
-            .max(title.len() as u16 + 4)
-            .max(footer.len() as u16 + 4)
-            .max(query_row_width)
-            .min(screen_size.width.saturating_sub(4));
-
-        let visible_count = items.len().min(LIST_MODAL_VISIBLE_ROWS);
         let header = list_modal_header_lines(query, notice);
-        let search_rows = header.len() as u16;
-        let list_rows = visible_count.max(usize::from(query.is_some() && items.is_empty())) as u16;
-        let modal_height = (list_rows + LIST_MODAL_CHROME_ROWS + search_rows)
-            .min(screen_size.height.saturating_sub(4));
-        // Rows that fit once a short terminal clamps the modal: the height
-        // minus borders, the fixed header lines, the spacer and the footer.
-        let capacity = list_modal_row_capacity(modal_height, search_rows);
-
-        let modal_x = (screen_size.width.saturating_sub(modal_width)) / 2;
-        let modal_y = (screen_size.height.saturating_sub(modal_height)) / 2;
-        let modal_area = ratatui::layout::Rect::new(modal_x, modal_y, modal_width, modal_height);
-
+        let modal_width = opts.modal_width(items, &header, screen_size.width);
+        let list_rows = items
+            .iter()
+            .take(LIST_MODAL_VISIBLE_ROWS)
+            .map(PickerRow::line_count)
+            .sum::<usize>()
+            .max(1) as u16;
+        let (modal_area, capacity) =
+            list_modal_area(screen_size, modal_width, header.len() as u16, list_rows);
         frame.render_widget(ratatui::widgets::Clear, modal_area);
 
+        let window = list_modal_window(items, selected, capacity);
+        let block = list_modal_block(title, &window, items.len());
+        let width = usize::from(modal_width.saturating_sub(2));
         let mut lines = header;
-
-        if items.is_empty() && query.is_some() {
-            lines.push(Line::from(Span::styled(
-                "No matches",
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else {
-            let start = list_modal_window_start(selected, items.len(), capacity);
-            for (i, item) in items.iter().enumerate().skip(start).take(capacity) {
-                let style = if i == selected {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(item.clone(), style)));
-            }
-        }
-
-        // Empty line
-        lines.push(Line::from(""));
-
-        // Footer hint
-        lines.push(Line::from(Span::styled(
-            footer,
-            Style::default().fg(Color::DarkGray),
-        )));
-
-        let modal = Paragraph::new(lines).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Reset)),
-        );
-
+        let footer_row = lines.len().saturating_add(capacity).saturating_add(1);
+        let highlight = selected.saturating_sub(window.start);
+        append_list_modal_items(&mut lines, &items[window], highlight, width, capacity);
+        // Pin the footer even when the next two-line item doesn't fit.
+        lines.resize(footer_row, Line::default());
+        lines.push(Line::styled(footer, Style::default().fg(Color::DarkGray)));
+        let modal = Paragraph::new(lines).block(block);
         frame.render_widget(modal, modal_area);
     }
 
@@ -2040,18 +2001,146 @@ pub(crate) fn cid_document_scroll_areas(
     }
 }
 
+impl ListModalOpts<'_> {
+    fn modal_width(&self, items: &[PickerRow], header: &[Line<'_>], screen_width: u16) -> u16 {
+        const MARGIN: usize = 4;
+        const BORDERS: usize = 2;
+        let widest = items
+            .iter()
+            .flat_map(PickerRow::text_lines)
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap_or(0);
+        let header_width = header.iter().map(Line::width).max().unwrap_or(0);
+        let content = (widest + BORDERS)
+            .max(header_width)
+            .max(self.title.len())
+            .max(self.footer.len());
+        (content + MARGIN).min(usize::from(screen_width).saturating_sub(MARGIN)) as u16
+    }
+}
+
+fn list_modal_area(
+    screen_size: Rect,
+    modal_width: u16,
+    header_rows: u16,
+    list_rows: u16,
+) -> (Rect, usize) {
+    const LIST_MODAL_OUTER_MARGIN: u16 = 4;
+    let fixed_rows = LIST_MODAL_CHROME_ROWS + header_rows;
+
+    // Give up the outer margins before clipping the selected session.
+    let available = screen_size
+        .height
+        .saturating_sub(LIST_MODAL_OUTER_MARGIN)
+        .max(fixed_rows + 2);
+    let modal_height = (list_rows + fixed_rows)
+        .min(available)
+        .min(screen_size.height);
+    let capacity = usize::from(modal_height.saturating_sub(fixed_rows).max(1));
+
+    let modal_x = (screen_size.width.saturating_sub(modal_width)) / 2;
+    let modal_y = (screen_size.height.saturating_sub(modal_height)) / 2;
+    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+
+    (modal_area, capacity)
+}
+
+fn list_modal_block<'a>(
+    title: &'a str,
+    window: &std::ops::Range<usize>,
+    count: usize,
+) -> Block<'a> {
+    let mut block = Block::bordered().title(title);
+    if window.start > 0 {
+        block = block.title_top(Line::from(" ↑ more ").right_aligned());
+    }
+    if window.end < count {
+        block = block.title_bottom(Line::from(" ↓ more ").right_aligned());
+    }
+    block
+}
+
+/// One logical picker row. Selection, navigation and scrolling treat both
+/// lines as a unit, even when single-line entries surround a session.
+#[derive(Debug)]
+pub(crate) struct PickerRow {
+    pub(crate) heading: String,
+    detail: Option<String>,
+}
+
+impl PickerRow {
+    fn plain(heading: impl Into<String>) -> Self {
+        Self {
+            heading: heading.into(),
+            detail: None,
+        }
+    }
+
+    fn session(
+        session: &harnx_runtime::config::SessionMeta,
+        agent: Option<&str>,
+        matched: bool,
+    ) -> Self {
+        let indent = if agent.is_some() { "  " } else { "" };
+        let marker = if matched { SESSION_MATCH_MARKER } else { "" };
+        Self {
+            heading: format!("{indent}{marker}{}", session.picker_heading(agent)),
+            detail: session
+                .picker_context_label()
+                .map(|context| format!("{indent}  {context}")),
+        }
+    }
+
+    fn text_lines(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.heading.as_str()).chain(self.detail.as_deref())
+    }
+
+    fn line_count(&self) -> usize {
+        1 + usize::from(self.detail.is_some())
+    }
+}
+
+/// The session picker always includes "New session", so only an empty
+/// agent search can reach the placeholder.
+// qual:allow(iosp) — apply the same selection style and width to both lines in one pass over visible items.
+fn append_list_modal_items(
+    lines: &mut Vec<Line<'static>>,
+    items: &[PickerRow],
+    selected: usize,
+    width: usize,
+    capacity: usize,
+) {
+    if items.is_empty() {
+        lines.push(Line::styled(
+            "No matches",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    for (i, item) in items.iter().enumerate() {
+        let style = if i == selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        for line in item.text_lines().take(capacity) {
+            lines.push(Line::styled(truncate_display_str(line, width), style));
+        }
+    }
+}
+
 /// Session-picker rows: an optional error line, "New session", then one
 /// row per session with the match marker where it applies.
 pub(crate) fn session_picker_items(
     sessions: &[harnx_runtime::config::SessionMeta],
     error: Option<&str>,
     match_context: Option<&harnx_runtime::config::PickerQueryContext>,
-) -> Vec<String> {
+) -> Vec<PickerRow> {
     // The error line goes first so an unreachable cluster stays visible.
-    let error_row = error.map(|err| format!("⚠ {err}"));
+    let error_row = error.map(|err| PickerRow::plain(format!("⚠ {err}")));
     error_row
         .into_iter()
-        .chain(std::iter::once("✦ New session".to_string()))
+        .chain(std::iter::once(PickerRow::plain("✦ New session")))
         .chain(sessions.iter().map(|s| session_row_label(s, match_context)))
         .collect()
 }
@@ -2065,21 +2154,40 @@ const LIST_MODAL_ROWS_ABOVE_SELECTION: usize = 4;
 /// the spacer above the footer and the footer.
 const LIST_MODAL_CHROME_ROWS: u16 = 4;
 
-/// Item rows a list modal of `modal_height` lines can show below
-/// `header_rows` fixed lines. At most [`LIST_MODAL_VISIBLE_ROWS`], at
-/// least one.
-fn list_modal_row_capacity(modal_height: u16, header_rows: u16) -> usize {
-    usize::from(modal_height.saturating_sub(LIST_MODAL_CHROME_ROWS + header_rows))
-        .clamp(1, LIST_MODAL_VISIBLE_ROWS)
-}
-
-/// First item index of a list modal's window of `capacity` rows around
-/// `selected`. The selection is always inside the window.
-fn list_modal_window_start(selected: usize, len: usize, capacity: usize) -> usize {
-    let above = LIST_MODAL_ROWS_ABOVE_SELECTION.min(capacity.saturating_sub(1));
-    let start = selected.saturating_sub(above);
-    let end = (start + capacity).min(len);
-    end.saturating_sub(capacity)
+/// Reserve the selection first, then give it up to four preceding items.
+/// Fill below it and backfill above when we reach the end of the list.
+/// With only one line available, show just the selected heading.
+fn list_modal_window(
+    items: &[PickerRow],
+    selected: usize,
+    capacity: usize,
+) -> std::ops::Range<usize> {
+    let Some(item) = items.get(selected) else {
+        return 0..0;
+    };
+    let mut window = selected..selected + 1;
+    let mut remaining = capacity.saturating_sub(item.line_count());
+    while remaining > 0 {
+        let above = window
+            .start
+            .checked_sub(1)
+            .filter(|&i| items[i].line_count() <= remaining);
+        let below = items
+            .get(window.end)
+            .filter(|row| row.line_count() <= remaining);
+        if let Some(i) = above.filter(|_| {
+            below.is_none() || selected - window.start < LIST_MODAL_ROWS_ABOVE_SELECTION
+        }) {
+            window.start = i;
+            remaining -= items[i].line_count();
+        } else if let Some(row) = below {
+            window.end += 1;
+            remaining -= row.line_count();
+        } else {
+            break;
+        }
+    }
+    window
 }
 
 /// Fixed lines above a list modal's scrolled rows: the search row (with
@@ -2112,7 +2220,7 @@ pub(crate) fn agent_picker_items(
     resume: &crate::types::ResumeSection,
     query: &str,
     selected: usize,
-) -> (Vec<String>, usize) {
+) -> (Vec<PickerRow>, usize) {
     use crate::types::AgentPickerRow;
     let rows = ModalState::agent_picker_rows(agents, resume, query);
     let sectioned = rows
@@ -2131,9 +2239,11 @@ pub(crate) fn agent_picker_items(
             selectable += 1;
         }
         items.push(match row {
-            AgentPickerRow::Header(header) => (*header).to_string(),
-            AgentPickerRow::Resume(candidate) => format!("{indent}{}", candidate.label()),
-            AgentPickerRow::Agent(name) => format!("{indent}{name}"),
+            AgentPickerRow::Header(header) => PickerRow::plain(*header),
+            AgentPickerRow::Resume(candidate) => {
+                PickerRow::session(&candidate.session, Some(&candidate.display), true)
+            }
+            AgentPickerRow::Agent(name) => PickerRow::plain(format!("{indent}{name}")),
         });
     }
     (items, highlight)
@@ -2141,7 +2251,7 @@ pub(crate) fn agent_picker_items(
 
 /// Prefix for picker rows whose session matches the current folder or
 /// repo+branch. Distinct from the `●` unread marker in `picker_label`.
-pub(crate) const SESSION_MATCH_MARKER: &str = "◆";
+pub(crate) const SESSION_MATCH_MARKER: &str = "◆ ";
 
 /// Picker row text for `session`: its label, prefixed with
 /// [`SESSION_MATCH_MARKER`] when it matches `match_context`. The context is
@@ -2149,14 +2259,10 @@ pub(crate) const SESSION_MATCH_MARKER: &str = "◆";
 pub(crate) fn session_row_label(
     session: &harnx_runtime::config::SessionMeta,
     match_context: Option<&harnx_runtime::config::PickerQueryContext>,
-) -> String {
-    let label = session.picker_label();
-    match match_context {
-        Some(context) if harnx_runtime::config::session_matches_context(session, context) => {
-            format!("{SESSION_MATCH_MARKER} {label}")
-        }
-        _ => label,
-    }
+) -> PickerRow {
+    let matched = match_context
+        .is_some_and(|context| harnx_runtime::config::session_matches_context(session, context));
+    PickerRow::session(session, None, matched)
 }
 
 pub(crate) fn session_picker_highlight_index(selected: usize, has_error: bool) -> usize {
@@ -2201,21 +2307,18 @@ mod tests {
 
     #[test]
     fn list_modal_window_fits_clamped_height() {
-        // 16-line terminal: modal clamped to 12 lines, search row and its
-        // spacer above the rows, so six item rows fit.
-        let capacity = list_modal_row_capacity(12, 2);
-        assert_eq!(capacity, 6);
-        // Selecting the last of ten rows scrolls it into those six.
-        let start = list_modal_window_start(9, 10, capacity);
-        assert_eq!(start, 4);
-        assert!((start..start + capacity).contains(&9));
-        // Tall terminals keep the ten-row cap; tiny ones still show one.
-        assert_eq!(list_modal_row_capacity(40, 2), LIST_MODAL_VISIBLE_ROWS);
-        assert_eq!(list_modal_row_capacity(3, 2), 1);
-        // A one-row window always holds the selection.
-        assert_eq!(list_modal_window_start(7, 20, 1), 7);
-        // Short lists never scroll.
-        assert_eq!(list_modal_window_start(2, 3, 6), 0);
+        let mut rows: Vec<_> = (0..10).map(|_| PickerRow::plain("agent")).collect();
+        assert_eq!(list_modal_window(&rows, 9, 6), 4..10);
+        assert_eq!(list_modal_window(&rows, 7, 1), 7..8);
+        assert_eq!(list_modal_window(&rows[..3], 2, 6), 0..3);
+
+        for row in &mut rows[1..6] {
+            row.detail = Some("context".into());
+        }
+        assert_eq!(list_modal_window(&rows, 5, 6), 3..6);
+        assert_eq!(list_modal_window(&rows, 5, 3), 5..7);
+        assert_eq!(list_modal_window(&rows, 5, 1), 5..6);
+        assert_eq!(list_modal_window(&rows, 9, 6), 5..10);
     }
 
     #[test]

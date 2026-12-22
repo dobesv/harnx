@@ -145,9 +145,14 @@ When `harnx` starts without an active agent or you run `.agent`, the agent
 picker opens immediately with the agent list. While the filter query is empty,
 a **Resume session:** section fills in above **Or pick an agent** with up to
 five recent sessions matching the current directory (for local agents) or the
-current repository and branch. Selecting a resume row switches to its agent and
-session in one step; typing to filter hides the resume section and filters
-agents normally, and clearing the query shows it again.
+current repository and branch. Each suggestion starts with the name of a
+selectable assistant, including its cluster suffix when shown in the agent
+list. Press Enter to switch to that agent and session in one step. Typing
+filters the agents and hides suggestions until you clear the query.
+
+Both pickers show the session ID and title together, with the repository and
+branch on a second line when available. The arrow keys move one session at a
+time. An ellipsis marks text that exceeds the terminal width.
 
 Both the resume section and the `.session` picker prefix matching sessions with
 `◆` (alongside `●` for unread sessions). Only sessions with recorded

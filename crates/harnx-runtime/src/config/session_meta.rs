@@ -183,46 +183,57 @@ fn local_directory_matches(
 }
 
 impl SessionMeta {
+    // qual:api — keep the single-line label for callers outside the TUI.
     pub fn picker_label(&self) -> String {
-        let mut label = match &self.title {
-            Some(title) => format!("{}  {}", self.id, title),
-            None => self.id.clone(),
-        };
-        let Some(context) = self
+        let heading = self.picker_heading(None);
+        match self.picker_context_label() {
+            Some(context) => format!("{heading}  ·  {context}"),
+            None => heading,
+        }
+    }
+
+    /// Put the routed display name before variable-length session text when
+    /// the picker spans several agents.
+    pub fn picker_heading(&self, display_agent: Option<&str>) -> String {
+        let mut heading = String::new();
+        if self.unread {
+            heading.push_str("● ");
+        }
+        if let Some(name) = display_agent {
+            heading.push_str(name);
+            heading.push_str("  ·  ");
+        }
+        heading.push_str(&self.id);
+        if let Some(title) = &self.title {
+            heading.push_str("  ");
+            heading.push_str(title);
+        }
+        heading
+    }
+
+    /// Only show repository and branch information, never filesystem paths.
+    pub fn picker_context_label(&self) -> Option<String> {
+        let context = self
             .contexts
             .iter()
-            .find(|context| context.primary_repository().is_some() || context.branch().is_some())
-        else {
-            // Prepend unread marker before returning early
-            if self.unread {
-                return format!("● {}", label);
-            }
-            return label;
+            .find(|context| context.primary_repository().is_some() || context.branch().is_some())?;
+        let mut label = match (context.primary_repository(), context.branch()) {
+            (Some(repository), Some(branch)) => format!("{repository} @ {branch}"),
+            (Some(repository), None) => repository.to_string(),
+            (None, Some(branch)) => format!("branch {branch}"),
+            (None, None) => return None,
         };
-        let safe_context = match (context.primary_repository(), context.branch()) {
-            (Some(repository), Some(branch)) => Some(format!("{repository} @ {branch}")),
-            (Some(repository), None) => Some(repository.to_string()),
-            (None, Some(branch)) => Some(format!("branch {branch}")),
-            (None, None) => None,
-        };
-        if let Some(safe_context) = safe_context {
-            label.push_str("  ·  ");
-            label.push_str(&safe_context);
-        }
         let repository_count = self
             .contexts
             .iter()
             .filter_map(ExecutionContextObservation::primary_repository)
             .collect::<BTreeSet<_>>()
             .len();
-        if repository_count > 1 {
-            label.push_str(&format!("  +{} repos", repository_count - 1));
+        let additional = repository_count - usize::from(context.primary_repository().is_some());
+        if additional > 0 {
+            label.push_str(&format!("  +{additional} repos"));
         }
-        // Prepend unread marker at the very beginning
-        if self.unread {
-            label = format!("● {}", label);
-        }
-        label
+        Some(label)
     }
 }
 
@@ -538,6 +549,20 @@ mod tests {
         assert!(label.contains("github.com/acme/one @ main"));
         assert!(label.contains("+1 repos"));
         assert!(!label.contains("/secret"));
+    }
+
+    #[test]
+    fn branch_only_picker_context_counts_all_distinct_repositories() {
+        let mut session = session_meta("session");
+        session.contexts = vec![
+            context(None, Some("topic"), "/here", 0),
+            context(Some("github.com/acme/one"), Some("main"), "/one", 1),
+            context(Some("github.com/acme/one"), Some("dev"), "/one", 2),
+        ];
+        assert_eq!(
+            session.picker_context_label().as_deref(),
+            Some("branch topic  +1 repos")
+        );
     }
 
     #[test]

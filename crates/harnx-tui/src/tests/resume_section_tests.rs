@@ -196,7 +196,7 @@ fn resume_config(root: &std::path::Path, routing: NatsRouting) -> GlobalConfig {
     std::fs::create_dir_all(&servers).unwrap();
     std::fs::write(
         servers.join("shared.yaml"),
-        "url: nats://127.0.0.1:4222\nagents:\n  - name: coder\n    role: assistant\n  - name: reviewer\n    role: assistant\n",
+        "url: nats://127.0.0.1:4222\nagents:\n  - name: coder\n    role: assistant\n  - name: reviewer\n    role: assistant\n  - name: helper\n    role: subagent\n",
     )
     .unwrap();
     std::fs::write(
@@ -398,7 +398,7 @@ fn row_mapping_skips_headers_and_keeps_error_out_of_rows() {
     // rows and the second header); the error adds no row.
     let (labels, highlight) = crate::render::agent_picker_items(&agents, &resume, "", 2);
     assert_eq!(highlight, 4);
-    assert_eq!(labels[4], "  coder");
+    assert_eq!(labels[4].heading, "  coder");
 }
 
 #[test]
@@ -427,7 +427,13 @@ fn row_mapping_hides_resume_section_while_querying() {
     // Without candidates the rows are the plain agent list.
     let (labels, highlight) =
         crate::render::agent_picker_items(&agents, &ResumeSection::default(), "", 1);
-    assert_eq!(labels, agents);
+    assert_eq!(
+        labels
+            .into_iter()
+            .map(|row| row.heading)
+            .collect::<Vec<_>>(),
+        agents
+    );
     assert_eq!(highlight, 1);
 }
 
@@ -439,9 +445,13 @@ async fn resume_section_snapshot_shows_headers_markers_and_selects_first() {
     let _lock = ENV_LOCK.lock().await;
     let _env = TestEnvironment::set(tmp.path());
     let config = cluster_config(tmp.path());
-    let mut harness = TuiTestHarness::with_config_and_size(config, 90, 16).await;
+    let mut harness = TuiTestHarness::with_config_and_size(config, 90, 20).await;
     let mut unread = matching("s-newest", "coder", 50);
     unread.unread = true;
+    unread.title = Some(
+        "Plan production readiness for resident worker subtasks and review the rollout sequence"
+            .into(),
+    );
     // `other` lands second, so the newest suggestion is the one that was
     // auto-selected first (later arrivals keep the highlight).
     let gate = Arc::new(Semaphore::new(0));
@@ -452,6 +462,8 @@ async fn resume_section_snapshot_shows_headers_markers_and_selects_first() {
                 "shared",
                 Listing::Ready(vec![
                     unread,
+                    // More recent and in the same checkout, but not selectable.
+                    matching("s-hidden", "helper", 100),
                     matching("s-review", "reviewer", 40),
                     session_at("s-unrelated", "coder", 90, elsewhere()),
                 ]),
@@ -480,11 +492,18 @@ async fn resume_section_snapshot_shows_headers_markers_and_selects_first() {
     let rendered = normalize_screen(&harness.screen_contents());
     assert!(rendered.contains(RESUME_SECTION_HEADER), "{rendered}");
     assert!(rendered.contains(AGENT_SECTION_HEADER), "{rendered}");
-    // Matching and unread markers combine on one row.
-    assert!(rendered.contains("◆ ● s-newest"), "{rendered}");
-    assert!(rendered.contains("◆ s-other"), "{rendered}");
+    assert!(!rendered.contains("s-hidden"), "{rendered}");
+    // Agent identity survives a long title, including the routed suffix.
+    assert!(rendered.contains("◆ ● coder  ·  s-newest"), "{rendered}");
+    assert!(rendered.contains("◆ coder@other  ·  s-other"), "{rendered}");
     assert!(!rendered.contains("s-unrelated"), "{rendered}");
     insta::assert_snapshot!("agent_picker_with_resume_section", rendered);
+
+    harness.terminal.backend_mut().resize(136, 24);
+    harness.render();
+    let wide = harness.screen_contents();
+    assert!(wide.contains("review the rollout sequence"), "{wide}");
+    assert!(wide.contains("github.com/acme/harnx @ feat-x"), "{wide}");
 }
 
 /// A 16-line terminal clamps the modal below ten rows; scrolling must use
