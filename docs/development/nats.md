@@ -305,6 +305,22 @@ spare the cluster work of its create and delete: a legacy range's consumer
 costs three (the create, a pull and the delete), and the cohort walk's a
 fourth, the lookup of its first entry.
 
+A worker activation reads its session's whole log from many separate call
+sites before its first model request (21 on a plain turn). While a
+`HeldLogView` from `hold_log_view` exists for a session, its cohort whole-log
+reads (`load_events_async`, `load_events_latest_async` and
+`load_events_at_least_async`) share one copy (`nats_session_log/held_view.rs`).
+The worker takes a hold when it claims an activation, on admission or from
+a parked busy waiter, and moves it into the session task, which keeps it
+until it ends. Each read fetches the tail. When the log has grown, it
+also checks that the copy's newest entry still has the same stream sequence,
+then walks only the entries after it. Any other answer, such as another
+server or location, or a tail that has moved without growing, reads the whole
+log again. The newest-entry check is enough only because entries leave a
+cohort prefix when the whole prefix is purged, so a copy is kept only from a
+stream with `deny_delete` set, which costs one `STREAM.INFO` per full read. Legacy
+logs, ranged reads and the required read don't use the view.
+
 ### Changing a JetStream consumer's configuration
 
 `Stream::get_or_create_consumer` returns an existing consumer unchanged, so a

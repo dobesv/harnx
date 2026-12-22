@@ -179,7 +179,7 @@ pub(crate) fn forget(storage_key: &str) {
 /// answer is learned once per server, and a restarted server has a new id,
 /// so its sessions start cold.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ServerId(String);
+pub(super) struct ServerId(String);
 
 impl ServerId {
     /// `None` for the empty id a client reports before its first connect
@@ -191,7 +191,7 @@ impl ServerId {
 
 /// The server `jetstream` is connected to now, from the last `INFO` it
 /// sent; makes no request.
-fn server_id(jetstream: &jetstream::Context) -> Option<ServerId> {
+pub(super) fn server_id(jetstream: &jetstream::Context) -> Option<ServerId> {
     ServerId::known(jetstream.client().server_info().server_id)
 }
 

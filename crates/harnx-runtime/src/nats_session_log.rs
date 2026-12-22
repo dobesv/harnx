@@ -70,6 +70,9 @@ mod follow;
 /// Why a session's log can no longer be used.
 mod ended;
 
+/// A copy of a session's whole log, shared while an activation runs.
+mod held_view;
+
 use by_layout::IfDeleted;
 pub(crate) use cohort::purge_cohort_log;
 use cohort::Appended;
@@ -79,6 +82,7 @@ pub(crate) use cohort::{CohortPrefixes, PrefixTail};
 pub(crate) use conflict::{is_sequence_conflict, TailConflict};
 pub(crate) use ended::{log_ended, LogEnded, LogEndedError};
 pub(crate) use follow::{Followed, FollowedLog};
+pub use held_view::{hold_log_view, HeldLogView};
 use location::{resolve, Freshness, LogLocation};
 
 pub use window::{LogWindow, SCAN_BYTE_LIMIT, SCAN_RECORD_LIMIT};
@@ -370,7 +374,9 @@ impl NatsSessionLog {
         self.read_by_layout(
             self.optional_read(),
             |stream| self.read_all_from(stream, 1),
-            move |loc| async move { cohort::entries_after(&self.jetstream, &loc, 0).await },
+            move |loc| async move {
+                held_view::whole_log(&self.jetstream, &self.session_id, &loc).await
+            },
         )
         .await
     }
@@ -408,7 +414,7 @@ impl NatsSessionLog {
             |stream| self.legacy_load_at_least(stream, min_seq),
             move |loc| async move {
                 cohort::wait_for_entry(&self.jetstream, &loc, min_seq).await?;
-                cohort::entries_after(&self.jetstream, &loc, 0).await
+                held_view::whole_log(&self.jetstream, &self.session_id, &loc).await
             },
         )
         .await
@@ -536,7 +542,9 @@ impl NatsSessionLog {
         self.read_by_layout(
             self.optional_read(),
             |stream| self.legacy_latest(stream),
-            move |loc| async move { cohort::entries_after(&self.jetstream, &loc, 0).await },
+            move |loc| async move {
+                held_view::whole_log(&self.jetstream, &self.session_id, &loc).await
+            },
         )
         .await
     }
@@ -834,3 +842,7 @@ mod cohort_batched_read_tests;
 #[cfg(test)]
 #[path = "nats_session_log/legacy_batched_read_tests.rs"]
 mod legacy_batched_read_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/held_view_tests.rs"]
+mod held_view_tests;

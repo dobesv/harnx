@@ -108,6 +108,10 @@ struct ClaimedActivation {
     reservation_generation: u64,
     span: tracing::Span,
     lease_acquired_at: std::time::Instant,
+    /// The claim's checks and every read the session task makes share one
+    /// copy of the session's log while this lasts; the launch moves it into
+    /// the task, which keeps it until it ends.
+    log_view: Option<crate::nats_session_log::HeldLogView>,
 }
 
 struct PreparedActivation {
@@ -801,6 +805,7 @@ impl WorkerRuntime {
             reservation_generation: _,
             span,
             lease_acquired_at,
+            log_view: _,
         } = claimed;
         let execution = WorkerExecution::claim(&activation, &lease);
         self.log_activation_claim(&activation, &lease);
@@ -1204,6 +1209,7 @@ impl WorkerRuntime {
         ctx: ClaimContext,
     ) -> Result<ClaimedOrBusy> {
         let admission_started = std::time::Instant::now();
+        let log_view = crate::nats_session_log::hold_log_view(&activation.session_id);
         let span =
             agent_activation_span(delivery.message().headers.as_ref(), &activation.session_id);
         match self
@@ -1240,14 +1246,7 @@ impl WorkerRuntime {
             }
         };
         let lease_acquired_at = std::time::Instant::now();
-        harnx_metrics::record_activation_phase("admission_to_lease", admission_started.elapsed());
-        metrics::counter!(harnx_metrics::ACTIVATION_CLAIMS_TOTAL, "outcome" => "claimed")
-            .increment(1);
-        tracing::info!(event = "activation_lease_acquired", session_id = %activation.session_id,
-            activation_id = %activation.epoch, agent = activation.agent_name.as_deref().unwrap_or("unknown"), cluster = %self.cluster,
-            delivery_attempt = delivery.message().info().map_or(0, |i| i.delivered),
-            elapsed_ms = admission_started.elapsed().as_millis() as u64, reason = "claimed",
-            "activation lease acquired");
+        Self::record_lease_acquired(&self.cluster, delivery, &activation, admission_started);
         delivery.attach_lease(&lease);
         if self.shutdown.is_cancelled() {
             lease.release().await?;
@@ -1260,7 +1259,26 @@ impl WorkerRuntime {
             reservation_generation: ctx.reservation_generation,
             span,
             lease_acquired_at,
+            log_view: Some(log_view),
         }))
+    }
+
+    /// Count and log a claim that acquired its lease, `admission_started`
+    /// after the claim began.
+    fn record_lease_acquired(
+        cluster: &str,
+        delivery: &ActivationDelivery,
+        activation: &SessionActivate,
+        admission_started: std::time::Instant,
+    ) {
+        harnx_metrics::record_activation_phase("admission_to_lease", admission_started.elapsed());
+        metrics::counter!(harnx_metrics::ACTIVATION_CLAIMS_TOTAL, "outcome" => "claimed")
+            .increment(1);
+        tracing::info!(event = "activation_lease_acquired", session_id = %activation.session_id,
+            activation_id = %activation.epoch, agent = activation.agent_name.as_deref().unwrap_or("unknown"), cluster = %cluster,
+            delivery_attempt = delivery.message().info().map_or(0, |i| i.delivered),
+            elapsed_ms = admission_started.elapsed().as_millis() as u64, reason = "claimed",
+            "activation lease acquired");
     }
 
     /// Test seam: hand a busy result back with the delivery's heartbeat
@@ -1380,7 +1398,10 @@ impl WorkerRuntime {
         let shutdown = self.shutdown.child_token();
         let task_shutdown = shutdown.clone();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let mut claimed = claimed;
+        let log_view = claimed.log_view.take();
         let handle = tokio::spawn(async move {
+            let _log_view = log_view;
             if start_rx.await.is_ok() {
                 let prepared = worker
                     .prepare_claimed_activation(claimed, delivery, task_shutdown)

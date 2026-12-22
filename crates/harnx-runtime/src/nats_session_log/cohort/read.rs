@@ -124,7 +124,7 @@ pub(in crate::nats_session_log) async fn entries_after(
 }
 
 /// [`entries`], decoded.
-async fn decoded(
+pub(in crate::nats_session_log) async fn decoded(
     js: &Context,
     loc: &CohortLocation,
     first: u64,
