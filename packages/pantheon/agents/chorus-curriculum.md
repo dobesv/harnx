@@ -17,7 +17,7 @@ use_tools:
 description: Instructional designer persona (Dr. Priya Patel) — evaluates features from the perspective
   of a curriculum coordinator focused on pedagogical soundness, standards alignment, LMS interoperability,
   and content workflow.
-version: '0.6.3'
+version: '0.6.4'
 variables:
 - name: core
   description: chorus-curriculum role and workflow

@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.37.4 (2026-12-22)
+
+### Features
+
+- fix weekly refresh and adopt Opus 5.6 and Gemini Helium (#3599)
+- Add an optional GitHub webhook receiver to `harnx-github-pr-tools` (`--webhook-addr` / `HARNX_GITHUB_PR_WEBHOOK_ADDR`) so watched pull requests poll soon after GitHub reports activity (best-effort, typically within about a minute and a quarter) instead of waiting for the next regular poll (every 15 minutes for active watches, hourly once idle).
+- Add Claude Opus 5.6 for Claude and US Bedrock and Gemini Helium for Gemini and Vertex AI. Pantheon moves from Opus 5.5 to 5.6. Check [Anthropic’s retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention) before upgrading. Pantheon and the coding assistant use Helium wherever they used Hydrogen. For the Gemini API, replace deprecated `gemini-4-argon` with `gemini-4-carbon` in custom configurations.
+- `harnx-serve` now supports an optional separate origin for risky `/v1/cid` attachment previews (`--attachment-base` / `HARNX_SERVE_ATTACHMENT_BASE` / `serve_attachment_base`). When configured alongside `--public-url` (`HARNX_SERVE_PUBLIC_URL` / `serve_public_url`) and a shared signing secret (`HARNX_SERVE_ATTACHMENT_SECRET` or `HARNX_SERVE_ATTACHMENT_SECRET_FILE` / `--attachment-secret-file`), `harnx-serve` binds a second listener on `--attachment-addr` (`HARNX_SERVE_ATTACHMENT_ADDR` / `serve_attachment_addr`, default `127.0.0.1:8001`), prints `Attachments:` at startup, and redirects authorized `?preview` / `?preview=2` requests for non-allowlisted types (`text/html`, SVG, PDF, `application/octet-stream`, and unknown types) via `303 See Other` to 10-minute HMAC-signed URLs on the attachment origin instead of executing HTML on the primary origin. The attachment listener serves original bytes inline without a CSP sandbox (keeping `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, and no CORS), checks the request host, redacts signed paths from server logs, and bounces validly signed expired links back to `<serve_public_url>/v1/cid/<encoded-cid>?preview=2` so reloading open tabs keeps working. Behavior is unchanged when `serve_attachment_base` is unset.
+
+### Fixes
+
+- distinguish disputed impact and missing coverage in reviews (#3597)
+- count only changed files in commit comparisons (#3600)
+- push back on review-driven scope and redundant tests (#3602)
+- Sending a prompt to a long session is faster. Before appending a prompt, serve checked every earlier prompt's admission one read at a time, two reads per prompt; it now reads one record per earlier prompt, many at once.
+- `harnx-review` can now open small commit comparisons in repositories with more than 20,000 files. The 2,000 changed-file limit still applies, and local `WORKTREE` scans keep their existing limits.
+- Session logs load in batches: workers, the CLI and the TUI read long logs with a few requests instead of one per entry. When the cluster is slow to create or answer a load's consumer, the load gives up on it after 2 seconds and reads one entry at a time; a broker that refuses consumers outright, such as one at its consumer limit, is logged as a warning at most once a minute.
+- The TUI Markdown renderer now treats bare `http://` and `https://` URLs as links. They're styled like other links and listed as selectable links after the Markdown block, so arrow keys and Enter can open them. Wrapping no longer splits a URL at `/`, `?` or `-` when it fits on a row, and a URL wider than the screen continues from column 0 instead of picking up list indentation, so copying it or letting the terminal detect it no longer inserts spaces. Trailing sentence punctuation and unbalanced closing parentheses aren't part of the URL.
+
 ## 0.37.3 (2026-12-21)
 
 ### Features

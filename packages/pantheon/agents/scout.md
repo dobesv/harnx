@@ -22,7 +22,7 @@ description: Product intelligence investigator — researches how existing produ
   by analyzing UX flows, interaction patterns, and design choices. Also performs broader market landscape
   scans. Caches findings as plan notes for product and design teams. Named after Scout Finch, the observant
   protagonist of To Kill a Mockingbird.
-version: '0.6.3'
+version: '0.6.4'
 variables:
 - name: core
   description: scout role and workflow

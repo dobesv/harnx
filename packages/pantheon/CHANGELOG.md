@@ -1,6 +1,21 @@
 # Changelog
 
 All notable changes to the `pantheon` agent package will be documented here.
+## 0.6.4 (2026-12-22)
+
+### Features
+
+- fix weekly refresh and adopt Opus 5.6 and Gemini Helium (#3599)
+
+### Fixes
+
+- distinguish disputed impact and missing coverage in reviews (#3597)
+- count only changed files in commit comparisons (#3600)
+- push back on review-driven scope and redundant tests (#3602)
+- Add Claude Opus 5.6 for Claude and US Bedrock and Gemini Helium for Gemini and Vertex AI. Pantheon moves from Opus 5.5 to 5.6. Check [Anthropic’s retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention) before upgrading. Pantheon and the coding assistant use Helium wherever they used Hydrogen. For the Gemini API, replace deprecated `gemini-4-argon` with `gemini-4-carbon` in custom configurations.
+- Aristarchus surfaces concrete unresolved trade-offs from split votes as non-blocking questions and labels required test coverage separately from observed defects. Thalia exempts purely decorative behavior and accepts scoped test opt-outs in the PR description or a linked Jira or GitHub issue.
+- Pantheon reviewers look for work to omit or defer, smaller fixes that address several findings, and simpler tests that catch the same regressions.
+
 ## 0.6.3 (2026-12-21)
 
 ### Fixes

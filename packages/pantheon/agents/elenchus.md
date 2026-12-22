@@ -15,7 +15,7 @@ use_tools:
 description: Decision brief adversary — stress-tests whether evidence supports recommendations in Coeus's
   decision briefs. Challenges evidence quality, reasoning integrity, missing perspectives, and opportunity
   sizing. Named after Elenchus (eh-LENG-kus), the Socratic method of cross-examination.
-version: '0.6.3'
+version: '0.6.4'
 variables:
 - name: core
   description: elenchus role and workflow

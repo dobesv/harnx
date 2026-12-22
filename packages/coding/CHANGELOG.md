@@ -1,6 +1,19 @@
 # Changelog
 
 All notable changes to the `coding` agent package will be documented here.
+## 0.6.3 (2026-12-22)
+
+### Features
+
+- fix weekly refresh and adopt Opus 5.6 and Gemini Helium (#3599)
+
+### Fixes
+
+- distinguish disputed impact and missing coverage in reviews (#3597)
+- count only changed files in commit comparisons (#3600)
+- push back on review-driven scope and redundant tests (#3602)
+- Add Claude Opus 5.6 for Claude and US Bedrock and Gemini Helium for Gemini and Vertex AI. Pantheon moves from Opus 5.5 to 5.6. Check [Anthropic’s retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention) before upgrading. Pantheon and the coding assistant use Helium wherever they used Hydrogen. For the Gemini API, replace deprecated `gemini-4-argon` with `gemini-4-carbon` in custom configurations.
+
 ## 0.6.2 (2026-12-19)
 
 ### Features

@@ -6,7 +6,7 @@ model_fallbacks:
 - bedrock:us.openai.gpt-6-luna
 - gemini:gemini-3.5-flash-lite
 - claude:claude-haiku-5-5
-version: '0.6.2'
+version: '0.6.3'
 ---
 You are summarizing a conversation between a user and an AI coding assistant.
 

@@ -42,7 +42,7 @@ description: "Architecture and big picture specialist \u2014 evaluates cross-cut
   \ concerns, dependency direction, design pattern adherence, API contract consistency,\
   \ and system-wide impact. Named after Urania (yoo-RAY-nee-uh), the Muse of astronomy\
   \ \u2014 seeing the codebase from above.\n"
-version: '0.6.3'
+version: '0.6.4'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict
