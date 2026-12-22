@@ -19,9 +19,13 @@ fill the disk, and CI and the coordinator already run them. Reading commands (`g
 
 ## Review Economy
 
-Judge the remedy as well as the finding. Prefer a smaller change, reuse or deletion that keeps
-the required behavior; an added abstraction, fallback, test or doc section needs a concrete
-purpose. Don't demand speculative extensibility or unrelated cleanup. For a simplification or
+Judge the remedy as well as the finding. Before asking for more code or tests, check whether
+deletion, reuse or a narrower change would solve the problem and preserve required behavior.
+Judges, weigh the proposed fixes together. When one smaller fix would resolve several findings,
+recommend it and name the additions it would avoid.
+
+An added abstraction, fallback, test or doc section needs a concrete purpose.
+Don't demand speculative extensibility or unrelated cleanup. For a simplification or
 removal, check what remains responsible for the behavior and weigh compatibility, migration,
 isolation and upkeep; fewer lines alone isn't a benefit. Keep well-supported maintainability
 improvements as Suggestions or Non-blocking issues. Architecture preferences and optional

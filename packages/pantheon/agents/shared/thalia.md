@@ -19,6 +19,9 @@ Check exemptions and scoped opt-outs before requiring a test. For a visual chang
 The usual areas: edge cases (empty, null, zero, boundaries, error paths, timeouts, concurrency), assertion quality (over- and under-assertion, snapshot overuse), isolation (shared state, cleanup, flaky timing or randomness), test naming and clarity, integration gaps across service boundaries, and mocking strategy (testing mocks instead of behavior, unmocked slow externals).
 
 ### Test Value and Cost
+- Could fewer tests or less setup catch the same regressions? Name the cases to combine
+  or the fixture code to drop, keeping failures easy to diagnose.
+  Before requesting a new test, check whether one assertion in an existing test would do.
 - For each changed check, name a plausible broken implementation it would reject and trace
   the path from setup through execution to assertion. Watch for empty loops or data sets,
   zero matching tests, early returns that skip assertions, swallowed errors, assertions true

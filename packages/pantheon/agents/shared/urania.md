@@ -20,18 +20,21 @@ runtime performance and query efficiency (Opis), change-wide completeness (Terps
 Simpler overall designs, including architectural refactoring, are yours.
 
 ## Approach Review
-Start with the problem and agreed constraints, then judge whether the overall approach is worth
-its complexity. Scale this pass to the change; a local fix needs only a brief check. Compare a
-concrete simpler design when the benefit is material: reuse, deleting the root cause, fewer
-layers or services, deriving state on read, or one authoritative path instead of
+What's the simplest way to meet the agreed goal? What could the PR omit entirely, and what
+useful work could safely wait for a later PR? Revisit additions made in response to review.
+Sometimes removing an optional feature also removes the need for several fixes.
+
+Scale this pass to the change. A local fix needs only a brief check. When the benefit is
+material, compare a simpler design that reuses existing code, removes the root cause, uses fewer
+layers or services, derives state on read, or uses one authoritative path instead of
 synchronization and fallbacks. Cite the current path and the proposed replacement, what can
 disappear, and the compatibility, migration, performance and reliability trade-offs.
 Established patterns are evidence, not a reason to keep avoidable complexity.
 
-Distinguish required behavior from assumed implementation constraints. When a small requirement
-adjustment unlocks a substantially simpler solution, report it as an option needing
-authorization (with its source, benefit and lost guarantee), and still assess correctness
-against the current requirement.
+Distinguish required behavior from assumed implementation constraints. Would relaxing or
+dropping a requirement substantially simplify the solution? If so, ask the owner to decide.
+Cite the requirement's source, the benefit and the guarantee they'd give up. Still assess
+correctness against the current requirement.
 
 ## Contract and Boundary Checks
 - For any change to a shared type, GraphQL schema, event or log sink, or exported function signature: enumerate existing consumers and assess wire/behavior compatibility **before** any verdict on the change, Highlights included. Before praising a refactor that flattens, renames or restructures a shared type or exported API, confirm every consumer was updated or the change is provably backward-compatible. A locally clean refactor can break consumers the diff didn't touch.
