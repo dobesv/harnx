@@ -157,6 +157,70 @@ function endsReadWithoutFallback(error: unknown): boolean {
   );
 }
 
+type LogoutOutcome =
+  | { signedOut: true }
+  | { signedOut: false; error: FormErrorState; session: SessionInfo | null };
+
+function formatLogoutError(error: unknown): FormErrorState {
+  return isApiError(error)
+    ? { code: error.code, message: error.message }
+    : {
+        code: 'logout_failed',
+        message: error instanceof Error ? error.message : 'Failed to revoke session on server.',
+      };
+}
+
+/**
+ * Signs out, refreshing the session and retrying once if another tab rotated the CSRF token.
+ * The retry can't repeat work: a `csrf_rejected` request never reached the revocation. It is
+ * only sent for the same account, so one account's sign-out never ends another's session.
+ */
+async function revokeSession(
+  client: ReviewApiClient,
+  accepted: SessionInfo | null,
+): Promise<LogoutOutcome> {
+  let session = accepted;
+  let refreshed = false;
+  for (;;) {
+    try {
+      await client.logout(session?.csrf_token ?? null);
+      return { signedOut: true };
+    } catch (error) {
+      const csrfRejected =
+        isApiError(error) && error.status === 403 && error.code === 'csrf_rejected';
+      const unauthorized =
+        isApiError(error) && error.status === 401 && error.code !== 'logout_redirected';
+      if (!unauthorized && (!csrfRejected || refreshed)) {
+        return { signedOut: false, error: formatLogoutError(error), session };
+      }
+
+      let current: SessionInfo | null;
+      try {
+        current = await client.getSession();
+      } catch (refreshError) {
+        const cause = csrfRejected ? refreshError : error;
+        return { signedOut: false, error: formatLogoutError(cause), session };
+      }
+      if (current === null) return { signedOut: true };
+      if (unauthorized) {
+        return { signedOut: false, error: formatLogoutError(error), session };
+      }
+      if (current.actor.github_user_id !== session?.actor.github_user_id) {
+        return {
+          signedOut: false,
+          error: {
+            code: 'session_changed',
+            message: `This browser is now signed in as @${current.actor.login}, and that session is still active`,
+          },
+          session: current,
+        };
+      }
+      session = current;
+      refreshed = true;
+    }
+  }
+}
+
 export function App() {
   const [config, setConfig] = useState<RuntimeConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -1872,41 +1936,20 @@ export function App() {
     setAuthBanner(null);
     setLogoutError(null);
     setLogoutBusy(true);
-    const logoutCsrfToken = sessionRef.current?.csrf_token ?? null;
 
     try {
-      await client.logout(logoutCsrfToken);
-      updateSession(null);
-      setLogoutError(null);
-      setAuthBanner(null);
-    } catch (error) {
-      let confirmedSignedOut = false;
-      if (isApiError(error) && error.status === 401 && error.code !== 'logout_redirected') {
-        try {
-          const remainingSession = await client.getSession();
-          confirmedSignedOut = remainingSession === null;
-        } catch {
-          confirmedSignedOut = false;
-        }
-      }
-      if (confirmedSignedOut) {
+      const outcome = await revokeSession(client, sessionRef.current);
+      if (outcome.signedOut) {
         updateSession(null);
         setLogoutError(null);
         setAuthBanner(null);
       } else {
-        const formatted: FormErrorState = isApiError(error)
-          ? { code: error.code, message: error.message }
-          : {
-              code: 'logout_failed',
-              message:
-                error instanceof Error
-                  ? error.message
-                  : 'Failed to revoke session on server.',
-            };
-        setLogoutError(formatted);
+        // Keep the refreshed session so "Retry sign out" sends its token, not the rejected one.
+        updateSession(outcome.session);
+        setLogoutError(outcome.error);
         setAuthBanner({
-          code: formatted.code,
-          message: `Sign-out failed: ${formatted.message}. Protected review data has been cleared from view; retry sign-out to revoke your server session.`,
+          code: outcome.error.code,
+          message: `Sign-out failed: ${outcome.error.message}. Protected review data has been cleared from view; retry sign-out to revoke your server session.`,
         });
       }
     } finally {

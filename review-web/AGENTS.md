@@ -19,7 +19,7 @@ Keep `ReviewApiClient.getSession()` side-effect-free, require `RequestScope { cs
 non-GET write captured from the accepted session at action time, fence async updates with
 `contextEpochRef` / `authCheckSeqRef` / `preservedActorId`, scrub drafts on true denial
 (`403` except `csrf_rejected`, `404 ref_unavailable`), account switch, and logout, and never
-auto-replay mutations or overflow 32-bit `setTimeout` slices on `429` cooldowns.
+auto-replay mutations (except logout's single same-account retry after `csrf_rejected`) or overflow 32-bit `setTimeout` slices on `429` cooldowns.
 For plan reviews (`PlanWorkspace`, `PlanMarkdown`, `routes.ts`, `SubmitBar`), follow the
 authoritative **Plan review workspace** invariants and plan E2E notes in
 [the standalone review UI guide](../docs/development/web.md#standalone-review-ui-review-web).
