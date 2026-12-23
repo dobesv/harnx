@@ -77,7 +77,12 @@ const comparison: ComparisonWithReview = {
   review,
 };
 
+/** Answers the next viewed-state write instead of saving it, given the stored state. */
+type ViewedWriteAnswer = (stored: ViewedVersion) => { status: number; json: unknown };
+let nextViewedWrite: ViewedWriteAnswer | null = null;
+
 async function openReview(page: Page): Promise<void> {
+  nextViewedWrite = null;
   const viewed: ViewedVersion = {
     revision: 0,
     viewed: { generation: GENERATION, github_user_id: 7, files: {} },
@@ -130,6 +135,11 @@ async function openReview(page: Page): Promise<void> {
     }
     if (relative.endsWith('/viewed')) {
       if (request.method() === 'PUT') {
+        if (nextViewedWrite) {
+          const answer = nextViewedWrite(viewed);
+          nextViewedWrite = null;
+          return route.fulfill(answer);
+        }
         const { file } = request.postDataJSON() as { file: ViewedFile };
         viewed.revision += 1;
         viewed.viewed.files[file.path] = file;
@@ -234,6 +244,60 @@ test('collapsing or marking a file viewed from its pinned header keeps the reade
   await expectBelowPageHeader(page, 'second.txt');
 });
 
+test('a collapse refused during a rate-limit cooldown does not move the reader later', async ({
+  page,
+}) => {
+  await scrollIntoCard(page, 'second.txt', 500);
+  nextViewedWrite = () => ({
+    status: 429,
+    json: { error: 'github_rate_limited', message: 'slow down', retry_after_seconds: 3 },
+  });
+  await card(page, 'second.txt').getByLabel('Viewed').click();
+  await expect(card(page, 'first.txt').getByLabel('Viewed')).toBeDisabled();
+
+  await scrollIntoCard(page, 'first.txt', 1500);
+  await card(page, 'first.txt').getByRole('button', { name: 'Collapse first.txt' }).click();
+  await expect(card(page, 'third.txt').getByLabel('Viewed')).toBeDisabled();
+  await expect(card(page, 'first.txt')).not.toHaveClass(/is-collapsed/);
+
+  // Another device collapses first.txt; this page learns of it from a conflicting write.
+  await scrollIntoCard(page, 'third.txt', 1500);
+  await expect(card(page, 'third.txt').getByLabel('Viewed')).toBeEnabled({ timeout: 10_000 });
+  nextViewedWrite = (stored) => {
+    stored.revision += 1;
+    stored.viewed.files['first.txt'] = {
+      base_sha: snapshot.base_sha,
+      merge_base_sha: snapshot.merge_base_sha,
+      path: 'first.txt',
+      old_id: files[0].old_id,
+      new_id: files[0].new_id,
+      viewed: false,
+      collapsed: true,
+    };
+    return { status: 409, json: { error: 'review_conflict', message: 'changed elsewhere' } };
+  };
+  await card(page, 'third.txt').getByLabel('Viewed').click();
+  await expect(card(page, 'first.txt')).toHaveClass(/is-collapsed/);
+  await expect(card(page, 'first.txt')).not.toBeInViewport();
+});
+
+test('commenting on a file from its pinned header shows the editor below both headers', async ({
+  page,
+}) => {
+  await scrollIntoCard(page, 'second.txt', 1500);
+  const openEditor = card(page, 'second.txt').getByRole('button', { name: 'Comment on file' });
+  const editor = card(page, 'second.txt').getByLabel('File comment on second.txt');
+  await openEditor.click();
+  await expectEditorReachable(page, 'second.txt', editor);
+
+  // Pressing it again from further down returns to the editor that is already open.
+  await editor.fill('draft');
+  await scrollIntoCard(page, 'second.txt', 2500);
+  await openEditor.click();
+  await expectEditorReachable(page, 'second.txt', editor);
+  await expect(editor).toHaveValue('draft');
+});
+
 test('choosing a file in the tree shows its first line below both headers', async ({ page }) => {
   await scrollIntoCard(page, 'first.txt', 100);
   await page.locator('#rv-file-tree-sidebar').getByText('second.txt').click();
@@ -252,4 +316,11 @@ async function expectBelowPageHeader(page: Page, name: string): Promise<void> {
       return gap >= 0 && gap <= 40;
     })
     .toBe(true);
+}
+
+async function expectEditorReachable(page: Page, name: string, editor: Locator): Promise<void> {
+  await expect(editor).toBeInViewport({ ratio: 1 });
+  await expectBelowPageHeader(page, name);
+  const header = await box(card(page, name).locator('.rv-file-header'));
+  expect((await box(editor)).y).toBeGreaterThanOrEqual(header.y + header.height);
 }
