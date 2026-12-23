@@ -72,7 +72,10 @@ need their own access). Keep the App private to your organization, or pin
 
 Installation tokens are minted with an RS256 JWT, cached per installation, refreshed
 5 minutes before expiry (one mint at a time per installation), and evicted and retried
-once after a `401`. PAT files are reread so
+once after a `401`. If GitHub rejects the backend credential again, the request fails with
+`401 authentication_required`, not `403 repository_access_denied`: a rejected credential
+doesn't show that anyone lost access, so the browser session stays active and the UI keeps
+unsaved drafts. PAT files are reread so
 operators can rotate them without restarting. Backend authorization requires repository
 metadata and **Contents read** (probed using the requested commit, or a published default
 ref for retained/unpublished targets). The service resolves the REST commit's opaque

@@ -19,10 +19,11 @@ pub enum Error {
     #[error("GitHub request failed: {0}")]
     Upstream(&'static str),
     /// The credential was rejected (HTTP 401). Produced by callers that decode responses;
-    /// `with_credential` retries once after evicting the token.
+    /// `with_credential` retries once after evicting the token, then returns it.
     #[error("GitHub authorization expired or revoked")]
     Unauthorized,
-    /// A fresh token was rejected again after a retry.
+    /// GitHub accepted the credential but refused the access (HTTP 403). Produced by callers
+    /// that decode responses.
     #[error("GitHub access denied")]
     Forbidden,
     /// The App isn't installed on the repository, or the repository is invisible to it.
