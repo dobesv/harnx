@@ -1,6 +1,7 @@
 //! JetStream topology and subjects for cluster-shared and targeted activation.
 
 use super::activation::SessionActivate;
+use super::activation_recovery::{consumer_fault, ConsumerFault};
 use super::daemon_config::{WorkerActivationMode, WorkerDaemonConfig};
 use crate::config::LOCAL_CLUSTER_KEY;
 use anyhow::{Context, Result};
@@ -8,7 +9,8 @@ use async_nats::header::{HeaderValue, NATS_MESSAGE_ID};
 use async_nats::jetstream::{
     self,
     consumer::{pull, DeliverPolicy},
-    stream::{Config as StreamConfig, RetentionPolicy, StorageType},
+    stream::{Config as StreamConfig, ConsumerErrorKind, RetentionPolicy, StorageType},
+    ErrorCode,
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -426,26 +428,60 @@ fn activation_consumer_config(name: &str, subject: &str, ack_wait: Duration) -> 
     }
 }
 
+/// Open the worker's activation stream and consumer, creating whichever is
+/// missing and replacing a consumer that can't reach its stream's messages.
 pub(super) async fn ensure_activation_consumer(
     jetstream: &jetstream::Context,
     daemon: &WorkerDaemonConfig,
 ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
     let (stream, consumer_name, subject) = consumer_route(jetstream, daemon).await?;
     let config = activation_consumer_config(&consumer_name, &subject, daemon.activation_ack_wait());
-    // `create_consumer` also updates a consumer that already exists, which is
-    // how one created by an earlier version, without a delivery limit, gets
-    // this one. `get_or_create_consumer` would return it as it was. An update
-    // replaces the whole configuration, so `config` carries every field.
-    let consumer = harnx_metrics::time_nats_operation(
-        "consumer_create",
-        stream.create_consumer(config.clone()),
-    )
-    .await
-    .with_context(|| format!("create worker consumer '{consumer_name}'"))?;
+    let mut consumer = create_activation_consumer(&stream, &consumer_name, &config).await?;
+    // Updating a consumer keeps its position, so only a new one can start
+    // over. The stream still holds every activation that isn't acknowledged,
+    // and the new consumer delivers them all.
+    if let Some(fault @ ConsumerFault::AheadOfStream { .. }) =
+        consumer_fault(jetstream, &consumer).await
+    {
+        delete_activation_consumer(&stream, &consumer_name).await?;
+        consumer = create_activation_consumer(&stream, &consumer_name, &config).await?;
+        log::warn!("replaced worker consumer '{consumer_name}' to start over: {fault}");
+    }
     if daemon.activation_mode == WorkerActivationMode::WorkerTargeted {
         validate_targeted_consumer(&consumer, &consumer_name, &config)?;
     }
     Ok(consumer)
+}
+
+/// `create_consumer` also updates a consumer that already exists, which is
+/// how one created by an earlier version, without a delivery limit, gets this
+/// one. `get_or_create_consumer` would return it as it was. An update replaces
+/// the whole configuration, so `config` carries every field.
+async fn create_activation_consumer(
+    stream: &jetstream::stream::Stream,
+    name: &str,
+    config: &pull::Config,
+) -> Result<jetstream::consumer::Consumer<pull::Config>> {
+    harnx_metrics::time_nats_operation("consumer_create", stream.create_consumer(config.clone()))
+        .await
+        .with_context(|| format!("create worker consumer '{name}'"))
+}
+
+/// Delete the consumer unless another worker already has.
+async fn delete_activation_consumer(stream: &jetstream::stream::Stream, name: &str) -> Result<()> {
+    match harnx_metrics::time_nats_operation("consumer_delete", stream.delete_consumer(name)).await
+    {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ConsumerErrorKind::JetStream(cause) if cause.error_code() == ErrorCode::CONSUMER_NOT_FOUND
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| format!("delete worker consumer '{name}'")),
+    }
 }
 
 async fn consumer_route(
