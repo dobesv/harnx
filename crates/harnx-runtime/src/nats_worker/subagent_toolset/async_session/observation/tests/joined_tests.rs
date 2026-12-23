@@ -23,7 +23,7 @@ async fn joining_send(
     request.operation_id = format!("{call}-operation");
     request.parent_session_id = Some("parent-b".into());
     request.run_context = Some(crate::nats_session::test_support::inherited_tool_context());
-    request.args = json!({"message": message, "session_id": "child"});
+    request.args = json!({"message": message, "session_id": "child-1"});
     f.journal
         .record(&request, ("session_send", "helper", "server"))
         .await?;
@@ -58,7 +58,7 @@ async fn wait_as(
 ) -> Result<Value> {
     wait(
         &f.toolset,
-        json!({"session_id": "child", "prompt_id": prompt_id, "seconds": seconds}),
+        json!({"session_id": "child-1", "prompt_id": prompt_id, "seconds": seconds}),
         CancellationToken::new(),
         context.clone(),
     )
@@ -68,7 +68,7 @@ async fn wait_as(
 
 async fn load_status(f: &Fixture, prompt_id: &str) -> Result<Value> {
     f.toolset
-        .session_load(json!({"session_id": "child", "prompt_id": prompt_id}))
+        .session_load(json!({"session_id": "child-1", "prompt_id": prompt_id}))
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -126,7 +126,7 @@ async fn joined_prompt_on_external_admission_observes_for_the_joining_parent() -
     // metadata, then seed a busy turn the way the TUI/web frontend would:
     // an External-admitted invocation with its prompt appended and bound.
     f.toolset
-        .create_session(Some("child".into()), Some("external-parent"), None)
+        .create_session(Some("child-1".into()), Some("external-parent"), None)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let storage = f.log.storage_key();
