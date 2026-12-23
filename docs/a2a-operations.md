@@ -183,28 +183,53 @@ The executable test profile is
 [`nats-permissions.conf`](../crates/harnx-a2a-server/tests/it/operations/nats-permissions.conf).
 Its tests log in as each role and exercise backend provisioning/CAS/leader
 reads/conditional publication, session log appends, follows and purges, worker
-GC APIs, and negative denied subjects. Validate its syntax with the pinned server:
+GC APIs, and negative denied subjects. They also run whole turns with a backend
+and a worker that hold only these grants (streamed text, an approved tool, a
+handoff, a cancel) and check that the broker refused nothing. Validate its syntax with the pinned server:
 
 ```sh
 nats-server -t -c crates/harnx-a2a-server/tests/it/operations/nats-permissions.conf
 ```
 
-The profile shows the subjects each role needs. Its users have passwords so it
-reads easily, but a harnx process can't log in with a password: it
-authenticates with a token (`token`, `HARNX_NATS_TOKEN`) or a TLS client
-certificate (`tls_cert` and `tls_key`), and has no user or password setting.
-Give these permissions to users that harnx can authenticate as.
+Each process logs in as its role's user with `user` and `password` in
+`nats_servers/<cluster>.yaml`, or `HARNX_NATS_USER` and `HARNX_NATS_PASSWORD` in
+a worker's environment (see [Broker login](nats/setup.md#broker-login)), or with a
+TLS client certificate that the broker maps to the user. A token can't select a
+user.
+
+nats-server answers a denied publish or subscription with an error that harnx
+only logs, so a missing grant looks like something else: no streamed text until
+the turn ends, an approval that is slow to act, a tool that never registers. Look
+for `Publish Violation` and `Subscription Violation` in the nats-server log; each
+line names the user and the subject.
 
 **This is a sandbox profile, not production credentials.** Remove `no_auth_user`
-and the anonymous admin, replace known test passwords with your authenticated
+and the anonymous user, replace known test passwords with your authenticated
 service identities, enable TLS and restrict network access before deployment.
-Tool-specific subjects and arbitrary installed hook/tool profiles need their own
-permission tests; this fixture covers the text-turn backend/worker lifecycle.
+Change `runner` in the backend's deny list to the name of each cluster it serves.
+Some tool servers keep state in buckets of their own, which the profile doesn't
+grant: `$KV.harnx_pr_watches.>` for the GitHub pull request tools, and
+`$KV.harnx_tool_credentials.>`, `$KV.harnx_tool_credential_locks.>`,
+`$KV.harnx_tool_oauth_states.>` and `$KV.harnx_tool_user_catalogs.>` for remote
+MCP servers with per-user credentials.
 
 Backend additions include task-event STREAM CREATE/INFO/MSG.GET/PURGE,
 `a2a.tasks.>`, metadata/lease KV APIs and watches, transcript APIs (`sessions.*.log`
 for legacy session logs, `slog.>` for cohort session logs),
-`cluster.*.sessions.notify`, and metadata/read-state invalidations. Worker GC needs
+`cluster.*.sessions.notify`, and metadata/read-state invalidations. The backend
+subscribes to `sessions.*.events`, the live advisories (streamed text, tool
+progress) that the worker publishes there, and sends cancels and decisions to the
+worker on `sessions.*.control`. It reads session logs through short-lived pull
+consumers, so it may create, pull from and delete a consumer on any stream except
+the work queue, `WORK_NOTIFY_<cluster>`, which its deny list names.
+
+The worker also serves `cluster.*.tool_reservations.reserve` and
+`cluster.*.operator_tools`, announces itself on `cluster.*.worker.ready`, and
+queues sub-agent and handoff work on `cluster.*.sessions.notify`. It and the tool
+servers it starts share one login, so the worker's user both calls and serves
+`harnx.v1.*.tools.>`. Its other buckets are `harnx_tool_registry`,
+`harnx_tool_invocations`, `harnx_interaction_checkpoints` and
+`harnx_activation_failures`. Worker GC needs
 event-stream INFO/PURGE, scoped-lease KV access and global registry/reservation
 purges in addition to its existing transcript/journal/blob permissions. The
 worker also needs `$JS.API.STREAM.LIST`: its two hourly sweeps, one for `SESSION_`
@@ -216,11 +241,11 @@ Both roles answer flow control. Every ordered consumer (session log followers,
 KV watches and key listings, object store reads) stops delivering after a window
 of messages until the client answers on `$JS.FC.<stream>.<consumer>.<id>`. The
 backend answers on `$JS.FC.KV_harnx_sessions.>` and `$JS.FC.KV_harnx_leases.>`,
-the only streams it creates consumers on; the worker, which may create consumers
+the only streams it creates ordered consumers on; the worker, which may create consumers
 on any stream, answers on `$JS.FC.>`. An answer reads no data.
 
 Backend stream DELETE, stream listing and worker-queue consumers are denied;
-worker event publication is denied. There are no task-event consumer APIs in the
+worker publication of task events is denied. There are no task-event consumer APIs in the
 reader path. KV watches and worker activation consumers are separate existing
 consumers.
 

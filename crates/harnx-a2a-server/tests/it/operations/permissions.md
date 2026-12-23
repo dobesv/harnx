@@ -1,15 +1,10 @@
 # NATS service permission tests
 
 `nats-permissions.conf` is an executable **sandbox** profile for the pinned NATS
-server (2.15.3). It has known passwords and an anonymous admin for test setup;
+server (2.15.3). It has known passwords and lets anonymous connections in, though
+they may do nothing;
 don't deploy it as production authentication. Operational setup and rollout are in
 [`docs/a2a-operations.md`](../../../../../docs/a2a-operations.md).
-
-The profile shows the subjects each role needs. Its users have passwords so it
-reads easily, but a harnx process can't log in with a password: it
-authenticates with a token (`token`, `HARNX_NATS_TOKEN`) or a TLS client
-certificate (`tls_cert` and `tls_key`), and has no user or password setting.
-A deployment gives these permissions to users that harnx can authenticate as.
 
 `permissions.rs` checks provisioning/CAS/leader APIs, event conditional publication,
 cohort session log creation, append and read-back for both roles,
@@ -22,17 +17,19 @@ role's ordered consumers: the worker's session log followers on both layouts
 and the backend's KV watch. Negative probes require an observed NATS permission
 violation, not a successful socket write.
 
-Only these tests prove the restricted roles' grants: their connections log in
-as `a2a_backend` or `worker`. `multi_replica/operations` runs the profile with
-a real worker daemon and backend, but it doesn't prove the grants. Its A2A
-store client logs in as `a2a_backend`; the worker daemon, the runner's session
-connections and session GC connect through harnx configuration, which can't
-send this profile's passwords, so they run as the anonymous admin.
+`permissions/turns.rs` runs whole turns with a real worker daemon and backend
+that log in as `worker` and `a2a_backend` through harnx configuration: streamed
+text, an approved tool call, an approved handoff and a cancel. nats-server only
+logs a refused publish or subscription, and the client carries on, so each test
+ends by checking that the broker's log has no violation. When a change makes
+harnx use a new subject on one of these paths, that check fails and names the
+subject and the user. `multi_replica/operations` runs the profile too, with
+replicas and fault injection.
 
 | Role | Allowed resource families | Denied probes |
 | --- | --- | --- |
-| Backend | STREAM CREATE/UPDATE/INFO/MSG.GET/PURGE, metadata/lease KV APIs and watches, flow-control answers for those watches (`$JS.FC.KV_harnx_sessions.>`, `$JS.FC.KV_harnx_leases.>`), `a2a.tasks.>`, transcript append/read (legacy `sessions.*.log` and cohort `slog.>`), cluster activation publication, metadata/read invalidations | STREAM DELETE (task events and `SESSIONS_` streams), STREAM.LIST, worker activation consumer creation, unrelated subject |
-| Worker | Activation pull consumers/ACK, transcript lifecycle (legacy `sessions.*.log` and cohort `slog.>`), KV metadata/leases, task-event INFO/PURGE for GC, journal/blob resource APIs, `STREAM.LIST` for the hourly sweeps, cohort session purge by subject filter, follower consumers on a `SESSIONS_` stream, STREAM DELETE of any stream (`$JS.API.STREAM.DELETE.*`; the product deletes only orphan `SESSION_` streams and old empty `SESSIONS_` streams in the sweeps, and a legacy session's own `SESSION_` stream when the session is deleted), flow-control answers (`$JS.FC.>`) | `a2a.tasks.>` publication, unrelated subject |
+| Backend | STREAM CREATE/UPDATE/INFO/MSG.GET/PURGE, metadata/lease KV APIs and watches, flow-control answers for those watches (`$JS.FC.KV_harnx_sessions.>`, `$JS.FC.KV_harnx_leases.>`), `a2a.tasks.>`, transcript append/read (legacy `sessions.*.log` and cohort `slog.>`), cluster activation publication, metadata/read invalidations, live advisories (subscribe `sessions.*.events`), control requests (publish `sessions.*.control`), pull consumers that read a session log | STREAM DELETE (task events and `SESSIONS_` streams), STREAM.LIST, creating, pulling from or deleting a consumer on the work queue, unrelated subject |
+| Worker | Activation pull consumers/ACK, transcript lifecycle (legacy `sessions.*.log` and cohort `slog.>`), KV metadata/leases, task-event INFO/PURGE for GC, journal/blob resource APIs, live advisories, session control, tool registry, calls and serving (`harnx.v1.*.tools.>`), interaction checkpoints, activation failures, tool reservations and operator tools, `STREAM.LIST` for the hourly sweeps, cohort session purge by subject filter, follower consumers on a `SESSIONS_` stream, STREAM DELETE of any stream (`$JS.API.STREAM.DELETE.*`; the product deletes only orphan `SESSION_` streams and old empty `SESSIONS_` streams in the sweeps, and a legacy session's own `SESSION_` stream when the session is deleted), flow-control answers (`$JS.FC.>`) | `a2a.tasks.>` publication, unrelated subject |
 
 The backend has no `STREAM.DELETE`. When it has created a session's own
 `SESSION_` stream and its read of the record after the create finds a cohort
@@ -61,7 +58,8 @@ and key listings, object store reads. Once a window of messages is pending
 (2 MiB in the tests), the server asks the client to answer on
 `$JS.FC.<stream>.<consumer>.<id>` and delivers nothing more until it does, so a
 role that can't publish there stalls after the first window. An answer reads no
-data. The backend creates consumers only on its two KV buckets, so it answers
+data. The backend creates ordered consumers only on its two KV buckets (the
+pull consumers it reads session logs with have no flow control), so it answers
 only for those streams; the worker may create consumers on any stream (KV
 buckets, object store, session logs of both layouts), so it gets `$JS.FC.>`.
 
@@ -75,6 +73,6 @@ Task readers use leader `STREAM.MSG.GET` and no task-event consumers.
 KV watches and activation dispatch have their own existing consumers.
 Tests assert task-event `consumer_count == 0`.
 
-New tool/hook profiles need their own permission probes. These tests cover
-text-turn backend/worker provisioning and coordinated session cleanup, not every
-installed tool subject.
+Not covered: sub-agent cancellation (`sessions.*.control` published by a worker),
+attachments and plans, and the buckets some tool servers keep for themselves.
+Those grants were read from the code.
