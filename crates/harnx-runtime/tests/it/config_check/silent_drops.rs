@@ -57,6 +57,39 @@ async fn failed_client_patch_is_error() {
     );
 }
 
+/// A filter whose quoted string contains unescaped quotes.
+const UNESCAPED_QUOTES_PATCH: &str = r#"tool_servers:
+  - |
+    if (.name == "time") then
+      .description = "matches "bash_exec|bash_spawn" calls"
+    end
+"#;
+
+#[tokio::test]
+async fn failed_tool_server_patch_names_the_patch_and_position() {
+    let report = check_holding(&[
+        (
+            "packages/p/tool_servers/time.yaml",
+            "command: harnx-time-tools\n",
+        ),
+        ("packages/p.patch.yaml", UNESCAPED_QUOTES_PATCH),
+    ])
+    .await;
+
+    let errors = with_code(&report, Code::ParseError);
+    assert_eq!(errors.len(), 1, "{report:#?}");
+    let message = errors[0].message.replace('\\', "/");
+    for token in [
+        "tool server 'time'",
+        "package 'p'",
+        "packages/p.patch.yaml",
+        "line 2, column 28",
+        "found `bash_exec`",
+    ] {
+        assert!(message.contains(token), "{token:?}: {message}");
+    }
+}
+
 #[tokio::test]
 async fn working_client_patch_is_clean() {
     let report = check_holding(&[

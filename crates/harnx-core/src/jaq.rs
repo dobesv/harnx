@@ -1,3 +1,5 @@
+mod compile_error;
+
 use std::fmt::Display;
 
 use jaq_core::load::{Arena, File, Loader};
@@ -18,7 +20,7 @@ impl JaqFilter {
     pub fn compile(expression: impl Into<String>) -> Result<Self, String> {
         let expression = expression.into();
         let filter = compile_filter(&expression, &[])
-            .map_err(|error| format!("jaq parse/compile failed for {expression:?}: {error}"))?;
+            .map_err(|error| format!("jaq parse/compile failed: {error}"))?;
         Ok(Self { expression, filter })
     }
 
@@ -42,7 +44,7 @@ fn compile_filter(expr: &str, global_names: &[&str]) -> Result<JsonFilter, Strin
                 path: (),
             },
         )
-        .map_err(|err| format!("{err:?}"))?;
+        .map_err(|errors| compile_error::describe_load_errors(&errors))?;
 
     let funs = jaq_core::funs::<data::JustLut<Val>>()
         .chain(jaq_std::funs())
@@ -52,7 +54,7 @@ fn compile_filter(expr: &str, global_names: &[&str]) -> Result<JsonFilter, Strin
         .with_funs(funs)
         .with_global_vars(global_names.iter().copied())
         .compile(modules)
-        .map_err(|err| format!("{err:?}"))
+        .map_err(|errors| compile_error::describe_compile_errors(&errors))
 }
 
 /// Convert `serde_json::Value` → `Val` by round-tripping through JSON text.
@@ -108,26 +110,31 @@ pub fn eval_filter_checked(expr: &str, input: Value) -> Result<Value, String> {
 /// Runs expressions in sequence — result of N is input to N+1.
 /// Returns Err on any expression parse/compile/runtime error; skipping a failed
 /// expression would hand back a value the caller believes was transformed.
+/// With several expressions, the error gives the failing one's one-based index.
 pub fn eval_filters_strict(exprs: &[String], input: Value) -> anyhow::Result<Value> {
-    exprs.iter().try_fold(input, |current, expr| {
-        eval_filter_checked(expr, current).map_err(|message| anyhow::anyhow!(message))
-    })
+    exprs
+        .iter()
+        .enumerate()
+        .try_fold(input, |current, (index, expr)| {
+            eval_filter_checked(expr, current).map_err(|message| match exprs.len() {
+                1 => anyhow::anyhow!(message),
+                total => anyhow::anyhow!("filter {} of {total}: {message}", index + 1),
+            })
+        })
 }
 
 /// Compile expressions with declared globals, without evaluating them.
 ///
 /// Names include the `$` prefix (for example, `&["$user"]`). Values aren't
-/// needed for validation. Errors name the expression and its one-based index.
+/// needed for validation. Errors give the expression's one-based index and the
+/// position of the problem in it.
 pub fn validate_filters_with_globals(
     exprs: &[String],
     global_names: &[&str],
 ) -> anyhow::Result<()> {
     for (index, expr) in exprs.iter().enumerate() {
         compile_filter(expr, global_names).map_err(|error| {
-            anyhow::anyhow!(
-                "jaq parse/compile failed for filter {} {expr:?}: {error}",
-                index + 1
-            )
+            anyhow::anyhow!("jaq parse/compile failed for filter {}: {error}", index + 1)
         })?;
     }
     Ok(())
@@ -138,7 +145,7 @@ pub fn validate_filters_with_globals(
 ///
 /// Unlike [`eval_filters_strict`], empty output and multiple outputs are errors.
 /// Runtime errors, including an error after the first output, also fail. Errors
-/// name the expression and its one-based index. Globals stay fixed across the
+/// give the expression's one-based index. Globals stay fixed across the
 /// sequence; each expression receives the previous expression's output as input.
 /// An empty expression list returns `input` unchanged.
 pub fn eval_filters_single_with_globals(
@@ -156,7 +163,7 @@ pub fn eval_filters_single_with_globals(
         .enumerate()
         .try_fold(input, |current, (index, expr)| {
             let result = compile_filter(expr, &global_names)
-                .map_err(|error| format!("jaq parse/compile failed for {expr:?}: {error}"))
+                .map_err(|error| format!("jaq parse/compile failed: {error}"))
                 .and_then(|filter| run_filter_single(&filter, expr, current, &global_values));
             result.map_err(|error| anyhow::anyhow!("jaq filter {} failed: {error}", index + 1))
         })
@@ -300,15 +307,25 @@ mod tests {
     }
 
     #[test]
+    fn eval_filters_strict_numbers_the_failing_filter_among_several() {
+        let filters = [".".to_string(), ".a = ".to_string(), ".".to_string()];
+        let err = eval_filters_strict(&filters, json!({})).unwrap_err();
+        assert!(err.to_string().contains("filter 2 of 3"), "{err}");
+    }
+
+    #[test]
     fn eval_filter_checked_reports_compile_errors() {
         let err = eval_filter_checked(".a = ", json!({"a": 1}))
             .expect_err("a truncated expression must not compile");
 
         assert!(
-            err.contains("jaq parse/compile failed for"),
+            err.contains("jaq parse/compile failed"),
             "message should say what failed: {err}"
         );
-        assert!(err.contains(".a = "), "message should name the expr: {err}");
+        assert!(
+            err.contains(".a ="),
+            "message should quote the filter: {err}"
+        );
     }
 
     #[test]
@@ -412,7 +429,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("filter 2"), "{error}");
-        assert!(error.contains(".a = "), "{error}");
+        assert!(error.contains(".a ="), "{error}");
     }
 
     #[test]
