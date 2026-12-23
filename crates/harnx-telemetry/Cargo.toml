@@ -43,6 +43,7 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["transport", "codegen", "router"] }
 rmcp = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 
 [[test]]

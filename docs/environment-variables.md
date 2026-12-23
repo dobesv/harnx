@@ -86,6 +86,10 @@ starts.
 
 - **HARNX_LOG_LEVEL**: `off`, `error`, `warn`, `info`, `debug`, or `trace`.
   Default `info`. Falls back to a bare level in `RUST_LOG` if unset.
+  Periodic successes such as session lease renewals are logged at `debug`. When
+  trace export is off, `debug` also adds a line for each tracing span
+  (`tool_call`, `llm_request`, `agent_activation`) and each field recorded on it;
+  those lines are still labelled `INFO`.
 - **HARNX_LOG_FORMAT**: `text` (default) or `json`. JSON writes one object per
   line, normally `{"ts","level","pid","target","message"}`.
   `harnx-a2a-server` tracing events use `{"timestamp","level","target","fields"}`

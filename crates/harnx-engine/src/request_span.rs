@@ -180,6 +180,12 @@ impl RequestSpan {
             // Display only: the outer context is safe to export, while the
             // cause chain can carry a provider's response body.
             span.record("otel.status_description", error.to_string());
+            // Retries reach the transcript, not the log. `log` rather than
+            // `tracing`, which would also export this as a span event.
+            log::warn!(
+                "LLM request failed: model={} error={error}",
+                self.model.id()
+            );
         }
         record_usage(span, &self.model, usage);
     }
