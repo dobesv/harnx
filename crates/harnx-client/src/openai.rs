@@ -1,6 +1,6 @@
 use crate::*;
 
-use harnx_core::model::{normalize_cache_usage, RawCacheUsage};
+use harnx_core::model::{normalize_cache_usage, CacheAccounting, RawCacheUsage};
 
 use anyhow::{bail, Context, Result};
 use reqwest::RequestBuilder;
@@ -240,13 +240,7 @@ pub(crate) fn openai_handle_final_usage(handler: &mut SseHandler, data: &Value, 
     if !choices_empty {
         return;
     }
-    let usage = openai_normalize_chat_usage(usage, model);
-    handler.set_usage(StreamingUsage {
-        input_tokens: Some(usage.input_tokens),
-        output_tokens: Some(usage.output_tokens),
-        cached_tokens: Some(usage.cached_tokens),
-        cache_write_tokens: Some(usage.cache_write_tokens),
-    });
+    handler.set_usage(openai_normalize_chat_usage(usage, model));
 }
 
 pub(crate) fn openai_handle_stream_event(
@@ -348,27 +342,45 @@ pub fn openai_build_embeddings_body(data: &EmbeddingsData, model: &Model) -> Val
 fn openai_normalize_chat_usage(
     usage: &Value,
     model: &Model,
-) -> harnx_core::api_types::CompletionTokenUsage {
+) -> StreamingUsage {
     let details = &usage["prompt_tokens_details"];
-    let read = details["cached_tokens"]
-        .as_u64()
-        .or_else(|| usage["cache_read_input_tokens"].as_u64())
-        .unwrap_or_default();
-    let write = details["cache_write_tokens"]
-        .as_u64()
-        .or_else(|| details["cache_creation_tokens"].as_u64())
-        .or_else(|| usage["cache_creation_input_tokens"].as_u64())
-        .unwrap_or_default();
-    normalize_cache_usage(
-        RawCacheUsage {
-            input: usage["prompt_tokens"].as_u64().unwrap_or_default(),
-            output: usage["completion_tokens"].as_u64().unwrap_or_default(),
-            read,
-            write,
-        },
-        model.cache_accounting(),
-        model.name(),
-    )
+    let reported = StreamingUsage {
+        input_tokens: usage["prompt_tokens"].as_u64(),
+        output_tokens: usage["completion_tokens"].as_u64(),
+        cached_tokens: details["cached_tokens"]
+            .as_u64()
+            .or_else(|| usage["cache_read_input_tokens"].as_u64()),
+        cache_write_tokens: details["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| details["cache_creation_tokens"].as_u64())
+            .or_else(|| usage["cache_creation_input_tokens"].as_u64()),
+    };
+    normalize_reported_usage(reported, model.cache_accounting(), model.name())
+}
+
+/// Applies `normalize_cache_usage` to the counts a provider reported, leaving
+/// the ones it didn't send as `None` so traces can tell them from zero.
+///
+/// A missing input count stays missing even when cache counts are present:
+/// the cache arithmetic would otherwise pass off a partial input as complete.
+pub(crate) fn normalize_reported_usage(
+    reported: StreamingUsage,
+    accounting: CacheAccounting,
+    model_name: &str,
+) -> StreamingUsage {
+    let input_tokens = reported.input_tokens.map(|input| {
+        let raw = RawCacheUsage {
+            input,
+            output: reported.output_tokens.unwrap_or_default(),
+            read: reported.cached_tokens.unwrap_or_default(),
+            write: reported.cache_write_tokens.unwrap_or_default(),
+        };
+        normalize_cache_usage(raw, accounting, model_name).input_tokens
+    });
+    StreamingUsage {
+        input_tokens,
+        ..reported
+    }
 }
 
 pub fn openai_extract_chat_completions(
@@ -412,16 +424,17 @@ pub fn openai_extract_chat_completions(
     let usage = data
         .get("usage")
         .filter(|value| value.is_object())
-        .map(|usage| openai_normalize_chat_usage(usage, model));
+        .map(|usage| openai_normalize_chat_usage(usage, model))
+        .unwrap_or_default();
     let output = ChatCompletionsOutput {
         text,
         tool_calls,
         thought,
         id: data["id"].as_str().map(|v| v.to_string()),
-        input_tokens: usage.as_ref().map(|usage| usage.input_tokens),
-        output_tokens: usage.as_ref().map(|usage| usage.output_tokens),
-        cached_tokens: usage.as_ref().map(|usage| usage.cached_tokens),
-        cache_write_tokens: usage.as_ref().map(|usage| usage.cache_write_tokens),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cached_tokens: usage.cached_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
     };
     Ok(output)
 }
@@ -443,7 +456,6 @@ mod tests {
             ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls,
             MessageRole,
         },
-        model::CacheAccounting,
         tool::{ToolCall, ToolResult},
     };
 
@@ -493,6 +505,68 @@ mod tests {
         assert_eq!(output.output_tokens, None);
         assert_eq!(output.cached_tokens, None);
         assert_eq!(output.cache_write_tokens, None);
+    }
+
+    #[test]
+    fn openai_chat_keeps_unreported_counts_absent_on_both_paths() {
+        let mut model = Model::new("openai", "partial-usage-proxy");
+        let cases = [
+            (
+                CacheAccounting::Subset,
+                json!({"prompt_tokens": 100}),
+                (Some(100), None, None, None),
+            ),
+            (
+                CacheAccounting::Subset,
+                json!({"completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 0}}),
+                (None, Some(5), Some(0), None),
+            ),
+            (
+                CacheAccounting::Disjoint,
+                json!({"prompt_tokens": 60, "cache_read_input_tokens": 20}),
+                (Some(80), None, Some(20), None),
+            ),
+            (
+                CacheAccounting::Disjoint,
+                json!({"completion_tokens": 5, "cache_creation_input_tokens": 10}),
+                (None, Some(5), None, Some(10)),
+            ),
+        ];
+
+        for (accounting, usage, expected) in cases {
+            model.data_mut().cache_accounting = Some(accounting);
+            let output = openai_extract_chat_completions(&chat_response(usage.clone()), &model)
+                .expect("partial usage should parse");
+            assert_eq!(
+                (
+                    output.input_tokens,
+                    output.output_tokens,
+                    output.cached_tokens,
+                    output.cache_write_tokens,
+                ),
+                expected,
+                "non-streaming {usage}"
+            );
+
+            let (tx, _rx) = unbounded_channel();
+            let mut handler = SseHandler::new(tx, create_abort_signal());
+            openai_handle_final_usage(
+                &mut handler,
+                &json!({"choices": [], "usage": usage}),
+                &model,
+            );
+            let reported = handler.usage();
+            assert_eq!(
+                (
+                    reported.input_tokens,
+                    reported.output_tokens,
+                    reported.cached_tokens,
+                    reported.cache_write_tokens,
+                ),
+                expected,
+                "streaming {usage}"
+            );
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@
 
 use crate::*;
 use anyhow::{bail, Context, Result};
-use harnx_core::model::{normalize_cache_usage, CacheAccounting, RawCacheUsage};
+use harnx_core::model::CacheAccounting;
 use harnx_core::provider_config::openai::ResponsesInstructions;
 use harnx_core::text::strip_think_tag;
 use harnx_core::tool::ToolResult;
@@ -330,27 +330,20 @@ fn openai_normalize_responses_usage(
     usage: &Value,
     accounting: CacheAccounting,
     model_name: &str,
-) -> harnx_core::api_types::CompletionTokenUsage {
+) -> StreamingUsage {
     let details = &usage["input_tokens_details"];
-    let read = details["cached_tokens"]
-        .as_u64()
-        .or_else(|| usage["cache_read_input_tokens"].as_u64())
-        .unwrap_or_default();
-    let write = details["cache_write_tokens"]
-        .as_u64()
-        .or_else(|| details["cache_creation_tokens"].as_u64())
-        .or_else(|| usage["cache_creation_input_tokens"].as_u64())
-        .unwrap_or_default();
-    normalize_cache_usage(
-        RawCacheUsage {
-            input: usage["input_tokens"].as_u64().unwrap_or_default(),
-            output: usage["output_tokens"].as_u64().unwrap_or_default(),
-            read,
-            write,
-        },
-        accounting,
-        model_name,
-    )
+    let reported = StreamingUsage {
+        input_tokens: usage["input_tokens"].as_u64(),
+        output_tokens: usage["output_tokens"].as_u64(),
+        cached_tokens: details["cached_tokens"]
+            .as_u64()
+            .or_else(|| usage["cache_read_input_tokens"].as_u64()),
+        cache_write_tokens: details["cache_write_tokens"]
+            .as_u64()
+            .or_else(|| details["cache_creation_tokens"].as_u64())
+            .or_else(|| usage["cache_creation_input_tokens"].as_u64()),
+    };
+    crate::openai::normalize_reported_usage(reported, accounting, model_name)
 }
 
 /// Parse a Responses tool-call arguments string into a JSON value.
@@ -512,10 +505,10 @@ pub fn openai_extract_responses(data: &Value, model: &Model) -> Result<ChatCompl
         tool_calls,
         thought,
         id,
-        input_tokens: Some(usage.input_tokens),
-        output_tokens: Some(usage.output_tokens),
-        cached_tokens: Some(usage.cached_tokens),
-        cache_write_tokens: Some(usage.cache_write_tokens),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cached_tokens: usage.cached_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
     })
 }
 
@@ -693,13 +686,11 @@ fn responses_completed(state: &mut ResponsesStreamState, handler: &mut SseHandle
     else {
         return;
     };
-    let usage = openai_normalize_responses_usage(usage, state.cache_accounting, &state.model_name);
-    handler.set_usage(StreamingUsage {
-        input_tokens: Some(usage.input_tokens),
-        output_tokens: Some(usage.output_tokens),
-        cached_tokens: Some(usage.cached_tokens),
-        cache_write_tokens: Some(usage.cache_write_tokens),
-    });
+    handler.set_usage(openai_normalize_responses_usage(
+        usage,
+        state.cache_accounting,
+        &state.model_name,
+    ));
 }
 
 pub(crate) fn responses_stream_error(data: &Value) -> Result<()> {
@@ -1493,6 +1484,63 @@ mod tests {
         .expect("disjoint streaming usage should parse");
         let (_, _, _, usage) = handler.take();
         assert_usage(&usage, &expected);
+    }
+
+    #[test]
+    fn responses_keep_unreported_counts_absent_on_both_paths() {
+        let model = test_model();
+        let cases = [
+            (json!({"input_tokens": 100}), (Some(100), None, None, None)),
+            (
+                json!({"output_tokens": 5, "input_tokens_details": {"cached_tokens": 0}}),
+                (None, Some(5), Some(0), None),
+            ),
+            (Value::Null, (None, None, None, None)),
+        ];
+
+        for (usage, expected) in cases {
+            let response = json!({
+                "id": "resp_partial",
+                "output": [{
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Hello"}]
+                }],
+                "usage": usage.clone()
+            });
+            let output =
+                openai_extract_responses(&response, &model).expect("partial usage should parse");
+            assert_eq!(
+                (
+                    output.input_tokens,
+                    output.output_tokens,
+                    output.cached_tokens,
+                    output.cache_write_tokens,
+                ),
+                expected,
+                "non-streaming {usage}"
+            );
+
+            let (mut handler, _rx) = test_handler();
+            let mut state = ResponsesStreamState::for_model(&model);
+            openai_handle_responses_event(
+                &mut state,
+                &mut handler,
+                "response.completed",
+                &json!({"response": response}),
+            )
+            .expect("partial streaming usage should parse");
+            let reported = handler.usage();
+            assert_eq!(
+                (
+                    reported.input_tokens,
+                    reported.output_tokens,
+                    reported.cached_tokens,
+                    reported.cache_write_tokens,
+                ),
+                expected,
+                "streaming {usage}"
+            );
+        }
     }
 
     #[test]
