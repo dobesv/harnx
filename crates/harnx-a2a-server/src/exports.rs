@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, Context, Result};
 use harnx_core::{agent_ref::AgentRef, package_namespace::sanitize_for_tool_name};
-use harnx_runtime::config::{AgentConfig, Config, LOCAL_CLUSTER_KEY};
+use harnx_runtime::config::{Config, LOCAL_CLUSTER_KEY};
 
 use crate::cli::AgentSpec;
 
@@ -181,7 +181,7 @@ fn validate_cluster(cluster: &str, config: &Config) -> Result<()> {
 
 fn load_agent_card_meta(config: &Config, parsed: &ParsedAgent) -> Result<AgentCardMeta> {
     let agent = &parsed.name;
-    if !Config::agent_file(agent).exists() && AgentConfig::builtin_markdown(agent).is_none() {
+    if !Config::agent_file(agent).exists() {
         bail!("agent '{agent}' not found");
     }
     let scoped = config.fork_session_scope();

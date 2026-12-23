@@ -1,6 +1,6 @@
 use crate::{ag_ui::AgUiError, session_actor::ResolvedAgentTarget};
 use harnx_core::{abort::create_abort_signal, agent_ref::AgentRef};
-use harnx_runtime::config::{AgentConfig, Config, GlobalConfig, NatsRouting};
+use harnx_runtime::config::{Config, GlobalConfig, NatsRouting};
 use std::borrow::Cow;
 
 pub(crate) fn is_safe_path_segment(value: &str) -> bool {
@@ -65,9 +65,10 @@ fn validate_agent_reference(config: &Config, agent_ref: &str) -> Result<(), AgUi
             if !is_safe_agent_path(agent.as_ref()) {
                 return Err(not_found());
             }
-            let exists = Config::agent_file(agent.as_ref()).exists()
-                || AgentConfig::builtin_markdown(agent.as_ref()).is_some();
-            exists.then_some(()).ok_or_else(not_found)
+            Config::agent_file(agent.as_ref())
+                .exists()
+                .then_some(())
+                .ok_or_else(not_found)
         }
         AgentRef::Remote { agent, cluster } => {
             if !is_safe_agent_path(agent.as_ref()) {

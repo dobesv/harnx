@@ -285,12 +285,7 @@ impl Config {
     }
 
     pub fn retrieve_agent(&self, name: &str) -> Result<Agent> {
-        let path = Self::agent_file(name);
-        let mut agent = if path.exists() {
-            self::agent::load_with_qualified_name(&path, name)?
-        } else {
-            self::agent::builtin(name)?
-        };
+        let mut agent = self::agent::load_by_name(name)?;
         self.resolved_middleware_for_agent(Some(&agent))?;
         self.resolved_event_hooks_for_agent(Some(&agent))?;
         let current_model = self.current_model().clone();

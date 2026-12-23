@@ -5,7 +5,6 @@ use crate::client;
 use crate::nats_session_log::{self, NatsSessionLog};
 use crate::nats_session_metadata::{SessionMetadata, SessionMetadataStore};
 use anyhow::{bail, Context, Result};
-use harnx_core::agent_config::AgentConfig;
 use harnx_core::model::{Model, ModelType};
 use harnx_core::session::{Session, SessionLogEntry};
 use std::{fmt, str::FromStr};
@@ -231,7 +230,7 @@ pub async fn load_session_for_render(
 /// missing local definition falls back to the recorded override ID, or to
 /// `unknown` when the session used the agent's default model (which neither the
 /// metadata nor the log records). Failures loading an existing local agent file
-/// or a built-in agent still return an error.
+/// still return an error.
 // qual:allow(iosp) — the fallback rules are a small decision table over lookups; splitting them hides the precedence.
 fn resolve_session_model(
     config: &Config,
@@ -245,12 +244,7 @@ fn resolve_session_model(
             let agent_path = Config::agent_file(agent_name);
             match config.retrieve_agent(agent_name) {
                 Ok(agent) => Ok(agent.model().clone()),
-                Err(_)
-                    if !agent_path.exists()
-                        && AgentConfig::builtin_markdown(agent_name).is_none() =>
-                {
-                    Ok(Model::new("unknown", ""))
-                }
+                Err(_) if !agent_path.exists() => Ok(Model::new("unknown", "")),
                 Err(error) => Err(error),
             }
         }

@@ -434,8 +434,8 @@ impl Config {
             Err(e) => {
                 warn!("Failed to load title_agent '{name}': {e}; skipping title generation");
                 // Distinguish between "not found" and other errors based on file existence.
-                // retrieve_agent checks both file existence and builtin agents, so we need
-                // to check file existence ourselves to correctly categorize this.
+                // retrieve_agent reports both as a plain error, so we need to check
+                // file existence ourselves to correctly categorize this.
                 if lookup_exists {
                     // File exists but failed to load - this is a load/parse error
                     TitleAgentResolution::LoadError { name, source: e }

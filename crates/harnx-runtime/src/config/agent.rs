@@ -43,10 +43,13 @@ impl Agent {
     }
 }
 
-pub fn builtin(name: &str) -> Result<Agent> {
-    let content = AgentConfig::builtin_markdown(name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown built-in agent `{name}`"))?;
-    Ok(Agent::new(AgentConfig::from_markdown(name, content)?))
+/// Load the agent called `name`, either top-level or `package/agent`.
+pub fn load_by_name(name: &str) -> Result<Agent> {
+    let path = Config::agent_file(name);
+    if !path.exists() {
+        bail!("agent '{name}' not found");
+    }
+    load_with_qualified_name(&path, name)
 }
 
 pub fn load(path: &Path) -> Result<Agent> {
@@ -266,11 +269,7 @@ pub fn resolve_variables(agent: &mut Agent) -> Result<()> {
 
 pub async fn init(config: &GlobalConfig, name: &str, abort_signal: AbortSignal) -> Result<Agent> {
     let agent_file_path = Config::agent_file(name);
-    let mut agent = if agent_file_path.exists() {
-        load_with_qualified_name(&agent_file_path, name)?
-    } else {
-        builtin(name)?
-    };
+    let mut agent = load_by_name(name)?;
 
     // Tools are now loaded via NATS tool_servers, not direct MCP
     agent.config.set_tools(Tools::init_from_mcp(None));
@@ -754,7 +753,7 @@ pub fn complete_agent_variables(agent_name: &str) -> Vec<(String, Option<String>
 ///
 /// This is the orchestration function reused by both CLI and TUI to ensure
 /// consistent behavior. The pipeline is:
-/// 1. Load agent config by name (from file or builtin)
+/// 1. Load agent config by name from its file
 /// 2. Apply package patches via `apply_package_agent_transforms`
 /// 3. Expand `use_tools` via `Config::expand_use_tools`
 /// 4. Assemble via `AgentConfig::export_rendered`
@@ -777,20 +776,16 @@ pub fn complete_agent_variables(agent_name: &str) -> Vec<(String, Option<String>
 pub fn render_agent_dump(config: &Config, agent_name: &str) -> Result<String> {
     // Step 1: Load agent config by name
     let agent_file_path = Config::agent_file(agent_name);
-    let mut agent_config = if agent_file_path.exists() {
-        let contents = read_to_string(&agent_file_path).with_context(|| {
-            format!(
-                "Failed to read agent file at '{}'",
-                agent_file_path.display()
-            )
-        })?;
-        AgentConfig::from_markdown(agent_name, &contents)?
-    } else {
-        // Try builtin agent
-        AgentConfig::builtin_markdown(agent_name)
-            .map(|content| AgentConfig::from_markdown(agent_name, content))
-            .ok_or_else(|| anyhow!("agent '{}' not found", agent_name))??
-    };
+    if !agent_file_path.exists() {
+        bail!("agent '{agent_name}' not found");
+    }
+    let contents = read_to_string(&agent_file_path).with_context(|| {
+        format!(
+            "Failed to read agent file at '{}'",
+            agent_file_path.display()
+        )
+    })?;
+    let mut agent_config = AgentConfig::from_markdown(agent_name, &contents)?;
 
     // Step 2: Apply package patches (must happen BEFORE interpolation)
     if let Some((pkg, stem)) = agent_name.split_once('/') {
@@ -838,3 +833,7 @@ mod agent_tests;
 #[cfg(test)]
 #[path = "agent_dump_tests.rs"]
 mod agent_dump_tests;
+
+#[cfg(test)]
+#[path = "agent_missing_tests.rs"]
+mod agent_missing_tests;
