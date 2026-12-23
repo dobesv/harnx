@@ -8,6 +8,7 @@ use crate::types::{
     MonitoredSessionKey, MonitoredSessionState, SubAgentInvocationProgress, SubAgentStatus, Tui,
 };
 use harnx_core::event::{SubAgentProgress, SubAgentProgressStatus};
+use std::time::{Duration, Instant};
 
 impl Tui {
     pub(super) fn record_subagent_completed(
@@ -76,14 +77,10 @@ impl Tui {
             .entry(key.clone())
             .or_insert_with(|| MonitoredSessionState::new(status.clone()))
             .status = status.clone();
-        // Only a running snapshot that opens a row moves the monitor, because
-        // that is the first sight of an invocation, normally its start. A
-        // terminal snapshot replayed from history must not pull a live monitor
-        // backwards, and the heartbeats of two invocations running on one
-        // child at once must not swap it back and forth, reloading the child's
-        // log every time.
-        if running && matches!(change, RowChange::Created(_)) {
-            self.follow_invocation(&key, &invocation_id);
+        // A terminal snapshot replayed from history must not pull a live
+        // monitor backwards.
+        if running {
+            self.follow_if_newer(&key, &invocation_id, progress.snapshot.elapsed_ms);
         }
         self.show_in_open_views(&invocation_id, &status, &progress);
         self.ensure_subagent_monitor(key);
@@ -164,14 +161,29 @@ impl Tui {
         change
     }
 
-    /// Point the child's monitor at `invocation_id`. A child prompted again
-    /// runs a new turn, and its monitor has to follow that turn rather than the
-    /// one it was started for.
-    fn follow_invocation(&mut self, key: &MonitoredSessionKey, invocation_id: &str) {
+    /// Point the child's monitor at `invocation_id` if it started after the one
+    /// being followed. A child prompted again runs a new turn, and its monitor
+    /// has to follow that turn rather than the one it was started for.
+    ///
+    /// Start order decides, not arrival or a missing row: two invocations can
+    /// run on one child at once, and after a transcript rebuild the next
+    /// heartbeat of each opens its row again. Following whichever came last
+    /// would reload the child's log and could settle on the older prompt.
+    fn follow_if_newer(&mut self, key: &MonitoredSessionKey, invocation_id: &str, elapsed_ms: u64) {
         let Some(state) = self.app.monitored_sessions.get_mut(key) else {
             return;
         };
-        if state.invocation_id.as_deref() == Some(invocation_id) {
+        // Keep the first estimate. Later ones shift with delivery delay, and
+        // could reorder prompts that started close together.
+        let started = *state
+            .invocation_starts
+            .entry(invocation_id.to_string())
+            .or_insert_with(|| Instant::now().checked_sub(Duration::from_millis(elapsed_ms)));
+        let followed = state
+            .invocation_id
+            .as_ref()
+            .and_then(|followed| state.invocation_starts.get(followed));
+        if followed.is_some_and(|followed| started <= *followed) {
             return;
         }
         state.invocation_id = Some(invocation_id.to_string());

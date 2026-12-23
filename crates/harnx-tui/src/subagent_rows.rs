@@ -127,9 +127,12 @@ pub(super) fn upsert_invocation(
     update: RowUpdate,
     invocation_id: String,
 ) -> RowChange {
-    let existing = transcript.iter().position(|item| {
-        matches!(item, TranscriptItem::SubAgentSession { invocation_id: Some(id), .. } if id == &invocation_id)
-    });
+    let existing = transcript
+        .iter()
+        .position(|item| {
+            matches!(item, TranscriptItem::SubAgentSession { invocation_id: Some(id), .. } if id == &invocation_id)
+        })
+        .or_else(|| claim_restored_row(transcript, &update, &invocation_id));
     if let Some(index) = existing {
         return update_invocation(transcript, index, update);
     }
@@ -153,6 +156,30 @@ pub(super) fn upsert_invocation(
         },
     );
     RowChange::Created(position)
+}
+
+/// A row rebuilt from a result that names only the child has no invocation
+/// yet. The first snapshot from the call that owns the row supplies it.
+fn claim_restored_row(
+    transcript: &mut [TranscriptItem],
+    update: &RowUpdate,
+    claimed_by: &str,
+) -> Option<usize> {
+    let call = update.progress.as_ref()?.snapshot.tool_call_id.as_deref()?;
+    let index = transcript.iter().position(|item| {
+        matches!(item,
+            TranscriptItem::SubAgentSession {
+                key,
+                invocation_id: None,
+                tool_call_id: Some(owner),
+                ..
+            } if key == &update.key && owner == call
+        )
+    })?;
+    if let TranscriptItem::SubAgentSession { invocation_id, .. } = &mut transcript[index] {
+        *invocation_id = Some(claimed_by.to_string());
+    }
+    Some(index)
 }
 
 fn update_invocation(

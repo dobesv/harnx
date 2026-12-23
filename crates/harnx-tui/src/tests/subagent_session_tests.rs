@@ -26,6 +26,9 @@ mod links;
 #[path = "subagent_session_tests/placement.rs"]
 mod placement;
 
+#[path = "subagent_session_tests/rebuild.rs"]
+mod rebuild;
+
 #[path = "subagent_session_tests/replies.rs"]
 mod replies;
 

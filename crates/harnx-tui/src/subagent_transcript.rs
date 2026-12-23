@@ -16,6 +16,7 @@ pub(super) fn update_row(
     if let Some(TranscriptItem::SubAgentSession {
         status: row_status,
         progress,
+        tool_call_id,
         ..
     }) = transcript.iter_mut().rev().find(
         |item| matches!(item, TranscriptItem::SubAgentSession { key: row_key, .. } if row_key == key),
@@ -24,7 +25,15 @@ pub(super) fn update_row(
         // independently attached child-session monitor can briefly observe a
         // pending durable turn after the parent already received the terminal
         // tool result, so it must not repaint a completed invocation as running.
-        if progress.is_none() {
+        // Likewise a row rebuilt from an unsuccessful call's result: that result
+        // settled the call, while the child's log may be empty or hold a later
+        // prompt that succeeded.
+        let settled_by_call = tool_call_id.is_some()
+            && matches!(
+                row_status,
+                SubAgentStatus::Failed | SubAgentStatus::Cancelled
+            );
+        if progress.is_none() && !settled_by_call {
             *row_status = status.clone();
         }
     }
