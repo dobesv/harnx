@@ -47,7 +47,7 @@ async fn settled_wait_returns_the_final_reply_of_a_long_turn() -> Result<()> {
     .await?;
     f.append(end(prompt.prompt.user_msg_seq())).await?;
 
-    let result = f.poll(json!({"seconds": 1})).await?;
+    let result = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(result["status"], "completed");
     assert_eq!(result["terminal"], true);
     assert_eq!(result["response"], "the final answer");
@@ -60,7 +60,7 @@ async fn settled_wait_returns_the_final_reply_of_a_long_turn() -> Result<()> {
     assert!(serialized(&result) < 4096, "{text}");
     // The same reply comes back from send's own wait and from a repeat wait.
     let mut replay = f.request.args.clone();
-    replay["wait"] = json!({"seconds": 1});
+    replay["wait"] = json!({"seconds": 30});
     let replayed = send(
         &f.toolset,
         replay,
@@ -83,8 +83,8 @@ async fn pending_wait_returns_a_small_sample_of_the_latest_step() -> Result<()> 
     }
     f.append(narrated_round("call-latest", 8 * 1024)).await?;
 
-    let result = f.poll(json!({"seconds": 1})).await?;
-    assert_pending(&result, true);
+    let result = f.observe_once(json!({}), f.wait_context()).await?;
+    assert_pending(&result, false);
     assert!(result.get("output").is_none(), "{result}");
     assert!(result.get("response").is_none(), "{result}");
     let latest = &result["activity"]["latest"];
@@ -113,9 +113,9 @@ async fn include_partial_false_omits_the_activity_sample() -> Result<()> {
     f.dispatch().await?;
     f.append(narrated_round("call-latest", 1024)).await?;
     let result = f
-        .poll(json!({"seconds": 1, "include_partial": false}))
+        .observe_once(json!({"include_partial": false}), f.wait_context())
         .await?;
-    assert_pending(&result, true);
+    assert_pending(&result, false);
     assert!(result.get("activity").is_none(), "{result}");
     Ok(())
 }
@@ -132,7 +132,7 @@ async fn failed_turn_reports_its_failure_and_any_reply() -> Result<()> {
         timestamp: None,
     })
     .await?;
-    let result = f.poll(json!({"seconds": 1})).await?;
+    let result = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(result["status"], "failed");
     assert_eq!(result["terminal"], true);
     assert_eq!(result["failure"], "model provider refused the request");

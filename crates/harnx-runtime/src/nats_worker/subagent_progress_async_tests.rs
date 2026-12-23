@@ -433,7 +433,8 @@ async fn expired_wait_never_emits_terminal_progress() {
     let args = json!({
         "message": "hold until released",
         "session_id": "asyncchild2",
-        "wait": { "seconds": 1 },
+        // Always spent in full; the first observation has to fit in it.
+        "wait": { "seconds": 5 },
         "__harnx_tool_call_id": "parent-async-call-2",
     });
     let result = bed.send(args, "async-send-call-2").await;

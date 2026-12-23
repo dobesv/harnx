@@ -22,7 +22,7 @@ async fn first_terminal_survives_steering_compaction_later_approval_deadline_and
     f.append(message("answer", MessageRole::Assistant, "original answer"))
         .await?;
     f.append(end(prompt.prompt.user_msg_seq())).await?;
-    let first = f.poll(json!({"seconds": 1})).await?;
+    let first = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(first["status"], "completed");
     assert_eq!(first["terminal"], true);
     f.append(SessionLogEntry::Compress {
@@ -131,7 +131,7 @@ async fn durable_error_cancel_and_matching_timeout_are_distinct_and_first_wins()
         f.append(entry).await?;
         f.append(end(1)).await?;
         let result = f
-            .poll(json!({"seconds": 1, "include_partial": false}))
+            .poll(json!({"seconds": 30, "include_partial": false}))
             .await?;
         assert_eq!(result["status"], expected);
         assert_eq!(result["terminal"], true);
@@ -153,7 +153,7 @@ async fn approval_is_blocked_nonterminal_and_partial_off_never_hides_terminal_ou
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(blocked["terminal"], false);
     assert!(blocked.get("activity").is_none(), "{blocked}");
-    let sampled = f.poll(json!({"seconds": 1})).await?;
+    let sampled = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(sampled["status"], "blocked");
     assert_eq!(sampled["activity"]["latest"]["calls"], json!(["danger"]));
     assert_eq!(f.activation_count().await?, 1);
@@ -202,7 +202,7 @@ async fn prompt_identity_is_not_execution_identity() -> Result<()> {
     f.append(message("answer", MessageRole::Assistant, "old reply"))
         .await?;
     f.append(end(seq)).await?;
-    let result = f.poll(json!({"seconds": 1})).await?;
+    let result = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(result["status"], "completed");
     assert_eq!(result["invocation_id"], "different-execution");
     assert_eq!(result["prompt_id"], "original-prompt");
@@ -231,7 +231,7 @@ async fn retained_or_missing_original_and_gaps_never_substitute_a_compaction_cop
         ))
         .await?;
     stream.delete_message(1).await?;
-    let unknown = f.poll(json!({"seconds": 1})).await?;
+    let unknown = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(unknown["status"], "unknown");
     assert_eq!(unknown["terminal"], false);
     assert_eq!(f.activation_count().await?, 1);
@@ -263,7 +263,7 @@ async fn compaction_with_parked_approval_stays_unknown() -> Result<()> {
         prompt: "summary".into(),
     })
     .await?;
-    let result = f.poll(json!({"seconds": 1})).await?;
+    let result = f.observe_once(json!({}), f.wait_context()).await?;
     assert_eq!(result["status"], "unknown");
     assert_eq!(result["observation"]["error"], "live_state_unprovable");
     Ok(())

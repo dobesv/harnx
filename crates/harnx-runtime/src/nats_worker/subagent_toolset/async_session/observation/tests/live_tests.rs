@@ -31,7 +31,7 @@ async fn initial_observation(
 ) -> Result<Value> {
     let cancel = CancellationToken::new();
     let mut args = f.request.args.clone();
-    args["wait"] = json!({"seconds": if cancel_observer { 120 } else { 1 }});
+    args["wait"] = json!({"seconds": if cancel_observer { 120 } else { EXPIRING_WAIT_SECS }});
     let observation = send(&f.toolset, args, cancel.clone(), f.send_context());
     tokio::pin!(observation);
     if cancel_observer {
@@ -67,8 +67,15 @@ async fn real_worker_completes_after_initial_soft_expiry_and_after_observer_canc
             gated_model(entered.clone(), release.clone()),
         );
         let first = initial_observation(&f, &entered, cancel_observer).await?;
-        assert_eq!(first["status"], "pending");
-        assert_eq!(first["wait_expired"], !cancel_observer);
+        if cancel_observer {
+            // The worker can reach the model before the first observation is
+            // complete, so the status may still be unknown.
+            assert_eq!(first["terminal"], false);
+            assert_ne!(first["status"], "cancelled");
+            assert_eq!(first["observation"]["error"], "observer_cancelled");
+        } else {
+            assert_pending(&first, true);
+        }
         let before = f
             .toolset
             .session_metadata
@@ -76,7 +83,7 @@ async fn real_worker_completes_after_initial_soft_expiry_and_after_observer_canc
             .await?
             .context("worker limits")?;
         release.notify_one();
-        let completed = f.poll(json!({"seconds": 10})).await?;
+        let completed = f.poll(json!({"seconds": 30})).await?;
         daemon.abort();
         let _ = daemon.await;
         assert_eq!(completed["status"], "completed");

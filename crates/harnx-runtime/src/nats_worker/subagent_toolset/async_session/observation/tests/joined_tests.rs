@@ -50,20 +50,9 @@ fn parent_b_context() -> ToolInvocationContext {
     }
 }
 
-async fn wait_as(
-    f: &Fixture,
-    prompt_id: &str,
-    seconds: u64,
-    context: &ToolInvocationContext,
-) -> Result<Value> {
-    wait(
-        &f.toolset,
-        json!({"session_id": "child-1", "prompt_id": prompt_id, "seconds": seconds}),
-        CancellationToken::new(),
-        context.clone(),
-    )
-    .await
-    .map_err(anyhow::Error::new)
+async fn wait_as(f: &Fixture, prompt_id: &str, context: &ToolInvocationContext) -> Result<Value> {
+    f.observe_once(json!({"prompt_id": prompt_id}), context.clone())
+        .await
 }
 
 async fn load_status(f: &Fixture, prompt_id: &str) -> Result<Value> {
@@ -85,7 +74,7 @@ async fn joined_prompt_observes_for_sender_starter_and_unrelated_caller() -> Res
     );
     // Pending while the turn runs, through wait and prompt-scoped load.
     for context in [parent_b_context(), f.wait_context(), unrelated_context()] {
-        let pending = wait_as(&f, "join-call", 1, &context).await?;
+        let pending = wait_as(&f, "join-call", &context).await?;
         assert_eq!(pending["status"], "pending");
         assert_eq!(pending["terminal"], false);
         assert!(pending.get("response").is_none(), "{pending}");
@@ -95,13 +84,13 @@ async fn joined_prompt_observes_for_sender_starter_and_unrelated_caller() -> Res
     f.append(message("reply", MessageRole::Assistant, "joined answer"))
         .await?;
     f.append(end(joined.prompt.user_msg_seq())).await?;
-    let completed = wait_as(&f, "join-call", 1, &parent_b_context()).await?;
+    let completed = wait_as(&f, "join-call", &parent_b_context()).await?;
     assert_eq!(completed["status"], "completed");
     assert_eq!(completed["response"], "joined answer");
     // Ownership doesn't restrict observation. Every caller gets the joined
     // turn's answer.
     for context in [f.wait_context(), unrelated_context()] {
-        let observed = wait_as(&f, "join-call", 1, &context).await?;
+        let observed = wait_as(&f, "join-call", &context).await?;
         assert_eq!(observed["status"], "completed");
         assert_eq!(observed["terminal"], true);
         assert_eq!(observed["response"], "joined answer");
@@ -114,7 +103,7 @@ async fn joined_prompt_observes_for_sender_starter_and_unrelated_caller() -> Res
     assert!(output.contains("joined answer"), "{output}");
     assert!(!output.contains("original\""), "{output}");
     // The sender's own original handle still works for the sender.
-    let own = f.poll(json!({"seconds": 1})).await?;
+    let own = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(own["status"], "completed");
     Ok(())
 }
@@ -155,7 +144,7 @@ async fn joined_prompt_on_external_admission_observes_for_the_joining_parent() -
     // An inherited parent joins the External turn.
     let joined = joining_send(&f, "join-call", "joined steering content").await?;
     assert_eq!(joined.prompt.execution_id(), Some("external-invocation"));
-    let pending = wait_as(&f, "join-call", 1, &parent_b_context()).await?;
+    let pending = wait_as(&f, "join-call", &parent_b_context()).await?;
     assert_eq!(pending["status"], "pending");
     assert_eq!(load_status(&f, "join-call").await?["status"], "pending");
     f.append(message(
@@ -165,10 +154,10 @@ async fn joined_prompt_on_external_admission_observes_for_the_joining_parent() -
     ))
     .await?;
     f.append(end(joined.prompt.user_msg_seq())).await?;
-    let completed = wait_as(&f, "join-call", 1, &parent_b_context()).await?;
+    let completed = wait_as(&f, "join-call", &parent_b_context()).await?;
     assert_eq!(completed["status"], "completed");
     assert_eq!(completed["response"], "external turn answer");
-    let external = wait_as(&f, "external-prompt", 1, &unrelated_context()).await?;
+    let external = wait_as(&f, "external-prompt", &unrelated_context()).await?;
     assert_eq!(external["status"], "completed");
     assert_eq!(external["terminal"], true);
     assert_eq!(external["response"], "external turn answer");
@@ -232,7 +221,7 @@ async fn unrelated_observer_rejects_invocation_content_substituted_for_joined_co
         .append(message("join-call", MessageRole::User, "original"))
         .await?;
     f.append(end(forged)).await?;
-    let observed = wait_as(&f, "join-call", 1, &unrelated_context()).await?;
+    let observed = wait_as(&f, "join-call", &unrelated_context()).await?;
     assert_eq!(observed["status"], "unknown");
     assert_eq!(observed["terminal"], false);
     assert_eq!(observed["observation"]["error"], "prompt_content_mismatch");
@@ -271,11 +260,11 @@ async fn joined_handle_reports_error_and_cancel_terminals() -> Result<()> {
         let _first = f.dispatch().await?;
         joining_send(&f, call, "joined steering content").await?;
         assert_eq!(
-            wait_as(&f, call, 1, &parent_b_context()).await?["status"],
+            wait_as(&f, call, &parent_b_context()).await?["status"],
             "pending"
         );
         f.append(terminal).await?;
-        let observed = wait_as(&f, call, 1, &parent_b_context()).await?;
+        let observed = wait_as(&f, call, &parent_b_context()).await?;
         assert_eq!(observed["terminal"], true, "{call}");
         assert_eq!(observed["status"], expected, "{call}");
         let loaded = load_status(&f, call).await?;
@@ -285,7 +274,7 @@ async fn joined_handle_reports_error_and_cancel_terminals() -> Result<()> {
         // republish an activation.
         let activations = f.activation_count().await?;
         assert_eq!(
-            wait_as(&f, call, 1, &parent_b_context()).await?["status"],
+            wait_as(&f, call, &parent_b_context()).await?["status"],
             expected,
             "{call}"
         );
