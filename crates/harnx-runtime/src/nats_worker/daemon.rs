@@ -75,14 +75,18 @@ pub(super) struct WorkerStartup {
     pub(super) identity: crate::worker_identity::WorkerReadiness,
 }
 
+/// Connect and open the activation consumer. Sets `daemon`'s replica count to
+/// the connection's first, because opening the consumer creates the activation
+/// stream with that count or raises the stream to it.
 async fn prepare_worker_startup(
     config: &GlobalConfig,
-    daemon: &WorkerDaemonConfig,
+    daemon: &mut WorkerDaemonConfig,
 ) -> Result<WorkerStartup> {
     validate_worker_daemon(daemon)?;
     let identity =
         crate::worker_identity::WorkerReadiness::current(&daemon.session_scope, &daemon.worker_id);
     let (jetstream, client, replicas) = connect_worker(config, daemon).await?;
+    daemon.lease.replicas = replicas;
     let consumer = ensure_activation_consumer(&jetstream, daemon).await?;
     Ok(WorkerStartup {
         jetstream,
@@ -397,14 +401,13 @@ async fn prepare_worker_daemon_runtime(
     let Some(startup) = await_startup_or_shutdown(
         &setup.shutdown,
         readiness,
-        prepare_worker_startup(&setup.config, &setup.daemon),
+        prepare_worker_startup(&setup.config, &mut setup.daemon),
     )
     .await?
     else {
         return Ok(None);
     };
     log_worker_startup(&instance_id, &startup, &setup.daemon);
-    setup.daemon.lease.replicas = startup.replicas;
     let Some(lease_bucket) = await_startup_or_shutdown(
         &setup.shutdown,
         readiness,

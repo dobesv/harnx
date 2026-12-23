@@ -12,6 +12,7 @@ use async_nats::jetstream::{
     stream::{Config as StreamConfig, ConsumerErrorKind, RetentionPolicy, StorageType},
     ErrorCode,
 };
+use harnx_nats_common::recovery;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -457,14 +458,32 @@ pub(super) async fn ensure_activation_consumer(
 /// how one created by an earlier version, without a delivery limit, gets this
 /// one. `get_or_create_consumer` would return it as it was. An update replaces
 /// the whole configuration, so `config` carries every field.
+///
+/// For a moment after a stream's replica count is raised, the server refuses
+/// a new consumer on it for lack of resources, so that refusal is retried.
+/// Creating the consumer again is safe, because a second create updates it.
 async fn create_activation_consumer(
     stream: &jetstream::stream::Stream,
     name: &str,
     config: &pull::Config,
 ) -> Result<jetstream::consumer::Consumer<pull::Config>> {
-    harnx_metrics::time_nats_operation("consumer_create", stream.create_consumer(config.clone()))
-        .await
-        .with_context(|| format!("create worker consumer '{name}'"))
+    recovery::retry_until(
+        Instant::now() + recovery::RECOVERY_TIMEOUT,
+        || {
+            harnx_metrics::time_nats_operation(
+                "consumer_create",
+                stream.create_consumer(config.clone()),
+            )
+        },
+        |error| {
+            matches!(
+                error.kind(),
+                ConsumerErrorKind::JetStream(cause) if cause.error_code() == ErrorCode::INSUFFICIENT_RESOURCES
+            )
+        },
+    )
+    .await
+    .with_context(|| format!("create worker consumer '{name}'"))
 }
 
 /// Delete the consumer unless another worker already has.
