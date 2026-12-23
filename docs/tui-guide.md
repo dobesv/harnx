@@ -189,9 +189,11 @@ openai:gpt-6.2-sol  922000 /   128000  |       2 /     10    👁 ⚒
 .compact session         Compact session messages using configured compaction agent (local and NATS-backed sessions)
 .info session <agent> <id> [--format text|yaml|json] Show session metadata in overlay
 .dump session <agent> <id> [--format text|yaml|json] Show session transcript dump in overlay
-.edit session            Modify current session
-.save session            Save current session to file
+.edit message <n>        Edit a session log entry by sequence number
+.edit message <n>-<m>    Edit a range of session log entries
 ```
+
+Sessions persist automatically in NATS, so there is no command to save one.
 
 Use `.compact session` to summarize earlier messages and reduce transcript size. On NATS-backed sessions, it delegates compaction to the leased worker and updates the view once committed.
 
@@ -272,13 +274,14 @@ spaces. Setting a title manually freezes automatic title regeneration for the
 rest of the session. See the [Configuration Guide](configuration/behavior.md#session-titles)
 for automatic title generation (`title_agent`, `title_update_threshold`).
 
-### `.edit` - modify config/session/agent/rag-docs
+### `.edit` - modify config/agent/rag-docs/messages
 
 ```
 .edit config             Modify configuration file
-.edit session            Modify current session
 .edit agent              Edit agent .md file
 .edit rag-docs           Add or remove documents from an existing RAG
+.edit message <n>        Edit a session log entry by sequence number
+.edit message <n>-<m>    Edit a range of session log entries
 ```
 
 ### `.delete` - delete agents/sessions/RAGs
