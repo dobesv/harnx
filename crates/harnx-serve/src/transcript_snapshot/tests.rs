@@ -1,4 +1,5 @@
 pub(crate) mod runtime_units;
+mod stable_ids;
 
 use super::*;
 use crate::history_projection::HistoryToolCoalesce;
