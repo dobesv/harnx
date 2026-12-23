@@ -202,29 +202,35 @@ pub fn filtered_listing(
     }
 }
 
+/// Inherited variables whose values [`child_runtime_env`] shows.
+const SHOWN_ENV: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "npm_config_registry",
+    "npm_config_proxy",
+];
+
 /// Summarise the inherited settings that decide whether a wrapped server can
 /// reach the network and find its runtime.
 ///
 /// A server that starts in a shell but stalls under the worker differs only by
 /// the environment it inherits, and a proxy pointing at a port that is gone
-/// makes package managers block silently. Names only for anything that could
-/// carry a credential.
+/// makes package managers block silently. URLs are shown without their userinfo,
+/// and variables that hold nothing but a credential by name only.
 fn child_runtime_env() -> String {
-    const SHOWN: [&str; 6] = [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "NODE_EXTRA_CA_CERTS",
-        "npm_config_registry",
-        "npm_config_proxy",
-    ];
-    let mut parts: Vec<String> = SHOWN
+    let mut parts: Vec<String> = SHOWN_ENV
         .iter()
         .filter_map(|name| {
             std::env::var(name)
                 .ok()
                 .filter(|value| !value.is_empty())
-                .map(|value| format!("{name}={value}"))
+                .map(|value| match *name {
+                    // A file path, where an `@` is just part of a name.
+                    "NODE_EXTRA_CA_CERTS" => format!("{name}={value}"),
+                    _ => format!("{name}={}", without_userinfo(&value)),
+                })
         })
         .collect();
     let secretish = ["NPM_TOKEN", "npm_config__auth", "EXA_API_KEY"]
@@ -239,6 +245,31 @@ fn child_runtime_env() -> String {
         return "no proxy or registry overrides inherited".to_string();
     }
     format!("inherited {}", parts.join(" "))
+}
+
+/// `url` with its userinfo replaced by `***`; the scheme is optional, as it is
+/// in proxy variables.
+///
+/// Cuts at the last `@` anywhere rather than parsing the authority, because a
+/// password with an unescaped `/`, `?` or `#` would end the authority early and
+/// leak. The cost is hiding the host of a URL with an `@` in its path.
+fn without_userinfo(url: &str) -> String {
+    let Some((before, host)) = url.rsplit_once('@') else {
+        return url.to_string();
+    };
+    // Only a real scheme is kept: a password can contain `://` too.
+    let scheme = before
+        .split_once("://")
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| {
+            scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        });
+    match scheme {
+        Some(scheme) => format!("{scheme}://***@{host}"),
+        None => format!("***@{host}"),
+    }
 }
 
 /// Report that a handshake is still outstanding, every few seconds.
@@ -980,6 +1011,8 @@ impl ClientHandler for BridgeClientHandler {
     }
 }
 
+#[cfg(test)]
+mod child_env_tests;
 #[cfg(test)]
 mod instruction_tests;
 #[cfg(test)]
