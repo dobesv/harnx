@@ -118,3 +118,31 @@ async fn runtime_notes_routes_scope_maps_to_rows_and_preserve_authorization() ->
     assert_eq!(http.json::<Value>().await?, first);
     Ok(())
 }
+
+/// A client that saved a row's ID from one read has to find it in the next,
+/// whichever kind of row it was.
+#[tokio::test]
+async fn session_get_repeats_every_row_id_across_reads() -> Result<()> {
+    let entries = (1..)
+        .zip([
+            json!({"type":"message","id":"prompt","role":"user","content":"start"}),
+            json!({"type":"tool_calls","text":"looking","calls":[
+            {"id":"call-a","name":"read","arguments":{}}]}),
+            json!({"type":"tool_results","results":[
+            {"id":"call-a","name":"read","output":"a"}]}),
+            json!({"type":"cancel"}),
+        ])
+        .map(|(seq, entry)| Ok((seq, serde_json::from_value(entry)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(f) = super::fixture_with_entries(true, entries).await? else {
+        return Ok(());
+    };
+    let first: Value = f.rpc("session/get", json!({})).await?.json().await?;
+    let second: Value = f.rpc("session/get", json!({})).await?.json().await?;
+    let rows = first["result"]["history_snapshot"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for key in ["history_snapshot", "history_runtime_notes"] {
+        assert_eq!(first["result"][key], second["result"][key]);
+    }
+    Ok(())
+}

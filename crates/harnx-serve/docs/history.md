@@ -111,6 +111,18 @@ and unavailable history storage uses `-32003` (HTTP 503). Access rules can hide
 unauthorized or missing sessions behind the existing HTTP 404 response before
 RPC dispatch. Unauthenticated requests retain the server's HTTP 401 behavior.
 
+### Row IDs across reads
+
+Every row ID in `session/get` and `session/history` is the same on each read of
+the same session, and later appends don't change it, so a client can save an ID
+and resume from that row. A row with a stored ID keeps it. For other rows (tool
+rounds, tool results, notes for cancels) the ID comes from the row's log
+sequence, and both methods return the same one. Editing or compacting the
+session can re-log a row under a new sequence, which changes a derived ID.
+
+The IDs of those other rows in an SSE `MESSAGES_SNAPSHOT` belong to that
+attachment: they differ from the ones here and between attachments.
+
 ### Snapshot reasoning
 
 `session/get`, `session/history`, and `GET /v1/agents/{agent}/sessions/{session}/history`
