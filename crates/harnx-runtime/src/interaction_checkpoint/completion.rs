@@ -92,7 +92,7 @@ impl DurableRound {
         Ok(result)
     }
 
-    pub(super) async fn completed(&self) -> Result<Vec<ToolResult>> {
+    pub(crate) async fn completed(&self) -> Result<Vec<ToolResult>> {
         let entries = self.session.backend.load_events_latest_async().await?;
         let mut completed = Vec::new();
         let mut seen = std::collections::HashSet::new();
