@@ -10,7 +10,11 @@ use harnx_core::{
     message::{Message, MessageContent, MessageRole},
     tool::ToolResult,
 };
+use harnx_runtime::observer_replay::GeneratedIds;
 use std::collections::BTreeMap;
+
+mod stable_ids;
+pub(crate) use stable_ids::StableIds;
 
 pub type HistoryReasoning = BTreeMap<String, Vec<String>>;
 
@@ -50,23 +54,26 @@ pub(crate) struct ProjectedMessage {
     pub runtime_note: Option<(String, String)>,
 }
 
-pub(crate) fn project_message(message: &Message, ordinal: usize) -> ProjectedMessage {
-    project_message_with_ids(message, ordinal, None, is_runtime_note(message))
+/// Project one materialized message, taking the IDs the log doesn't hold from
+/// `ids` so that every read of the same history returns the same rows.
+pub(crate) fn project_message(
+    message: &mut Message,
+    ordinal: usize,
+    ids: &mut StableIds,
+) -> ProjectedMessage {
+    // Assigning IDs replaces the ones this classification reads.
+    let is_runtime_note = is_runtime_note(message);
+    let generated = ids.assign(message);
+    project_message_with_ids(message, ordinal, &generated, is_runtime_note)
 }
 
 pub(crate) fn project_message_with_ids(
     message: &Message,
     ordinal: usize,
-    generated: Option<&harnx_runtime::observer_replay::GeneratedIds>,
+    generated: &GeneratedIds,
     is_runtime_note: bool,
 ) -> ProjectedMessage {
-    let id = message
-        .id
-        .as_deref()
-        .map(wire_message_id)
-        .unwrap_or_else(|| {
-            generated.map_or_else(MessageId::random, |ids| wire_message_id(&ids.message))
-        });
+    let id = wire_message_id(message.id.as_deref().unwrap_or(&generated.message));
     let (text, thoughts) = match &message.content {
         MessageContent::ToolCalls(calls) => split_history_reasoning(&calls.text),
         MessageContent::Text(text) if message.role == MessageRole::Assistant => {
@@ -127,7 +134,7 @@ fn tool_rows(
     text: &str,
     results: &[ToolResult],
     base: &str,
-    generated: Option<&harnx_runtime::observer_replay::GeneratedIds>,
+    generated: &GeneratedIds,
 ) -> (Vec<AgUiMessage>, Vec<(String, String)>) {
     let calls: Vec<_> = results
         .iter()
@@ -151,7 +158,7 @@ fn tool_rows(
             completed_tool_message(
                 result,
                 call.id.clone(),
-                generated.map(|ids| wire_message_id(&ids.tool_results[index])),
+                wire_message_id(&generated.tool_results[index]),
             )
         })
         .collect::<Vec<_>>();
@@ -161,7 +168,7 @@ fn tool_rows(
 }
 
 fn history_tool_call(base: &str, index: usize, result: &ToolResult) -> ToolCall {
-    // Never use the random wire message ID to synthesize a tool-call ID.
+    // Never use the wire message ID to synthesize a tool-call ID.
     let raw_id = result
         .call
         .id
@@ -192,7 +199,7 @@ fn history_stable_base(message: &Message, ordinal: usize) -> String {
 fn completed_tool_message(
     result: &ToolResult,
     tool_call_id: ToolCallId,
-    id: Option<MessageId>,
+    id: MessageId,
 ) -> Option<AgUiMessage> {
     if harnx_runtime::config::session::is_pending_tool_result(result) {
         return None;
@@ -203,7 +210,7 @@ fn completed_tool_message(
         .or_else(|| result.output.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| result.output.to_string());
     Some(AgUiMessage::Tool {
-        id: id.unwrap_or_else(MessageId::random),
+        id,
         content,
         tool_call_id,
         error: None,
