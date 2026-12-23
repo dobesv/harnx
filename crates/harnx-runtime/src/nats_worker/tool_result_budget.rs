@@ -12,6 +12,7 @@ use anyhow::Result;
 use async_nats::jetstream;
 use harnx_core::cid_url::SessionRef;
 use harnx_core::session::{SessionLogEntry, ToolOutput};
+use harnx_core::tool_audience::without_user_only_blocks;
 use harnx_toolset_server::reply_limits::{
     full_size_error_message, minimal_size_error_message, short_size_error_message,
     SessionAttachments,
@@ -102,15 +103,16 @@ impl<'a> ToolResultsBudget<'a> {
     }
 
     /// Replace one output with its recoverable size error, retaining the
-    /// original as a session attachment when a trusted owner is attached.
+    /// model-visible original as a session attachment when a trusted owner is
+    /// attached.
     async fn degrade(
         &self,
         output: &ToolOutput,
         retained: &mut Option<String>,
     ) -> Result<ToolOutput> {
-        let original_bytes = serde_json::to_vec(output)?;
+        let original_len = serde_json::to_vec(output)?.len();
         *retained = match &self.retention {
-            Some(attachments) => match attachments.retain(&original_bytes).await {
+            Some(attachments) => match attachments.retain(&model_visible_bytes(output)?).await {
                 Ok(url) => url,
                 Err(error) => {
                     // The append must still close the round: failing it
@@ -124,9 +126,23 @@ impl<'a> ToolResultsBudget<'a> {
         };
         Ok(size_error_output(
             output,
-            full_size_error_message(original_bytes.len(), retained.as_deref()),
+            full_size_error_message(original_len, retained.as_deref()),
         ))
     }
+}
+
+/// The original as retained for `attachment_read`. The model can read the
+/// attachment back, so it must not carry what the tool addressed only to the
+/// user. The display markdown goes too: it is rendered for the user and can
+/// quote user-only blocks.
+fn model_visible_bytes(output: &ToolOutput) -> Result<Vec<u8>> {
+    let visible = ToolOutput {
+        output: without_user_only_blocks(&output.output).into_owned(),
+        markdown: None,
+        user_surfaces: Vec::new(),
+        ..output.clone()
+    };
+    Ok(serde_json::to_vec(&visible)?)
 }
 
 /// The same recoverable shape the engine builds for a failed tool call, so a
