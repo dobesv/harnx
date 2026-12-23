@@ -263,7 +263,7 @@ fn gemini_handle_stream_chunk(handler: &mut SseHandler, data: &Value, model: &Mo
         input_tokens: data["usageMetadata"]["promptTokenCount"].as_u64(),
         output_tokens: data["usageMetadata"]["candidatesTokenCount"].as_u64(),
         cached_tokens: data["usageMetadata"]["cachedContentTokenCount"].as_u64(),
-        cache_write_tokens: Some(0),
+        cache_write_tokens: None,
     });
 
     Ok(())
@@ -397,7 +397,7 @@ fn gemini_extract_chat_completions_text(
         input_tokens: data["usageMetadata"]["promptTokenCount"].as_u64(),
         output_tokens: data["usageMetadata"]["candidatesTokenCount"].as_u64(),
         cached_tokens: data["usageMetadata"]["cachedContentTokenCount"].as_u64(),
-        cache_write_tokens: Some(0),
+        cache_write_tokens: None,
     };
     Ok(output)
 }
@@ -778,7 +778,8 @@ mod tests {
                 Some(expected.input_tokens),
                 Some(expected.output_tokens),
                 Some(expected.cached_tokens),
-                Some(expected.cache_write_tokens),
+                // Gemini has no cache write count to report.
+                None,
             )
         );
         assert!(expected.input_tokens >= expected.cached_tokens + expected.cache_write_tokens);
@@ -816,6 +817,38 @@ mod tests {
             .expect("streaming Gemini chunk should parse");
         let (_, _, _, usage) = handler.take();
         assert_usage(&usage, &expected);
+    }
+
+    #[test]
+    fn gemini_without_usage_metadata_reports_no_counts_on_both_paths() {
+        let response = json!({"candidates": [{"content": {"parts": [{"text": "Hello"}]}}]});
+        let model = Model::new("vertexai", "gemini-2.0-flash");
+        let output = gemini_extract_chat_completions_text(&response, &model)
+            .expect("usage-less Gemini response should parse");
+        assert_eq!(
+            (
+                output.input_tokens,
+                output.output_tokens,
+                output.cached_tokens,
+                output.cache_write_tokens,
+            ),
+            (None, None, None, None)
+        );
+
+        let (tx, _rx) = unbounded_channel();
+        let mut handler = SseHandler::new(tx, create_abort_signal());
+        gemini_handle_stream_chunk(&mut handler, &response, &model)
+            .expect("usage-less Gemini chunk should parse");
+        let reported = handler.usage();
+        assert_eq!(
+            (
+                reported.input_tokens,
+                reported.output_tokens,
+                reported.cached_tokens,
+                reported.cache_write_tokens,
+            ),
+            (None, None, None, None)
+        );
     }
 
     #[test]
