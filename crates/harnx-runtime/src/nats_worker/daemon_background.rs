@@ -285,20 +285,7 @@ pub(super) fn configured_worker_services(config: &GlobalConfig) -> Vec<ToolServe
     // resolved through its own `tools:` selectors, so the servers behind
     // those must start too. Unselected script tools contribute nothing.
     selectors.extend(config.script_tool_inner_selectors_for(&selectors));
-    // #2796: middleware helper tools resolve with the same package context as
-    // the agent's own selectors (see middleware/wiring.rs), so their servers
-    // join the same selection instead of failing as not allowlisted.
-    match config.resolved_middleware() {
-        Ok(chain) => selectors.extend(
-            chain
-                .entries
-                .iter()
-                .flat_map(|entry| entry.tools.iter().cloned()),
-        ),
-        Err(error) => {
-            log::warn!("could not resolve middleware for tool-server selection: {error:#}")
-        }
-    }
+    selectors.extend(config.middleware_tool_selectors());
     match config.resolved_event_hooks() {
         Ok(hooks) => selectors.extend(hooks.tool_selectors().map(str::to_owned)),
         Err(error) => {

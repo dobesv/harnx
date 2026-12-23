@@ -18,6 +18,29 @@ impl Config {
         self.resolved_middleware_for_agent(self.agent.as_deref())
     }
 
+    /// The `tools:` selectors of every middleware entry active for this
+    /// config's agent. Whatever starts tool servers for calls that run the
+    /// middleware chain needs these too: a helper tool whose server isn't
+    /// running is rejected as not allowlisted.
+    ///
+    /// Helper tools resolve with the same package context as the caller's own
+    /// selectors (see middleware/wiring.rs), so they can join the same
+    /// selection. A resolution error warns and yields nothing; the call itself
+    /// still reports it.
+    pub(crate) fn middleware_tool_selectors(&self) -> Vec<String> {
+        match self.resolved_middleware() {
+            Ok(chain) => chain
+                .entries
+                .into_iter()
+                .flat_map(|entry| entry.tools)
+                .collect(),
+            Err(error) => {
+                log::warn!("could not resolve middleware for tool-server selection: {error:#}");
+                Vec::new()
+            }
+        }
+    }
+
     pub(super) fn resolved_middleware_for_agent(
         &self,
         agent: Option<&AgentConfig>,
