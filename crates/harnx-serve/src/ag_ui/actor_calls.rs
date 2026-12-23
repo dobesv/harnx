@@ -4,7 +4,7 @@
 //! route answers 503 instead of panicking.
 
 use super::{AgUiError, UnsubscribeOnDrop};
-use crate::ag_ui_rpc::INCARNATION_CHANGED;
+use crate::ag_ui_rpc::{DecisionError, INCARNATION_CHANGED};
 use crate::interrupt_resume::InterruptResume;
 use crate::local_observer::LocalObserver;
 use crate::session_access::AuthorizedIncarnation;
@@ -138,12 +138,9 @@ async fn route_resume_decisions(
             decision.payload.reason,
         )
         .await
-        .map_err(|error| {
-            if handle.tx.is_closed() {
-                actor_unavailable()
-            } else {
-                AgUiError::Internal(error)
-            }
+        .map_err(|error| match error {
+            DecisionError::Failed(reason) if !handle.tx.is_closed() => AgUiError::Internal(reason),
+            DecisionError::Failed(_) | DecisionError::NoReply => actor_unavailable(),
         })?;
     }
     Ok(())

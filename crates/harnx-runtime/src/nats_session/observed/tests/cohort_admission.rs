@@ -158,6 +158,28 @@ async fn cohort_admission_refuses_a_new_incarnation_for_an_explicit_pin() {
     assert_eq!(location_of_session(&session).await, new);
 }
 
+/// A session deleted before admission reads its record is a lost identity a
+/// caller can classify, not a bare message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_to_a_deleted_session_reports_a_lost_identity() {
+    use crate::nats_session_log::ObserverIdentityLost;
+    let (_server, session, _log, _neighbor) = cohort_fixture("cohort-admit-deleted").await;
+    session
+        .metadata_store
+        .purge_session_prefix(&session.storage_key)
+        .await
+        .unwrap();
+    let result = session.admit_observed_input(&input("late"), None).await;
+    let error = result.expect_err("a deleted session must not admit");
+    assert!(
+        matches!(
+            error.downcast_ref::<ObserverIdentityLost>(),
+            Some(ObserverIdentityLost::SessionMissing)
+        ),
+        "unexpected refusal: {error:#}"
+    );
+}
+
 /// The first receipt pins the incarnation its prompt was written under. A
 /// session created again since has its own prefix, so a follow of the old
 /// prompt is refused rather than reading the new incarnation's entries.

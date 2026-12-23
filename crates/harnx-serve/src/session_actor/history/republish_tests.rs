@@ -34,8 +34,18 @@ async fn received(client: &async_nats::Client, activations: &mut async_nats::Sub
     count
 }
 
-#[tokio::test]
-async fn failed_refresh_on_unguarded_subscribe_does_not_republish_from_the_cached_plan() {
+/// An actor for a session whose cancelled turn left a tool call open. Every
+/// attach that reads its log republishes the wind-up activation.
+struct Interrupted {
+    actor: SessionActor,
+    js: async_nats::jetstream::Context,
+    client: async_nats::Client,
+    activations: async_nats::Subscriber,
+    _sandbox: TestConfigSandbox,
+    _nats: harnx_test_bins::NatsServerHandle,
+}
+
+async fn interrupted_session() -> Interrupted {
     harnx_core::require_nextest();
     let nats = harnx_test_bins::spawn_nats_server()
         .await
@@ -55,8 +65,6 @@ async fn failed_refresh_on_unguarded_subscribe_does_not_republish_from_the_cache
         .await
         .unwrap();
     let key = SessionKey::new(ResolvedAgentTarget::new("plain", "r2"), "interrupted");
-    // A turn cancelled with a tool call still open: every attach that reads
-    // this republishes the wind-up activation.
     let log = NatsSessionLog::new(js.clone(), key.storage_key()).with_replicas(1);
     for entry in [
         SessionLogEntry::Message {
@@ -88,7 +96,7 @@ async fn failed_refresh_on_unguarded_subscribe_does_not_republish_from_the_cache
         log.append_event_async(&entry).await.unwrap();
     }
     let registry = SessionRegistry::new(config.clone());
-    let (mut actor, handle) = make_session_actor(
+    let (actor, handle) = make_session_actor(
         key.clone(),
         registry.map.clone(),
         Duration::from_secs(30),
@@ -98,13 +106,56 @@ async fn failed_refresh_on_unguarded_subscribe_does_not_republish_from_the_cache
             local_worker: Arc::new(Mutex::new(None)),
         },
     );
-    registry.map.insert(key.clone(), handle);
-    actor.refresh_history_snapshot().await;
-    assert!(actor.observer.is_some());
+    registry.map.insert(key, handle);
 
     let client = config.nats_client("r2").await.unwrap();
-    let mut activations = client.subscribe(notify_subject("r2")).await.unwrap();
+    let activations = client.subscribe(notify_subject("r2")).await.unwrap();
     client.flush().await.unwrap();
+    Interrupted {
+        actor,
+        js,
+        client,
+        activations,
+        _sandbox: sandbox,
+        _nats: nats,
+    }
+}
+
+/// A request authorized for another incarnation is refused before the attach
+/// takes a subscription, follows the session's work or recovers its turn.
+#[tokio::test]
+async fn guarded_subscribe_for_another_incarnation_starts_no_recovery() {
+    let mut f = interrupted_session().await;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    let sleep = tokio::time::sleep(Duration::from_secs(60));
+    tokio::pin!(sleep);
+    let stale = chrono::DateTime::UNIX_EPOCH;
+    f.actor
+        .answer_subscribe(reply, &mut sleep, Some(stale))
+        .await;
+    assert!(response.await.is_err());
+    assert_eq!(f.actor.subscribers, 0);
+    assert!(f.actor.observer.is_none());
+    assert!(f.actor.active_run.is_none());
+    assert_eq!(received(&f.client, &mut f.activations).await, 0);
+
+    // The same session does recover for a request that may attach.
+    subscribe(&mut f.actor).await;
+    assert_eq!(received(&f.client, &mut f.activations).await, 1);
+}
+
+#[tokio::test]
+async fn failed_refresh_on_unguarded_subscribe_does_not_republish_from_the_cached_plan() {
+    let Interrupted {
+        mut actor,
+        js,
+        client,
+        mut activations,
+        _sandbox,
+        _nats,
+    } = interrupted_session().await;
+    actor.refresh_history_snapshot().await;
+    assert!(actor.observer.is_some());
 
     // An undecodable lease record fails the refresh without proving the
     // session is gone, so the actor keeps its cached observer and answers.
@@ -119,7 +170,7 @@ async fn failed_refresh_on_unguarded_subscribe_does_not_republish_from_the_cache
             .await
             .unwrap(),
     };
-    let lease_key = leases.key_for_session(&key.storage_key());
+    let lease_key = leases.key_for_session(&actor.key.storage_key());
     bucket.put(&lease_key, "garbage".into()).await.unwrap();
     let stale = subscribe(&mut actor).await;
     assert!(stale.observer.is_some());
