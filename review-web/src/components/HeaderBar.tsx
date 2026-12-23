@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useState, type Ref } from 'react';
+import { useLayoutEffect, useRef, useState, type Ref } from 'react';
 import type {
   BrowserActor,
   Comparison,
@@ -59,6 +59,24 @@ export function HeaderBar({
   planRefreshDisabled = false,
 }: HeaderBarProps) {
   const [copied, setCopied] = useState(false);
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  // Elements that stick below this header need its height, which changes as it wraps.
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    if (!header) {
+      return;
+    }
+    const root = document.documentElement;
+    const observer = new ResizeObserver(() => {
+      root.style.setProperty('--rv-header-height', `${header.getBoundingClientRect().height}px`);
+    });
+    observer.observe(header);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty('--rv-header-height');
+    };
+  }, []);
 
   const handleCopy = () => {
     if (!onCopyPermalink) {
@@ -70,7 +88,7 @@ export function HeaderBar({
   };
 
   return (
-    <header className="rv-header">
+    <header ref={headerRef} className="rv-header">
       <div className="rv-header-left">
         {comparison && (
           <button

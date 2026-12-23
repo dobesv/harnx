@@ -596,12 +596,34 @@ function FileDiffCard({
   rateLimitActive = false,
 }: FileDiffCardProps) {
   const [lineSelectionError, setLineSelectionError] = useState<string | null>(null);
+  const cardNodeRef = useRef<HTMLElement | null>(null);
+  const headerNodeRef = useRef<HTMLElement | null>(null);
   const cardRef = useCallback(
     (node: HTMLElement | null) => {
+      cardNodeRef.current = node;
       registerCardNode(fileKeyValue, node);
     },
     [registerCardNode, fileKeyValue],
   );
+
+  // Collapsing a file from its pinned header removes the lines above the reader, which would
+  // leave them several files further down. Bring the collapsed card back into view instead.
+  const restoreCardOnCollapseRef = useRef(false);
+  const noteCollapseRequest = (collapsing: boolean) => {
+    const card = cardNodeRef.current;
+    const header = headerNodeRef.current;
+    restoreCardOnCollapseRef.current =
+      collapsing &&
+      card !== null &&
+      header !== null &&
+      header.getBoundingClientRect().top - card.getBoundingClientRect().top > card.clientTop + 1;
+  };
+  useLayoutEffect(() => {
+    if (collapsed && restoreCardOnCollapseRef.current) {
+      restoreCardOnCollapseRef.current = false;
+      cardNodeRef.current?.scrollIntoView({ behavior: 'instant', block: 'start' });
+    }
+  }, [collapsed]);
 
   const { fileDiff, diffError } = useMemo(
     () => buildFileDiffMetadata(file, content),
@@ -737,11 +759,11 @@ function FileDiffCard({
   return (
     <section
       ref={cardRef}
-      className={collapsed ? 'rv-file-card is-collapsed' : 'rv-file-card'}
+      className={collapsed ? 'rv-file-card rv-diff-card is-collapsed' : 'rv-file-card rv-diff-card'}
       aria-label={`Diff for ${path}`}
       data-file-path={path}
     >
-      <header className="rv-file-header">
+      <header ref={headerNodeRef} className="rv-file-header">
         <div className="rv-file-header-left">
           <button
             type="button"
@@ -750,6 +772,7 @@ function FileDiffCard({
             aria-label={collapsed ? `Expand ${path}` : `Collapse ${path}`}
             onClick={() => {
               setLineSelectionError(null);
+              noteCollapseRequest(!collapsed);
               onToggleCollapse();
             }}
           >
@@ -797,7 +820,10 @@ function FileDiffCard({
                 type="checkbox"
                 checked={viewed}
                 disabled={viewedBusy || rateLimitActive}
-                onChange={(event) => onToggleViewed(event.target.checked)}
+                onChange={(event) => {
+                  noteCollapseRequest(event.target.checked);
+                  onToggleViewed(event.target.checked);
+                }}
               />
               <span>Viewed</span>
             </label>
