@@ -31,8 +31,9 @@ pub enum SessionMetadataClaim {
 /// checked for existence: the session's own stream, even an empty one, for
 /// either layout. Without metadata it blocks a claim. No transcript is
 /// created or appended to, and an existing record and its activity are left
-/// unchanged. Broker failures are returned as errors, and so is a new
-/// cohort session for an agent whose name can't form a stream name.
+/// unchanged. Broker failures are returned as errors, and so is a new session
+/// whose agent name or ID can't form a `SessionRef`, or a new cohort session
+/// for an agent whose name can't form a stream name.
 pub async fn create_or_read_session_metadata(
     store: &SessionMetadataStore,
     session_id: &str,
@@ -139,6 +140,11 @@ where
         return existing(record, initializer);
     }
     let resolved = store.creation_initializer(initializer)?;
+    // Prompts and tool calls need a `SessionRef`, so a record it can't name
+    // would be a session nobody can use. Existing records returned above.
+    initializer
+        .session_ref(session_id)
+        .with_context(|| format!("cannot create session '{session_id}'"))?;
     let (initializer, orphaned) = claim_layout(store, &key, resolved, probe_transcript).await?;
     if orphaned {
         return orphaned_unless_recorded(store, &key, &initializer).await;

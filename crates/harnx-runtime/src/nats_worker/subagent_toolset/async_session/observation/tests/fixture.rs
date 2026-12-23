@@ -39,7 +39,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) async fn new() -> Result<Self> {
-        Self::configured("helper", "observe", "child").await
+        Self::configured("helper", "observe", "child-1").await
     }
 
     /// [`Fixture::new`] whose child session already exists with a stream of
@@ -56,7 +56,7 @@ impl Fixture {
             .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)?;
         crate::nats_session::create_or_read_session_metadata(
             &SessionMetadataStore::ensure(&fixture.js, 1).await?,
-            "child",
+            "child-1",
             &initializer,
         )
         .await?;
