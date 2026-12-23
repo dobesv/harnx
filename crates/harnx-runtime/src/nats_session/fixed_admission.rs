@@ -208,12 +208,7 @@ impl NatsSession {
             .admission_authority
             .as_ref()
             .context("fixed admission requires explicit authority")?;
-        let mut intent = InvocationAdmission::new(
-            authority,
-            ticket.invocation_id().to_owned(),
-            self.admission_timeout,
-            self.admission_token_budget,
-        );
+        let mut intent = self.admission_intent(authority, ticket.invocation_id().to_owned());
         intent.parent_storage_key = self.parent_session_id.clone();
         intent.prompt_content = Some(content.clone());
         intent.fixed_ticket = Some(ticket.clone());

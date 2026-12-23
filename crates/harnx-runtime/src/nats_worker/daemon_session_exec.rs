@@ -500,7 +500,7 @@ impl WorkerRuntime {
         activation: &SessionActivate,
         config: &crate::config::GlobalConfig,
     ) -> Result<()> {
-        use crate::nats_session_metadata::{CallTimeoutOverride, RunLimitsRecord};
+        use crate::nats_session_metadata::RunLimitsRecord;
         let Some(intent) = self.requested_prompt_admission(activation).await? else {
             return Ok(());
         };
@@ -527,7 +527,7 @@ impl WorkerRuntime {
                                 intent.admitted_at,
                                 global,
                                 target.as_ref(),
-                                CallTimeoutOverride::from_optional(intent.timeout_secs),
+                                intent.timeout_override(),
                             )?)
                         },
                     )
@@ -550,7 +550,7 @@ impl WorkerRuntime {
                         intent.admitted_at,
                         global,
                         target.as_ref(),
-                        CallTimeoutOverride::from_optional(intent.timeout_secs),
+                        intent.timeout_override(),
                     )?),
                     None => Ok(root.clone().context("root policy missing")?),
                 },

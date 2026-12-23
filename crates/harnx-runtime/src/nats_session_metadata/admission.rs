@@ -58,6 +58,11 @@ pub struct InvocationAdmission {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
     pub timeout_secs: Option<u64>,
+    /// `timeout_secs` may shorten the target's policy but not extend it. The
+    /// admitting frontend may not have the target's configuration, so the
+    /// worker applies this when it freezes the limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timeout_shorten_only: bool,
     pub token_budget: Option<u64>,
     pub prompt_content: Option<harnx_core::message::MessageContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,9 +109,19 @@ impl InvocationAdmission {
                 AdmissionAuthority::Inherited { detached: true, .. }
             ),
             timeout_secs,
+            timeout_shorten_only: false,
             token_budget,
             prompt_content: None,
             fixed_ticket: None,
+        }
+    }
+
+    /// The caller's timeout as the worker must resolve it against target policy.
+    pub fn timeout_override(&self) -> super::CallTimeoutOverride {
+        if self.timeout_shorten_only {
+            super::CallTimeoutOverride::at_most(self.timeout_secs)
+        } else {
+            super::CallTimeoutOverride::from_optional(self.timeout_secs)
         }
     }
 }
@@ -545,6 +560,35 @@ mod tests {
             serde_json::from_value::<InvocationAdmission>(encoded).unwrap(),
             detached
         );
+    }
+
+    #[test]
+    fn admission_without_shorten_only_flag_keeps_replacing_the_target_policy() {
+        use crate::nats_session_metadata::CallTimeoutOverride;
+        let original = InvocationAdmission::new(
+            &AdmissionAuthority::External {
+                admitted_at: Utc::now(),
+            },
+            "legacy-timeout".into(),
+            Some(7_200),
+            None,
+        );
+        let mut json = serde_json::to_value(&original).unwrap();
+        assert!(json.get("timeout_shorten_only").is_none());
+        let legacy: InvocationAdmission = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy, original);
+        assert_eq!(
+            legacy.timeout_override(),
+            CallTimeoutOverride::from_optional(Some(7_200))
+        );
+
+        json["timeout_shorten_only"] = serde_json::json!(true);
+        let flagged: InvocationAdmission = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            flagged.timeout_override(),
+            CallTimeoutOverride::at_most(Some(7_200))
+        );
+        assert_eq!(serde_json::to_value(&flagged).unwrap(), json);
     }
 
     #[test]
