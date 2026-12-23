@@ -25,6 +25,7 @@ async fn call_bash_e2e_selection_purity_and_failures() -> anyhow::Result<()> {
     let sample = fixture.dir.path().join("sample.txt");
     let sample = sample.to_string_lossy().into_owned();
     fixture.assert_agentless_inferred(&sample).await?;
+    fixture.assert_python_shebang_inferred(&sample).await?;
     fixture.assert_shell_and_failures(&sample).await?;
     fixture.assert_idiomatic_file_tools(&sample).await?;
     fixture.assert_named_selection(&sample).await?;
@@ -169,6 +170,26 @@ impl BashCliFixture {
             "{payload}"
         );
 
+        Ok(())
+    }
+
+    /// Without `--tools`, a Python script gets the tools it calls on `tools`.
+    async fn assert_python_shebang_inferred(&self, sample: &str) -> anyhow::Result<()> {
+        let script = format!(
+            "#!/usr/bin/env python3\nfor path in [{}]:\n    print(\"got:\", tools.fs_read(path=path))\n",
+            serde_json::to_string(sample)?
+        );
+        let (code, output) = self.run(&["call", "bash", &script, "--json"]).await;
+        assert_eq!(code, Some(0), "python inferred: {output:?}");
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(payload["trace"][0]["name"], "fs_read");
+        assert!(
+            payload["stdout"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("reserved content"),
+            "{payload}"
+        );
         Ok(())
     }
 

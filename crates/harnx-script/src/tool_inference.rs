@@ -1,11 +1,17 @@
-//! Bounded static inference of command names from an operator Bash script.
+//! Bounded static inference of command names from an operator script.
 //!
 //! `harnx call bash` (#2630) uses this to pick candidate inner tools before
 //! execution. The pinned BashKit parser does the walking — functions,
 //! pipelines, conditionals, loops and command substitutions are all covered
 //! by its analysis. The script is never executed here, and inference stays
 //! bounded by the parser's own depth/fuel/node limits.
+//!
+//! A Python shebang makes the script Python, which calls tools as
+//! `tools.NAME(...)`; those names come from one scan of the text instead.
 
+use std::collections::HashSet;
+
+use crate::shebang::{interpreter, unsupported_interpreter, Shebang};
 use serde::{Deserialize, Serialize};
 
 /// Statically known command names for one script.
@@ -18,8 +24,9 @@ pub struct ScriptToolInference {
     /// the caller, not here.
     pub names: Vec<String>,
     /// The script hides commands from static analysis: a dynamic command
-    /// name, interpreter re-entry (`eval`/`source`/nested `bash`/`sh`), or a
-    /// truncated analysis walk. Callers must use this to stay conservative;
+    /// name, interpreter re-entry (`eval`/`source`/nested `bash`/`sh`), a
+    /// truncated analysis walk, or a Python script that uses `tools` other
+    /// than as `tools.NAME`. Callers must use this to stay conservative;
     /// it never justifies widening selection to every tool.
     pub opaque: bool,
     /// Distinct wrapper commands (`env`, `sudo`, `timeout`, ...) that run
@@ -28,11 +35,56 @@ pub struct ScriptToolInference {
     pub wrappers: Vec<String>,
 }
 
-/// Infer literal command names using the pinned BashKit parser.
+/// Infer the tools a script names, in the language its shebang asks for.
 ///
-/// A script that does not parse is a hard error: callers must surface it, not
-/// turn it into an empty or wildcard selection.
+/// A Bash script that does not parse, or a shebang script mode can't run, is
+/// a hard error: callers must surface it, not turn it into an empty or
+/// wildcard selection. Python syntax is not checked here; the interpreter
+/// reports it when the script runs.
 pub fn infer_script_tools(script: &str) -> Result<ScriptToolInference, String> {
+    match interpreter(script) {
+        Shebang::None | Shebang::Bash => infer_bash_tools(script),
+        Shebang::Python => Ok(infer_python_tools(script)),
+        Shebang::Other(name) => Err(unsupported_interpreter(&name)),
+    }
+}
+
+/// Every `tools.NAME` in the text. Comments and strings are scanned too:
+/// f-strings hold real calls, and a name that is only mentioned makes a tool
+/// available without calling it.
+fn infer_python_tools(script: &str) -> ScriptToolInference {
+    const TOOLS: &str = "tools";
+    let is_identifier = |c: char| c.is_alphanumeric() || c == '_';
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    let mut opaque = false;
+    for (start, _) in script.match_indices(TOOLS) {
+        let rest = &script[start + TOOLS.len()..];
+        // Part of a longer name, or an attribute of something else.
+        if script[..start].ends_with(|c| is_identifier(c) || c == '.')
+            || rest.starts_with(is_identifier)
+        {
+            continue;
+        }
+        let name = rest
+            .strip_prefix('.')
+            .and_then(|rest| rest.split(|c| !is_identifier(c)).next())
+            .unwrap_or_default();
+        if name.is_empty() {
+            opaque = true;
+        } else if seen.insert(name) {
+            names.push(name.to_string());
+        }
+    }
+    ScriptToolInference {
+        names,
+        opaque,
+        wrappers: Vec::new(),
+    }
+}
+
+/// Infer literal command names using the pinned BashKit parser.
+fn infer_bash_tools(script: &str) -> Result<ScriptToolInference, String> {
     let analysis = bashkit::analysis::analyze(script)
         .map_err(|error| format!("cannot analyze bash script: {error}"))?;
     Ok(ScriptToolInference {
@@ -135,5 +187,53 @@ mod tests {
         let inference = infer_script_tools(&script).unwrap();
         assert!(inference.names.len() < 5000);
         assert!(inference.opaque, "truncated analysis must flag opacity");
+    }
+
+    const PYTHON: &str = "#!/usr/bin/env python3\n";
+
+    #[test]
+    fn python_shebang_infers_tools_calls_not_bash_commands() {
+        let inference = infer_script_tools(&format!(
+            "{PYTHON}import json\n\
+             for path in [\"a\", \"b\"]:\n    print(json.dumps(tools.fs_read(path=path)))\n\
+             print(f\"{{tools.fs_stat(path='a')}} {{tools.fs_read(path='b')}}\")\n"
+        ))
+        .unwrap();
+        assert_eq!(inference.names, ["fs_read", "fs_stat"]);
+        assert!(!inference.opaque);
+        assert!(inference.wrappers.is_empty());
+    }
+
+    #[test]
+    fn python_names_that_only_contain_tools_are_ignored() {
+        let inference = infer_script_tools(&format!(
+            "{PYTHON}toolset = 1\nmytools = 2\nprint(self.tools.fs_read, toolset, mytools)\n"
+        ))
+        .unwrap();
+        assert!(inference.names.is_empty(), "{:?}", inference.names);
+        assert!(!inference.opaque);
+    }
+
+    #[test]
+    fn python_indirect_use_of_tools_is_opaque() {
+        for body in ["getattr(tools, name)()", "t = tools\nt.fs_read(path='a')"] {
+            let inference = infer_script_tools(&format!("{PYTHON}{body}\n")).unwrap();
+            assert!(inference.names.is_empty(), "{body}");
+            assert!(inference.opaque, "{body}");
+        }
+    }
+
+    #[test]
+    fn shell_shebang_is_analyzed_as_bash() {
+        assert_eq!(names("#!/bin/bash -e\nfs_read a\n"), ["fs_read"]);
+    }
+
+    #[test]
+    fn unsupported_shebang_is_an_error_naming_the_interpreter() {
+        let error = infer_script_tools("#!/usr/bin/env node\necho hi\n").unwrap_err();
+        assert!(
+            error.starts_with("unsupported interpreter \"node\""),
+            "actual: {error}"
+        );
     }
 }
