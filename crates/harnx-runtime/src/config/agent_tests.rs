@@ -212,12 +212,6 @@ fn test_agent_from_prompt() {
 }
 
 #[test]
-fn test_agent_builtin_unknown() {
-    let result = super::builtin("unknown-agent");
-    assert!(result.is_err());
-}
-
-#[test]
 fn test_agent_from_markdown_with_use_tools() {
     let content = "---\nuse_tools: fs_*,bash_exec\n---\nHelp with files.";
     let agent = AgentConfig::from_markdown("tools-agent", content).unwrap();

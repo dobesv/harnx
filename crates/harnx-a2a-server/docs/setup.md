@@ -47,7 +47,7 @@ harnx-a2a-server \
 ```
 
 - **Explicit exports only**: Wildcards (`*`, `?`, glob characters) are rejected.
-- **Agent validation**: Every exported agent must exist in local agent markdown or builtin configuration at startup. Unknown agents cause startup failure.
+- **Agent validation**: Every exported agent must exist as a local agent markdown file at startup. Unknown agents cause startup failure.
 - **Lookup key uniqueness**: Any collision across export lookup keys fails startup immediately.
 
 ## Readiness and metrics ports

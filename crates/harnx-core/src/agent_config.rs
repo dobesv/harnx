@@ -379,10 +379,6 @@ impl AgentConfig {
         &self.version
     }
 
-    pub fn builtin_markdown(_name: &str) -> Option<&'static str> {
-        None
-    }
-
     pub fn export(&self) -> Result<String> {
         let metadata = AgentFrontMatter::from_config(self);
         if metadata.is_empty() {
