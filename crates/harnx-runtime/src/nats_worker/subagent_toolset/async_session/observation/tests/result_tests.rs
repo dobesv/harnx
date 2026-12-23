@@ -168,7 +168,7 @@ async fn oversized_reply_is_cut_to_the_result_budget() -> Result<()> {
 fn shared_fitter_keeps_async_empty_response_and_failure_priority() {
     for response in [None, Some(String::new()), Some("😀\"\\\n".repeat(1000))] {
         let handle = PromptHandle {
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "actual-prompt".into(),
         };
         let mut frame = Frame::new(&handle, 1024);

@@ -100,7 +100,7 @@ impl NatsSession {
             crate::nats_attachments::AttachmentLocation::new(
                 &self.jetstream,
                 self.attachment_replicas,
-                &self.session_ref(),
+                &self.session_ref()?,
             ),
             &mut content,
             source_dir,
