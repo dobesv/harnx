@@ -139,7 +139,7 @@ fn note_repeats(guard: &mut ToolRepeatGuard, config: &GlobalConfig, results: &mu
         let verdict = guard.record_result(&result.call, &result.output);
         let text = match verdict {
             ResultVerdict::Pointer(earlier) => {
-                let pointer = earlier.pointer_output(entry_of(config, &earlier));
+                let pointer = earlier.pointer_output(&result.output, entry_of(config, &earlier));
                 let text = harnx_core::loop_guard::pointer_note(&pointer)
                     .unwrap_or_default()
                     .to_string();

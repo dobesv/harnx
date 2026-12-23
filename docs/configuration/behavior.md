@@ -60,9 +60,11 @@ Every `bash_exec` result for a command that ran carries a fresh execution id,
 so a repeated `bash_exec` command is never counted. A `bash_exec` call that
 fails before its command starts, such as one with an empty command, returns
 the same error each time and does count.
-A failed call is compared by its error, so a sub-agent call that times out every
-time counts even though each attempt started a different child session. A failed
-`bash` script or script tool is compared by its output as well.
+A failed call's result is compared without the `partial_result` that names what
+the attempt started, so a sub-agent call that times out every time counts even
+though each attempt started a different child session. The rest of the result,
+including the error, must still match. For a failed `bash` script or script tool,
+`partial_result` holds the script's own output, so it is compared too.
 
 - The 2nd to 4th identical call runs, and harnx appends a `[harnx]` note to its
   result saying how many times the call has repeated.

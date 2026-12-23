@@ -21,7 +21,7 @@
 //! returned again after its re-read is withheld instead, with a note and no
 //! way to read it back.
 
-use super::digest::{to_hex, CallKey, Fingerprint};
+use super::digest::{call_result_fingerprint, to_hex, CallKey, Fingerprint};
 use super::history_read::{content_print, history_reread_note};
 use super::{RepetitionSource, RepetitionTerminal};
 use crate::safety::format_size;
@@ -384,8 +384,10 @@ impl EarlierResult {
     /// What the model receives in place of a body it has already been sent
     /// again once. The note is a text block, the shape tool results usually
     /// have, so result templates and frontends show it. `sha256` and `bytes`
-    /// let a replay tell which content the tool returned.
-    pub fn pointer_output(&self, entry: Option<usize>) -> Value {
+    /// let a replay tell which content the tool returned. `raw` is that
+    /// output; when the call guard compares it by a different digest, as it
+    /// does a failure with a recorded partial result, `call_sha256` holds it.
+    pub fn pointer_output(&self, raw: &Value, entry: Option<usize>) -> Value {
         let size = format_size(self.bytes);
         let place = self.place(entry);
         let read = self.read_instructions(entry);
@@ -403,6 +405,10 @@ impl EarlierResult {
             "bytes": self.bytes,
             "sha256": self.sha256,
         });
+        let call_sha256 = to_hex(&call_result_fingerprint(raw));
+        if call_sha256 != self.sha256 {
+            output["call_sha256"] = json!(call_sha256);
+        }
         if let Some(id) = &self.call_id {
             output["earlier_call_id"] = json!(id);
         }
@@ -972,13 +978,13 @@ mod tests {
         let ResultVerdict::Pointer(earlier) = round(&mut live, "p", "a", &body("a")).0 else {
             panic!("expected a pointer");
         };
-        let stored = earlier.pointer_output(Some(41));
+        let stored = earlier.pointer_output(&body("a"), Some(41));
 
         // The pointer stands for exactly the content the live guard hashed.
         let stored = stored_content("fs_read", &stored).expect("a pointer names its content");
         let (print, bytes) = stored.content;
         assert_eq!((print, bytes), fingerprint_sized(&body("a")));
-        // Raw and content are the same thing for a pointer.
+        // The call guard compares a successful result whole.
         assert_eq!(stored.raw, print);
         let mut replay = before_first_pointer();
         assert!(matches!(
@@ -1003,7 +1009,7 @@ mod tests {
         // On another tool the same fields came from the tool, not harnx.
         assert!(stored_content("fs_read", &marker).is_none());
         // A pointer is harnx's on any tool.
-        let pointer = earlier.pointer_output(None);
+        let pointer = earlier.pointer_output(&body("a"), None);
         assert!(stored_content("fs_read", &pointer).is_some());
     }
 
@@ -1015,7 +1021,7 @@ mod tests {
             bytes: 40_000,
             sha256: "ab".repeat(32),
         };
-        let pointer = earlier.pointer_output(Some(412));
+        let pointer = earlier.pointer_output(&body("a"), Some(412));
         assert_eq!(pointer["loop_guard"], POINTER_MARK);
         assert_eq!(pointer["earlier_entry"], 412);
         assert_eq!(pointer["earlier_call_id"], "call-7");
@@ -1033,7 +1039,7 @@ mod tests {
         assert!(!note.contains("whole result"), "{note}");
         assert!(note.contains("39.1KB"), "{note}");
         // Without a log entry the call id alone finds it.
-        let note = pointer_note(&earlier.pointer_output(None))
+        let note = pointer_note(&earlier.pointer_output(&body("a"), None))
             .unwrap()
             .to_string();
         assert!(
@@ -1051,7 +1057,7 @@ mod tests {
             bytes: 40_000,
             sha256: "ab".repeat(32),
         };
-        let pointer = earlier.pointer_output(Some(412));
+        let pointer = earlier.pointer_output(&body("a"), Some(412));
         let note = pointer_note(&pointer).unwrap();
         assert!(
             note.contains(r#"with {"index_min":411,"limit":2};"#),

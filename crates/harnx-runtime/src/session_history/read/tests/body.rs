@@ -1084,7 +1084,7 @@ fn the_search_arguments_the_footer_and_the_pointer_give_return_matched_rows() {
         bytes: 12_000,
         sha256: "ab".repeat(32),
     };
-    let pointer = earlier.pointer_output(Some(2));
+    let pointer = earlier.pointer_output(&json!("body"), Some(2));
     let note = harnx_core::loop_guard::pointer_note(&pointer).unwrap();
     let from_pointer = arguments_after(
         note,
