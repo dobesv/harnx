@@ -209,6 +209,7 @@ async fn actor_requests_report_unavailable_instead_of_panicking() {
 /// A retired actor's replacement can itself be gone; that is a clean error.
 #[tokio::test]
 async fn subscribe_current_reports_unavailable_when_replacement_drops_reply() {
+    let _sandbox = TestConfigSandbox::new();
     let key = SessionKey::local("plain", "ag-ui-replacement-gone");
     let (_config, registry, mut replacement_rx, retired_actor) = retiring_registry(&key);
     let replacement_actor = tokio::spawn(async move {
@@ -229,6 +230,7 @@ async fn subscribe_current_reports_unavailable_when_replacement_drops_reply() {
 /// the subscription the check took is released.
 #[tokio::test]
 async fn subscribe_current_refuses_unconfirmed_incarnation_for_guarded_request() {
+    let _sandbox = TestConfigSandbox::new();
     let key = SessionKey::local("plain", "ag-ui-unconfirmed-incarnation");
     let (handle, mut rx) = fake_handle(1);
     let (_config, registry) = registry_with(&key, handle);

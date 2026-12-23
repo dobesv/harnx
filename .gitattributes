@@ -1,5 +1,6 @@
 # Keep tool-server golden test fixtures as LF so byte-exact output asserts pass on Windows
 crates/harnx-exa-tools/tests/fixtures/** text eol=lf
+crates/harnx-fetch-tools/tests/fixtures/** text eol=lf
 crates/harnx-grep-tools/tests/fixtures/** text eol=lf
 # Unified patch files against tab-indented dist files have space-prefixed context lines
 web/patches/*.patch -whitespace

@@ -244,8 +244,16 @@ fn attachment_origin_rejects_oversized_unreadable_and_non_utf8_secret_files() {
     let error = error_of(&config, &from(missing.clone()));
     assert!(error.contains("can't be opened"), "{error}");
     assert!(!error.contains("does-not-exist-secret"), "{error}");
+    // Unix opens a directory and fails to read it; Windows refuses to open it.
+    let failure = if cfg!(windows) {
+        "can't be opened"
+    } else {
+        "can't be read"
+    };
     let error = error_of(&config, &from(dir.path().to_path_buf()));
-    assert!(error.contains("can't be read"), "{error}");
+    assert!(error.contains(failure), "{error}");
+    let dir_name = dir.path().file_name().unwrap().to_str().unwrap();
+    assert!(!error.contains(dir_name), "{error}");
 
     let (_dir, binary) = secret_file(&[0xff, 0xfe, 0xfd, b'a']);
     assert!(error_of(&config, &from(binary)).contains("UTF-8"));
