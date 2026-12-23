@@ -298,7 +298,10 @@ async fn assert_preview_modes(context: &TestContext, case: &GetterCase<'_>, scri
             assert_eq!(preview.as_object().unwrap().len(), 3);
             assert!(preview["preview"].is_string());
             assert!(preview["recovery"].as_str().unwrap().contains(tool));
-            assert!(preview["recovery"].as_str().unwrap().contains(url));
+            assert!(preview["recovery"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("attachment_read on {url}")));
             assert!(preview["recovery"]
                 .as_str()
                 .unwrap()

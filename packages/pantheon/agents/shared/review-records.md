@@ -15,7 +15,7 @@ This includes changed-files, roster and evidence pages, `findings-*`, Calliope's
 peer reads, all Judges' `discourse-*`, and `review-result`. Validate the returned
 note identity and string body before parsing its JSON; follow every captured
 `next` and `gaps_next` chain to null before deciding or writing derived results.
-List bodies are first-line discovery previews, never full records; read known IDs
+Lists show summaries or first-line previews, never full records; read known IDs
 with getters. Retry an output-budget error with sufficient bytes within native
 transport limits. A missing required note is a coverage gap; overflow, transport
 failure, a tagged preview or malformed document is a read failure, not absence

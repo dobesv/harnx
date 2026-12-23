@@ -52,6 +52,12 @@ Given a plan URL:
    order they impose.
 5. Track every plan task's status with the plan task tools.
 
+Read the whole plan once. To look something up later, read just that part with
+`attachments_attachment_read` on the plan URL: `view: "outline"` lists the sections,
+`select` returns one by heading, and `grep` finds lines. It works on task and note URLs
+too. Read the whole plan again only when you need all of it, such as after a compaction or
+a major revision.
+
 ## Plan Registration
 
 Right after reading the plan, before creating tasks or delegating, register yourself as its

@@ -140,42 +140,46 @@ async fn create_plan(context: &TestContext, name: &str) -> String {
 }
 
 #[tokio::test]
-async fn list_notes_previews_but_get_note_returns_full_unicode_body() {
+async fn list_notes_shows_summary_or_body_preview_but_get_note_returns_both_in_full() {
     let Some(context) = TestContext::start().await else {
         return;
     };
     let plan = create_plan(&context, "Note previews").await;
     let body = format!("{}tail🙂", "é".repeat(250));
-    let added = context
-        .invoke(
-            "add_note",
-            json!({"plan": plan, "id": "long", "summary": "long note", "body": body}),
-            None,
-        )
-        .await;
-    assert_ne!(added["isError"], true, "add_note failed: {added}");
+    let summary = format!("{}\nsecond line", "ü".repeat(250));
+    for note in [
+        json!({"plan": plan, "id": "a-summarized", "summary": summary, "body": body}),
+        json!({"plan": plan, "id": "b-blank", "summary": " ", "body": body}),
+        json!({"plan": plan, "id": "c-bare", "body": body}),
+    ] {
+        let added = context.invoke("add_note", note, None).await;
+        assert_ne!(added["isError"], true, "add_note failed: {added}");
+    }
 
     let listed = json_result(
         &context
             .invoke("list_notes", json!({"plan": plan}), None)
             .await,
     );
-    let item = &listed["items"][0];
-    assert_eq!(item["id"], format!("{plan}/notes/long"));
-    assert_eq!(item["summary"], "long note");
-    assert_eq!(item["body"].as_str().unwrap().chars().count(), 200);
-    assert_eq!(item["body"], "é".repeat(200));
+    let items = &listed["items"];
+    assert_eq!(items[0]["id"], format!("{plan}/notes/a-summarized"));
+    assert_eq!(items[0]["summary"], "ü".repeat(200));
+    assert_eq!(items[0]["body"], Value::Null);
+    for unsummarized in [&items[1], &items[2]] {
+        assert_eq!(unsummarized["body"], "é".repeat(200));
+    }
     assert_eq!(listed["next_cursor"], Value::Null);
 
     let fetched = json_result(
         &context
             .invoke(
                 "get_note",
-                json!({"plan": plan, "note_id": format!("{plan}/notes/long")}),
+                json!({"plan": plan, "note_id": format!("{plan}/notes/a-summarized")}),
                 None,
             )
             .await,
     );
+    assert_eq!(fetched["summary"], summary);
     assert_eq!(fetched["body"], body);
 }
 
