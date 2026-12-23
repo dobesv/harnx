@@ -10,7 +10,11 @@ use async_nats::jetstream::{
     consumer::{pull, DeliverPolicy},
     stream::{Config as StreamConfig, RetentionPolicy, StorageType},
 };
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::time::Instant;
 
 const WORK_NOTIFY_STREAM_PREFIX: &str = "WORK_NOTIFY_";
 const WORK_NOTIFY_CONSUMER_NAME: &str = "workers";
@@ -29,6 +33,12 @@ const _: () = assert!(super::daemon_runtime::MAX_ACTIVATION_DELIVERIES < WORK_NO
 /// cover an activation deferred while its session is busy for a few minutes,
 /// or retried through the whole failure budget, without changing its timing.
 const WORK_NOTIFY_STEADY_DELIVERIES: usize = 30;
+/// Every publish opens the stream, so a raise the server keeps refusing must not cost each one extra requests and a warning.
+const REPLICA_RAISE_RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// When this process last tried to raise a stream to a replica count, by
+/// stream name and count. A raise that succeeds leaves no entry.
+static REPLICA_RAISE_ATTEMPTS: LazyLock<Mutex<HashMap<(String, usize), Instant>>> =
+    LazyLock::new(Mutex::default);
 const LOCAL_WORK_NOTIFY_STREAM: &str = "LOCAL_WORK_NOTIFY_V2";
 const LOCAL_NOTIFY_SUBJECT: &str = "session_scope.__local__.workers.*.sessions.notify";
 
@@ -128,7 +138,73 @@ fn sanitize_name_component(value: &str) -> String {
         .collect()
 }
 
+/// Open the cluster's activation stream, creating it with `num_replicas` or
+/// raising an existing stream to that count.
 async fn ensure_notify_stream(
+    jetstream: &jetstream::Context,
+    cluster: &str,
+    subject: &str,
+    num_replicas: usize,
+) -> Result<jetstream::stream::Stream> {
+    let stream = open_or_create_notify_stream(jetstream, cluster, subject, num_replicas).await?;
+    raise_notify_stream_replicas(jetstream, &stream, num_replicas).await;
+    Ok(stream)
+}
+
+/// Whether to try the raise now. The attempt is recorded before its outcome
+/// is known, so publishes that arrive while it is in flight don't repeat it.
+fn claim_replica_raise(attempt: &(String, usize)) -> bool {
+    let mut attempts = REPLICA_RAISE_ATTEMPTS.lock();
+    let tried_recently = attempts
+        .get(attempt)
+        .is_some_and(|tried| tried.elapsed() < REPLICA_RAISE_RETRY_INTERVAL);
+    if !tried_recently {
+        attempts.insert(attempt.clone(), Instant::now());
+    }
+    !tried_recently
+}
+
+/// Raise (never lower) the stream's replica count, at most once per
+/// [`REPLICA_RAISE_RETRY_INTERVAL`] while the raise fails. The shared consumer sets
+/// no count of its own, so it follows the stream's.
+///
+/// The lookup that opened the stream already carries its configuration, so a
+/// publish to a stream that needs no raise costs no extra request.
+async fn raise_notify_stream_replicas(
+    jetstream: &jetstream::Context,
+    stream: &jetstream::stream::Stream,
+    num_replicas: usize,
+) {
+    let config = &stream.cached_info().config;
+    if num_replicas <= config.num_replicas {
+        return;
+    }
+    let name = &config.name;
+    let attempt = (name.clone(), num_replicas);
+    if !claim_replica_raise(&attempt) {
+        return;
+    }
+    let raised = harnx_metrics::time_nats_operation(
+        "stream_update",
+        harnx_nats_common::registry::reconcile_stream_replicas(jetstream, name, num_replicas),
+    )
+    .await;
+    match raised {
+        Ok(()) => {
+            REPLICA_RAISE_ATTEMPTS.lock().remove(&attempt);
+        }
+        // The stream still queues activations at its current count, so a
+        // cluster that can't place more replicas, or a connection that may
+        // not update streams, loses fault tolerance rather than activations.
+        Err(error) => log::warn!(
+            "could not raise activation stream '{name}' from {} to {num_replicas} replicas; using it as it is and trying again in {} minutes at the earliest: {error:#}",
+            config.num_replicas,
+            REPLICA_RAISE_RETRY_INTERVAL.as_secs() / 60
+        ),
+    }
+}
+
+async fn open_or_create_notify_stream(
     jetstream: &jetstream::Context,
     cluster: &str,
     subject: &str,
