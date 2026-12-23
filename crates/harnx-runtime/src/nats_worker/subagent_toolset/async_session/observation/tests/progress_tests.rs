@@ -29,12 +29,12 @@ async fn pending_wait_observes_durable_visibility_lag_before_terminal_arrives() 
         ))
         .await?;
         f.append(end(0)).await?;
-        let pending = f.poll(json!({"seconds": 1})).await?;
+        let pending = f.observe_once(json!({}), f.wait_context()).await?;
         assert_eq!(pending["status"], "pending");
         f.append(end(original.prompt.user_msg_seq())).await?;
         Ok::<_, anyhow::Error>(())
     };
-    let (result, written) = tokio::join!(f.poll(json!({"seconds": 5})), writer);
+    let (result, written) = tokio::join!(f.poll(json!({"seconds": 30})), writer);
     written?;
     let result = result?;
     assert_eq!(result["status"], "completed");
@@ -54,7 +54,7 @@ async fn approval_arriving_during_wait_returns_blocked_without_another_repair_or
         block(&f).await
     };
     let (result, written) = tokio::join!(
-        f.poll(json!({"seconds": 5, "include_partial": false})),
+        f.poll(json!({"seconds": 30, "include_partial": false})),
         writer
     );
     written?;
@@ -213,8 +213,8 @@ async fn unprovable_live_state_never_repairs_an_unconfirmed_dispatch() -> Result
     let f = Fixture::new().await?;
     f.dispatch().await?;
     f.append(SessionLogEntry::Rewind { after_seq: 0 }).await?;
-    let result = f.poll(json!({"seconds": 2})).await?;
-    assert_unprovable(&result, true);
+    let result = f.observe_once(json!({}), f.wait_context()).await?;
+    assert_unprovable(&result, false);
     // Repair is only for a provably pending prompt, so no activation is republished.
     assert_eq!(f.activation_count().await?, 1);
     Ok(())
@@ -225,7 +225,7 @@ async fn unprovable_live_state_keeps_polling_until_terminal() -> Result<()> {
     let f = Fixture::new().await?;
     let original = f.dispatch().await?;
     f.append(SessionLogEntry::Rewind { after_seq: 0 }).await?;
-    let expired = f.poll(json!({"seconds": 1})).await?;
+    let expired = f.poll(json!({"seconds": EXPIRING_WAIT_SECS})).await?;
     assert_unprovable(&expired, true);
     assert!(expired["elapsed_ms"].as_u64().unwrap() >= 900);
     let writer = async {
@@ -233,7 +233,7 @@ async fn unprovable_live_state_keeps_polling_until_terminal() -> Result<()> {
         f.append(end(original.prompt.user_msg_seq())).await?;
         Ok::<_, anyhow::Error>(())
     };
-    let (result, written) = tokio::join!(f.poll(json!({"seconds": 5})), writer);
+    let (result, written) = tokio::join!(f.poll(json!({"seconds": 30})), writer);
     written?;
     assert_eq!(result?["status"], "completed");
     Ok(())

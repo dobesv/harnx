@@ -24,7 +24,10 @@ Implementation: `nats_worker/subagent_toolset/async_session/`,
    observer entry that covers repair, polling and broker I/O
    (`observation/budget.rs`); there is no zero-second wait, and `session_load`
    with `prompt_id` is the snapshot that never waits. A wait also ends early
-   with `stopped_by: "new_message"` or `"caller_deadline"`. Expiry never cancels the child and
+   with `stopped_by: "new_message"` or `"caller_deadline"`. A deadline that cuts a
+   scan short leaves the last complete observation's status in the result; the
+   status is `unknown` only when no scan finished, the state could not be proven,
+   or the broker failed. Expiry never cancels the child and
    never extends the inherited hard `timeout_secs` policy. The send receipt is
    a tool result, not child progress: terminal truth stays runtime-owned, and
    `is_subagent_launcher` (`harnx-toolset`) deliberately excludes

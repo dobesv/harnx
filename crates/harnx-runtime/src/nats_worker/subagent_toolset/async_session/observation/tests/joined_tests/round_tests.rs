@@ -38,7 +38,7 @@ fn assert_no_transcript(value: &Value) {
 
 async fn assert_joined_blocked(f: &Fixture, start: u64) -> Result<()> {
     let loaded = load_status(f, "join-call").await?;
-    let waited = wait_as(f, "join-call", 1, &parent_b_context()).await?;
+    let waited = wait_as(f, "join-call", &parent_b_context()).await?;
     assert_eq!(
         (&loaded["status"], &waited["status"]),
         (&json!("blocked"), &json!("blocked"))
@@ -124,7 +124,7 @@ async fn joined_prompt_does_not_inherit_rounds_from_finished_turns() -> Result<(
         let joined = joining_send(&f, "join-call", "joined steering content").await?;
         assert_eq!(joined.prompt.execution_id(), active.prompt.execution_id());
         let loaded = load_status(&f, "join-call").await?;
-        let waited = wait_as(&f, "join-call", 1, &parent_b_context()).await?;
+        let waited = wait_as(&f, "join-call", &parent_b_context()).await?;
         assert_eq!(loaded["status"], "pending");
         assert_eq!(waited["status"], "pending");
         assert_joined_output(&loaded, joined.prompt.user_msg_seq());
@@ -134,8 +134,8 @@ async fn joined_prompt_does_not_inherit_rounds_from_finished_turns() -> Result<(
         // No old ToolCalls may make an orphan fragment in this turn look valid.
         f.append(approval_request()).await?;
         assert_eq!(load_status(&f, "join-call").await?["status"], "unknown");
-        let unknown = wait_as(&f, "join-call", 1, &parent_b_context()).await?;
-        assert_unprovable(&unknown, true);
+        let unknown = wait_as(&f, "join-call", &parent_b_context()).await?;
+        assert_unprovable(&unknown, false);
     }
     Ok(())
 }
@@ -149,8 +149,8 @@ async fn joined_prompt_does_not_inherit_uncertainty_from_finished_turn() -> Resu
     joining_send(&f, "active-call", "active original").await?;
     joining_send(&f, "join-call", "joined steering content").await?;
     assert_eq!(load_status(&f, "join-call").await?["status"], "pending");
-    let waited = wait_as(&f, "join-call", 1, &parent_b_context()).await?;
+    let waited = wait_as(&f, "join-call", &parent_b_context()).await?;
     assert_eq!(waited["status"], "pending");
-    assert_eq!(waited["observation"]["error"], "soft_wait_expired");
+    assert!(waited["observation"]["error"].is_null(), "{waited}");
     Ok(())
 }

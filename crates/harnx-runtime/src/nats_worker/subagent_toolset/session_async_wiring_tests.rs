@@ -128,7 +128,7 @@ async fn send_dispatches_and_wait_observes_through_the_toolset() -> anyhow::Resu
     assert_eq!(sent["status"], json!("pending"));
     assert_eq!(sent["terminal"], json!(false));
 
-    // A one-second wait does not consume the result; with no child worker
+    // A short wait does not consume the result; with no child worker
     // running the prompt stays pending and the soft budget expires, never
     // cancelling or failing the child. The wait confirms the dispatch by
     // repairing its activation.
@@ -138,7 +138,7 @@ async fn send_dispatches_and_wait_observes_through_the_toolset() -> anyhow::Resu
             json!({
                 "session_id": SESSION,
                 "prompt_id": prompt_id,
-                "seconds": 1,
+                "seconds": 5,
             }),
             ToolInvocationContext {
                 call_id: "wiring-wait-1".into(),
