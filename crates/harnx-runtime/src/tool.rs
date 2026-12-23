@@ -104,10 +104,12 @@ fn record_executing_round(
     config: &GlobalConfig,
     seq: Option<u64>,
     calls: &[ToolCall],
+    model: &harnx_core::model::Model,
 ) -> ExecutingRoundGuard {
     let round = seq.map(|seq| harnx_core::session::ExecutingToolRound {
         seq,
         call_ids: calls.iter().filter_map(|call| call.id.clone()).collect(),
+        model: model.clone(),
     });
     let previous = config
         .write()
@@ -147,7 +149,12 @@ pub async fn execute_tool_round_with_persistence(
     );
     harnx_engine::tool::ensure_tool_call_ids(&mut tool_calls);
     let tool_round = persistence.open_round(&params, &tool_calls)?;
-    let _executing = record_executing_round(params.config, tool_round, &tool_calls);
+    let _executing = record_executing_round(
+        params.config,
+        tool_round,
+        &tool_calls,
+        params.input.agent().model(),
+    );
     let legacy_denied = persistence.denied_results();
     let config = params.config;
     let abort_signal = params.abort_signal;

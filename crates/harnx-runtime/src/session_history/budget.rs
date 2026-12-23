@@ -46,10 +46,13 @@ impl ContextHeadroom {
     /// or the model was switched since) it is the estimate over the session's
     /// messages alone, which leaves out the system prompt and tool
     /// definitions; the 25% share absorbs that.
+    ///
+    /// The threshold is the answering model's, as preflight applies it: after
+    /// a fallback that model gets the next request.
     pub(crate) fn of_session(session: &Session, default_threshold: usize) -> Self {
         let model = session.model();
         let threshold_tokens = harnx_core::session::effective_compress_threshold(
-            model,
+            session.answering_model(),
             session.compress_threshold,
             default_threshold,
         );
