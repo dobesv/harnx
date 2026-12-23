@@ -56,7 +56,7 @@ async fn inline_tool_image_survives_durable_round_before_cache_hydration() -> Re
     fixture.probe.assert_single_call("probe_run");
 
     let data_url = format!("data:image/png;base64,{PNG_BASE64}");
-    let cid = cid_for_data_url_with_session(&fixture.session.session_ref(), &data_url);
+    let cid = cid_for_data_url_with_session(&fixture.session.session_ref()?, &data_url);
     let log = NatsSessionLog::new(fixture.js.clone(), fixture.session.storage_key());
     let entries = log.load_events_latest_required_async().await?;
     let results = extract_tool_results(&entries);

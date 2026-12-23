@@ -141,7 +141,11 @@ than `COHORT_LOGS_MIN_SERVER` (2.15, checked by `cohort_logs_supported` in
 `session_log_layout.rs`), and `creation_initializer` then logs one warning per
 process. On a newer server `creation_layout` refuses an agent name that
 `agent_label` can't turn into a stream name, with `cannot create a session for
-agent '<name>': <reason>`.
+agent '<name>': <reason>`. For a legacy session it refuses, with the same
+error, a name that `SessionRef` can't carry. `create_or_read_metadata` also
+refuses to create a record for an explicit session ID that `SessionRef` can't
+carry. Earlier releases could write such records: they still open, but a prompt
+to one fails.
 
 Then the claim checks the storage key's own `SESSION_<hash>` stream
 (`claim_layout`): a cohort request for a key whose stream exists becomes a

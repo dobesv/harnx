@@ -783,7 +783,7 @@ async fn prepare_agent_session(
             .map(str::to_string),
         session.id().to_string(),
     )
-    .expect("session has valid id");
+    .context("cannot run a session whose agent name or ID is not usable")?;
     let attachment_sync = SessionAttachmentSync::prepare(
         jetstream.clone(),
         params.config.clone(),

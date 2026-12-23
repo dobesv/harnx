@@ -333,7 +333,7 @@ async fn fixed_ticket_identity_and_content_cannot_be_replaced_or_sent_to_other_s
         .append_fixed_prompt(&replaced, text())
         .await
         .is_err());
-    assert!(open(server.url(), "other")
+    assert!(open(server.url(), "other-1")
         .await?
         .close_fixed_admission(&ticket)
         .await

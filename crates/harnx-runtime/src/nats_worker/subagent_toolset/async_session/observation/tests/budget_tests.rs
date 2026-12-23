@@ -62,7 +62,7 @@ async fn io_cap_and_cancel_do_not_renew_the_observation_deadline() {
 #[tokio::test(start_paused = true)]
 async fn terminal_proof_and_handle_survive_presentation_timeout_under_same_budget() {
     let handle = PromptHandle {
-        session_id: "child".into(),
+        session_id: "child-1".into(),
         prompt_id: "original".into(),
     };
     let budget = Budget::new(WaitLimit::Seconds(120), BudgetStops::default());
