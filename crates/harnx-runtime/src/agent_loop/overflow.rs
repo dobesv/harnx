@@ -41,7 +41,8 @@ async fn recover(ctx: &AgentLoopContext, input: &mut Input) -> Result<()> {
     ctx.check_generation("overflow-compaction")?;
     wait_for_session_compaction(&ctx.config).await;
     let prepared = PreparedInput::capture(&ctx.config, input)?;
-    compaction::compact_preserving(ctx, Some(prepared.protected_from)).await?;
+    compaction::compact_preserving(ctx, Some(prepared.protected_from), input.agent().model())
+        .await?;
     ctx.check_generation("overflow-compacted")?;
     prepared.rebase(&ctx.config, input)?;
     // The note measured the request that overflowed; sent again it would

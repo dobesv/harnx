@@ -165,6 +165,13 @@ impl LlmCallScope {
                 // the cause chain can carry a provider's response body.
                 self.span
                     .record("otel.status_description", error.to_string());
+                log::warn!(
+                    "LLM call failed: call_id={} purpose={} session_id={} attempts={} error={error}",
+                    self.call_id,
+                    self.purpose.0,
+                    self.session_id.as_deref().unwrap_or_default(),
+                    self.attempts(),
+                );
             }
         }
     }
@@ -254,6 +261,32 @@ mod tests {
                 LlmCallPurpose::TITLE
             )
         );
+    }
+
+    #[test]
+    fn only_a_failed_call_is_logged() {
+        harnx_core::require_nextest();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("harnx.log");
+        harnx_core::logging::init_with(harnx_core::logging::LogSettings {
+            level: log::LevelFilter::Warn,
+            format: harnx_core::logging::LogFormat::Text,
+            filter: "harnx".to_string(),
+            dest: harnx_core::logging::LogDest::File(path.clone()),
+            max_bytes: None,
+        })
+        .expect("logger");
+        let error = anyhow::anyhow!("provider unavailable");
+        let call = || LlmCallScope::new(LlmCallPurpose::TURN, None, None);
+        let failed = call();
+        failed.finish(None, Some(&error), false);
+        call().finish(None, Some(&error), true);
+        call().finish(None, None, false);
+
+        let log = std::fs::read_to_string(path).expect("log file");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains(failed.call_id()), "{log}");
+        assert!(log.contains("provider unavailable"), "{log}");
     }
 
     #[tokio::test]

@@ -52,9 +52,27 @@ The `config.yaml` file contains global behavior and appearance settings.
 
 - **stream**: Whether to use streaming for responses. (`true`/`false`)
 - **keybindings**: Choose between `emacs` or `vi` style.
-- **editor**: Command used to edit input buffers.
+- **editor**: Command used to edit messages and configuration files. See [Choosing an editor](#choosing-an-editor).
 - **wrap**: Text wrapping behavior (`no`, `auto`, or a number).
 - **wrap_code**: Whether to wrap code blocks. (`true`/`false`)
+
+#### Choosing an editor
+
+Harnx uses the first of these that is set:
+
+1. `HARNX_EDITOR`, or `editor` in `config.yaml`
+2. `VISUAL`
+3. `EDITOR`
+
+The value is a command name or path, without arguments. If that command can't be
+found, Harnx reports an error rather than opening a different editor.
+
+When none is set, Harnx runs the first command it finds on `PATH`:
+
+- Linux: `sensible-editor`, `editor`, then `nano`. On Debian and Ubuntu, the
+  first two open the editor picked with `select-editor` or `update-alternatives`.
+- macOS: `nano`
+- Windows: `notepad`
 
 ### Tool Use
 

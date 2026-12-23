@@ -478,10 +478,13 @@ impl From<&crate::tool::ToolResult> for ToolOutput {
 }
 
 /// See [`Session::executing_tool_round`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ExecutingToolRound {
     pub seq: u64,
     pub call_ids: Vec<String>,
+    /// The model that made the calls, which gets the next request first. It
+    /// differs from the session's configured model after a fallback.
+    pub model: Model,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -980,6 +983,15 @@ impl Session {
 
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// The model the turn's next request goes to, for checks a tool makes
+    /// while its round runs: the one that made the round's calls, which can be
+    /// a fallback. Outside a round, the configured model.
+    pub fn answering_model(&self) -> &Model {
+        self.executing_tool_round
+            .as_ref()
+            .map_or(&self.model, |round| &round.model)
     }
 
     pub fn temperature(&self) -> Option<f64> {

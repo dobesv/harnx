@@ -3,167 +3,22 @@
 // Scroll behaviour of the per-file header in the built UI. The API is answered in the browser, so
 // this needs `pnpm build` but no harnx-review server.
 
-import fs from 'node:fs';
-import path from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import type {
-  ComparisonWithReview,
-  FileContent,
-  FileEntry,
-  ReviewTarget,
-  ReviewVersion,
-  Snapshot,
-  ViewedFile,
-  ViewedVersion,
-} from '../../src/types.ts';
-
-const ORIGIN = 'http://localhost:5190';
-const BASE = `${ORIGIN}/review/`;
-const DIST = path.resolve(import.meta.dirname, '../../dist');
-const HEAD_SHA = 'b'.repeat(40);
-const GENERATION = 'd'.repeat(32);
-const LINES_PER_FILE = 200;
-const FILES = ['first.txt', 'second.txt', 'third.txt', 'fourth.txt'];
-
-const CONTENT_TYPES: Record<string, string> = {
-  '.html': 'text/html',
-  '.js': 'text/javascript',
-  '.css': 'text/css',
-};
-
-const repo = { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' };
-const target: ReviewTarget = { kind: 'commit', repo_id: repo.id, head_sha: HEAD_SHA };
-const snapshot: Snapshot = {
-  repo,
-  source: 'github',
-  base_sha: 'a'.repeat(40),
-  head_sha: HEAD_SHA,
-  merge_base_sha: 'c'.repeat(40),
-  worktree: null,
-};
-const files: FileEntry[] = FILES.map((name, index) => ({
-  status: 'A',
-  old_path: null,
-  new_path: name,
-  old_id: null,
-  new_id: String(index + 1).repeat(40),
-  old_mode: null,
-  new_mode: '100644',
-  additions: LINES_PER_FILE,
-  deletions: 0,
-  binary: false,
-  large: false,
-}));
-const review: ReviewVersion = {
-  revision: 1,
-  review: {
-    repository: repo,
-    target,
-    generation: GENERATION,
-    url: `${BASE}owner/repo/compare/main...feature`,
-    comments: [],
-    reviewers: {},
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
-  },
-};
-const comparison: ComparisonWithReview = {
+import {
+  answerNextViewedWrite,
+  box,
+  card,
+  fileEntries,
+  openMockReview,
   snapshot,
-  target,
-  files,
-  url: review.review.url,
-  branches: { base: 'main', head: 'feature', remote_head_matches_pin: true },
-  pr: { pull_request: null, open_url: null, unavailable: false },
-  review,
-};
+  type MockFile,
+} from './mockReview.ts';
 
-/** Answers the next viewed-state write instead of saving it, given the stored state. */
-type ViewedWriteAnswer = (stored: ViewedVersion) => { status: number; json: unknown };
-let nextViewedWrite: ViewedWriteAnswer | null = null;
-
-async function openReview(page: Page): Promise<void> {
-  nextViewedWrite = null;
-  const viewed: ViewedVersion = {
-    revision: 0,
-    viewed: { generation: GENERATION, github_user_id: 7, files: {} },
-  };
-
-  await page.route(`${ORIGIN}/**`, async (route) => {
-    const request = route.request();
-    const { pathname } = new URL(request.url());
-    const relative = pathname.replace(/^\/review\//, '');
-
-    if (!relative.startsWith('api/')) {
-      const asset = relative.startsWith('assets/') ? relative : 'index.html';
-      let body = fs.readFileSync(path.join(DIST, asset), 'utf8');
-      if (asset === 'index.html') {
-        body = body.replace('<head>', '<head><base href="/review/">');
-      }
-      return route.fulfill({ contentType: CONTENT_TYPES[path.extname(asset)], body });
-    }
-    if (relative === 'api/config') {
-      return route.fulfill({
-        json: { public_base: BASE, api_base: `${BASE}api/`, auth_required: false },
-      });
-    }
-    if (relative === 'api/auth/session') {
-      return route.fulfill({
-        json: {
-          actor: { github_user_id: 7, login: 'alice' },
-          csrf_token: 'csrf',
-          expires_at: '2099-01-01T00:00:00Z',
-        },
-      });
-    }
-    if (relative.startsWith('api/compare')) {
-      return route.fulfill({ json: comparison });
-    }
-    if (relative === 'api/file') {
-      const wanted = (request.postDataJSON() as { file: FileEntry }).file;
-      const text = Array.from(
-        { length: LINES_PER_FILE },
-        (_, index) => `${wanted.new_path} line ${index + 1}\n`,
-      ).join('');
-      const content: FileContent = {
-        file: wanted,
-        old_content: null,
-        new_content: text,
-        patch: null,
-        placeholder: null,
-      };
-      return route.fulfill({ json: content });
-    }
-    if (relative.endsWith('/viewed')) {
-      if (request.method() === 'PUT') {
-        if (nextViewedWrite) {
-          const answer = nextViewedWrite(viewed);
-          nextViewedWrite = null;
-          return route.fulfill(answer);
-        }
-        const { file } = request.postDataJSON() as { file: ViewedFile };
-        viewed.revision += 1;
-        viewed.viewed.files[file.path] = file;
-      }
-      return route.fulfill({ json: viewed });
-    }
-    if (relative.endsWith('/events')) {
-      return route.fulfill({ contentType: 'text/event-stream', body: 'retry: 3600000\n\n' });
-    }
-    return route.fulfill({ json: review });
-  });
-
-  await page.goto(`${BASE}owner/repo/compare/main...feature`);
-}
-
-function card(page: Page, name: string): Locator {
-  return page.locator(`section.rv-file-card[data-file-path="${name}"]`);
-}
-
-async function box(locator: Locator) {
-  const result = await locator.boundingBox();
-  if (!result) throw new Error('element is not rendered');
-  return result;
-}
+const FILES: MockFile[] = ['first.txt', 'second.txt', 'third.txt', 'fourth.txt'].map((name) => ({
+  name,
+  newText: Array.from({ length: 200 }, (_, index) => `${name} line ${index + 1}\n`).join(''),
+}));
+const [firstFile] = fileEntries(FILES);
 
 /** Scrolls until `offset` pixels of the card have passed the bottom of the page header. */
 async function scrollIntoCard(page: Page, name: string, offset: number): Promise<void> {
@@ -199,7 +54,7 @@ async function expectPinned(page: Page, name: string): Promise<void> {
 }
 
 test.beforeEach(async ({ page }) => {
-  await openReview(page);
+  await openMockReview(page, FILES);
 });
 
 test('the header of the file being read stays below the page header until the next file replaces it', async ({
@@ -248,10 +103,10 @@ test('a collapse refused during a rate-limit cooldown does not move the reader l
   page,
 }) => {
   await scrollIntoCard(page, 'second.txt', 500);
-  nextViewedWrite = () => ({
+  answerNextViewedWrite(() => ({
     status: 429,
     json: { error: 'github_rate_limited', message: 'slow down', retry_after_seconds: 3 },
-  });
+  }));
   await card(page, 'second.txt').getByLabel('Viewed').click();
   await expect(card(page, 'first.txt').getByLabel('Viewed')).toBeDisabled();
 
@@ -263,19 +118,19 @@ test('a collapse refused during a rate-limit cooldown does not move the reader l
   // Another device collapses first.txt; this page learns of it from a conflicting write.
   await scrollIntoCard(page, 'third.txt', 1500);
   await expect(card(page, 'third.txt').getByLabel('Viewed')).toBeEnabled({ timeout: 10_000 });
-  nextViewedWrite = (stored) => {
+  answerNextViewedWrite((stored) => {
     stored.revision += 1;
     stored.viewed.files['first.txt'] = {
       base_sha: snapshot.base_sha,
       merge_base_sha: snapshot.merge_base_sha,
       path: 'first.txt',
-      old_id: files[0].old_id,
-      new_id: files[0].new_id,
+      old_id: firstFile.old_id,
+      new_id: firstFile.new_id,
       viewed: false,
       collapsed: true,
     };
     return { status: 409, json: { error: 'review_conflict', message: 'changed elsewhere' } };
-  };
+  });
   await card(page, 'third.txt').getByLabel('Viewed').click();
   await expect(card(page, 'first.txt')).toHaveClass(/is-collapsed/);
   await expect(card(page, 'first.txt')).not.toBeInViewport();

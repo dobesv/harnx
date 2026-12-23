@@ -39,7 +39,9 @@ prompt. The body's **last supported message** selects the mode:
 
   The request body may include `timeout_secs` to limit run duration. Positive
   values can only shorten the target agent's configured run limits; they cannot
-  extend beyond the policy. Omitted, null, zero, or negative values inherit the
+  extend beyond the policy. The worker checks the value against the agent's
+  limit, so this also holds for agents whose files this server doesn't have.
+  Omitted, null, zero, or negative values inherit the
   agent/global timeout policy. A deadline stop ends the stream with `RUN_ERROR`;
   manual cancellation still ends with `RUN_FINISHED`.
 - **Promptless join** (no non-empty trailing user message): hydrates with a

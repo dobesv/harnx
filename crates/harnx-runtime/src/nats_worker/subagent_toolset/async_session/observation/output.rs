@@ -82,7 +82,13 @@ impl Frame {
         );
     }
 
+    /// Take the state of the snapshot's last pass. A pass that was cut short
+    /// proves nothing about the live state, so what the last complete pass
+    /// reported stands; `stopped` still drops it when the broker failed.
     pub(super) fn update(&mut self, snapshot: &Snapshot) {
+        if !snapshot.complete && snapshot.evidence_error().is_none() {
+            return;
+        }
         self.result.status = snapshot.status();
         self.result.terminal = snapshot.terminal.is_some();
         self.complete = snapshot.complete && self.result.status != SessionPromptStatus::Unknown;

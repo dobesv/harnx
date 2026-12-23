@@ -20,6 +20,10 @@ Credential-tool exclusions are name-based and happen before flattening tool argu
 
 No general secret guarantee: unstructured echoes and non-excluded tool output remain ordinary content. Preserve issued arguments for `call_next` dispatches, never injected effective arguments. Keep excluded tools' images out of chat as well as their arguments/results.
 
+## Spans and the log
+
+With no subscriber installed, `tracing` (its `log` feature is enabled by a dependency) writes a log line for every span and every `span.record(...)`, and `HarnxLogger` can't tell those from events. When export is off and the log level is `info`, `init_telemetry` therefore installs `log_events` (`crates/harnx-telemetry/src/log_events.rs`), which forwards events to the log and leaves spans disabled. A failure recorded only as a span field is invisible in the log, so log it too, with `log::` rather than `tracing::`: a `tracing` event inside a span is also exported as a span event.
+
 ## Span declaration, child env forwarding, and batch sizing
 
 - **Declare every field up front as `tracing::field::Empty`:** `tracing` silently drops `span.record(...)` calls for undeclared fields. Keep `RequestSpan::open_span` (`crates/harnx-engine/src/request_span.rs`), `LlmCallScope::new_with_experiment` (`crates/harnx-engine/src/llm_call.rs`), `agent_turn_span` (`crates/harnx-runtime/src/agent_loop.rs`), and `call_tool_with_tracing` (`crates/harnx-engine/src/tool.rs`) aligned with `trace_capture::attr`, its `harnx.<attr>.{bytes,truncated,omitted}` companions, and `harnx.experiment.{label,arm,applied}` (`open_llm_call` in `crates/harnx-runtime/src/client/retry.rs` reads session experiment telemetry even for helper calls without changing `input.agent().name()`). Record integer counters (`bytes`, `omitted`, attempts) as `i64` (`tracing-opentelemetry` exports `u32`/`u64` as strings).

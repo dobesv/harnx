@@ -812,6 +812,8 @@ async fn call_tool_with_tracing(
         .await;
     if output.is_err() {
         span.record("otel.status_code", "ERROR");
+        // The model sees the error and carries on, so this is not a warning.
+        log::info!("tool call failed: tool={tool_name}");
     }
     LeafDispatch { output, trace }
 }

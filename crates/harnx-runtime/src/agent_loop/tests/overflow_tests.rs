@@ -377,7 +377,7 @@ async fn overflow_recovery_rejects_compaction_already_in_progress() {
     let original = texts(&config.read().session.as_ref().unwrap().messages);
     let ctx = context(config.clone());
 
-    let error = super::super::compaction::compact_preserving(&ctx, Some(0))
+    let error = super::super::compaction::compact_preserving(&ctx, Some(0), &Default::default())
         .await
         .unwrap_err();
 

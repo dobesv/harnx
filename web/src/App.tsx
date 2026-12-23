@@ -401,7 +401,7 @@ export const MyComposer = ({
   switchSessionHref: string;
   onPromptQueued?: (prompt: PendingPrompt) => void;
 }) => {
-  const { setErrorText } = useContext(PendingContext);
+  const { setErrorText, clearNotices } = useContext(PendingContext);
   const { phase } = useContext(CancellationContext);
   const interrupting = phase === 'requesting';
   const composerRuntime = useAui().composer;
@@ -461,6 +461,7 @@ export const MyComposer = ({
     const state = composerRuntime.getState();
     const text = state.text.trim();
     if (!text && state.attachments.length === 0) return;
+    clearNotices?.();
 
     if (isFreshSession) {
       // Fresh session: streaming POST via runAgent (composerRuntime.send).
@@ -658,6 +659,19 @@ export const StatusBar = () => {
           {usage && <UsageIndicator usage={usage} />}
         </div>
       )}
+    </div>
+  );
+};
+
+export const NoticeList = () => {
+  const { notices } = useContext(PendingContext);
+  return (
+    <div role="log" aria-label="Notices" className="aui-notices">
+      {notices?.map(({ level, message }) => (
+        <div key={`${level}:${message}`} className={level === 'error' ? 'aui-error' : 'aui-warning'}>
+          {message}
+        </div>
+      ))}
     </div>
   );
 };
@@ -1275,6 +1289,7 @@ const MyThread = ({
         <div className="aui-thread-bottom">
           <StatusBar />
           <BatchInterruptUI agentName={agentName} sessionId={sessionId} />
+          <NoticeList />
           <SendErrorIndicator />
           <div className="aui-composer-container">
             <MyComposer

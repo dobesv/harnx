@@ -231,7 +231,8 @@ tool_servers:
 
 - **Matching**: Use `if .name == "..." then ... end` for exact matching, or `if (.name | test("...")) then ... end` for pattern matching. The `else .` (pass through unchanged) is implicit when omitted.
 - **Context**: Patches match against the **bare name** (filename stem), not the qualified package form. This applies to agents, clients, and tool servers.
-- **Chaining**: Filters are applied in sequence. If a filter fails, it is skipped with a warning.
+- **Chaining**: Filters are applied in sequence, each on the previous one's output.
+- **Failures**: A filter that fails is not skipped. A failed `tool_servers` filter stops Harnx at startup, and a failed `agents` filter stops that agent from loading. A failed `clients` filter drops the client, and only the log and `harnx validate` report it. Run `harnx validate` after editing a patch file to check all three (see [Validating configuration](configuration/validation.md)).
 
 ## manifest.yaml schema
 

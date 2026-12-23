@@ -505,6 +505,7 @@ pub(crate) fn invocation_terminal_seq(
 pub struct NatsSession {
     admission_authority: Option<crate::nats_session_metadata::AdmissionAuthority>,
     admission_timeout: Option<u64>,
+    admission_timeout_shorten_only: bool,
     admission_token_budget: Option<u64>,
     steering_admission: bool,
     // Set only on the private clone used by serve's observed admission API.
@@ -868,6 +869,7 @@ impl NatsSession {
                 parent_cancel: None,
                 admission_authority: None,
                 admission_timeout: None,
+                admission_timeout_shorten_only: false,
                 admission_token_budget: None,
                 steering_admission: false,
                 observer_admission: None,
@@ -1065,8 +1067,7 @@ impl NatsSession {
             },
         );
         self.invocation_id = Some(invocation_id);
-        self.admission_timeout = timeout_secs;
-        self
+        self.with_admission_timeout(timeout_secs)
     }
 
     /// Detach inherited work from parent interruption without changing its limits.
@@ -1096,9 +1097,37 @@ impl NatsSession {
         self
     }
 
+    /// Replaces the target agent's run limit for this admission, longer or shorter.
     pub fn with_admission_timeout(mut self, timeout_secs: Option<u64>) -> Self {
         self.admission_timeout = timeout_secs;
+        self.admission_timeout_shorten_only = false;
         self
+    }
+
+    /// Like [`Self::with_admission_timeout`], for a caller that may only shorten
+    /// the target agent's run limit. The worker compares the two, so this holds
+    /// even when the caller's process has no configuration for the agent.
+    pub fn with_shorten_only_admission_timeout(mut self, timeout_secs: Option<u64>) -> Self {
+        self.admission_timeout = timeout_secs;
+        self.admission_timeout_shorten_only = true;
+        self
+    }
+
+    /// Every admission path builds its intent here so none drops a limit setting.
+    fn admission_intent(
+        &self,
+        authority: &crate::nats_session_metadata::AdmissionAuthority,
+        invocation_id: String,
+    ) -> crate::nats_session_metadata::InvocationAdmission {
+        let mut intent = crate::nats_session_metadata::InvocationAdmission::new(
+            authority,
+            invocation_id,
+            self.admission_timeout,
+            self.admission_token_budget,
+        );
+        intent.timeout_shorten_only =
+            self.admission_timeout_shorten_only && self.admission_timeout.is_some();
+        intent
     }
 
     /// Caller-supplied message ids must not use the reserved runtime-note and
@@ -1120,7 +1149,6 @@ impl NatsSession {
         steering: bool,
         content: Option<&MessageContent>,
     ) -> Result<String> {
-        use crate::nats_session_metadata::InvocationAdmission;
         // Reserved structured ids (runtime notes, timing notices) mark
         // non-executable rows in the session log. A prompt admitted under one
         // would be silently skipped by every executable-prompt check, so
@@ -1158,12 +1186,7 @@ impl NatsSession {
                 return Ok(invocation);
             }
         }
-        let mut intent = InvocationAdmission::new(
-            authority,
-            user_msg_id.to_owned(),
-            self.admission_timeout,
-            self.admission_token_budget,
-        );
+        let mut intent = self.admission_intent(authority, user_msg_id.to_owned());
         intent.parent_storage_key = self.parent_session_id.clone();
         intent.prompt_content = content.cloned();
         let saved = self

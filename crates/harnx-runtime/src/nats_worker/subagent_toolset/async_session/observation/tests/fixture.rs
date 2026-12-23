@@ -19,6 +19,11 @@ fn unique_parent() -> String {
     format!("trusted-parent-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+/// The budget of a wait that is meant to expire. It always runs to the end, so
+/// it is short, but the first observation has to fit in it on a machine where
+/// broker reads take many times their idle cost.
+pub(super) const EXPIRING_WAIT_SECS: u64 = 5;
+
 /// Progress cadence overrides for `Fixture::configured_cadence`: the
 /// heartbeat and poll the watcher's reporter uses, and the watcher's
 /// per-pass durable-scan bound. `None` keeps the fixture's fast default.
@@ -191,6 +196,20 @@ impl Fixture {
             self.wait_context(),
         )
         .await?)
+    }
+
+    /// One complete observation, repair included, however long the broker
+    /// takes: a message is already waiting for the caller, so the wait stops
+    /// where it would first sleep. For tests about what a wait reports
+    /// rather than when it expires.
+    pub(super) async fn observe_once(
+        &self,
+        options: Value,
+        context: ToolInvocationContext,
+    ) -> Result<Value> {
+        context.new_message.cancel();
+        let args = self.wait_args(options);
+        Ok(wait(&self.toolset, args, CancellationToken::new(), context).await?)
     }
 
     /// Status of the prompt through `session_load`, the no-wait path: it

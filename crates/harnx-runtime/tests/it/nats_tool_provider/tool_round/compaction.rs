@@ -408,7 +408,7 @@ async fn agent_compaction_logs_results_then_compress_then_the_kept_round() -> Re
     let live = harness.config.read().session.clone().unwrap();
     // The round record only lives while its round executes, so a finished
     // round's call can't pass the compact tool's live-round check later.
-    assert_eq!(live.executing_tool_round, None);
+    assert!(live.executing_tool_round.is_none());
     assert_eq!(shape(&replayed.messages), shape(&live.messages));
     assert!(shape(&replayed.messages)
         .iter()

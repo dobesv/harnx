@@ -74,7 +74,7 @@ Harnx emits six main span types across an execution trace. The agent-turn, provi
 - `tool_exec` (Kind: `SERVER`): Server-side span emitted by a tool server during tool execution. Kept as `tool_exec` because renaming it to `execute_tool` would double-count tool executions in GenAI trace analyzers alongside the agent-side `execute_tool {tool}` client span.
 - `agent_activation` (Kind: `CONSUMER`): Worker-side span when a sub-agent turn is picked up over NATS. Kept as `agent_activation` because there is no GenAI semantic-convention equivalent.
 
-> **Migration note (exported span names):** Earlier releases exported spans as `agent_turn`, `llm_request`, and `tool_call`. They are now exported as `invoke_agent {agent}`, `chat {model}`, and `execute_tool {tool}` (bare operation name when the agent, model, or tool is empty). Update existing trace queries and dashboards to match. Inside `harnx` itself, the underlying Rust `tracing` span names (`agent_turn`, `llm_request`, `tool_call`) remain unchanged so `RUST_LOG` filters and `harnx.log` output keep working.
+> **Migration note (exported span names):** Earlier releases exported spans as `agent_turn`, `llm_request`, and `tool_call`. They are now exported as `invoke_agent {agent}`, `chat {model}`, and `execute_tool {tool}` (bare operation name when the agent, model, or tool is empty). Update existing trace queries and dashboards to match. Inside `harnx` itself, the underlying Rust `tracing` span names (`agent_turn`, `llm_request`, `tool_call`) remain unchanged so `RUST_LOG` filters keep working and span lines in a `debug` log keep their names.
 
 ### Model call attributes
 

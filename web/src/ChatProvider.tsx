@@ -27,6 +27,7 @@ import {
   type MessageAttachmentMeta,
   type CompactionOutcome,
   type PendingInteraction,
+  type SessionNotice,
 } from './harnxCustomEvents';
 import {
   decorateSnapshotMessagesWithDisplay,
@@ -209,6 +210,7 @@ export interface HarnxHttpAgentOptions {
   onHistoryToolCoalesce?: (keys: Map<string, string>, resultIds: Set<string>) => void;
   onRunTerminal?: () => void;
   onTurnInterrupted?: () => void;
+  onNotice?: (notice: SessionNotice) => void;
   isForeground?: boolean;
 }
 
@@ -240,6 +242,16 @@ function isTransportFailure(error: unknown, message: string): boolean {
   if (error instanceof TypeError) return true;
   if (error instanceof Error && TRANSPORT_ERROR_PATTERN.test(error.message)) return true;
   return TRANSPORT_ERROR_PATTERN.test(message);
+}
+
+const MAX_NOTICES = 5;
+
+// A hook that keeps failing within one turn repeats the same text.
+function withNotice(notices: SessionNotice[], notice: SessionNotice): SessionNotice[] {
+  if (notices.some((n) => n.level === notice.level && n.message === notice.message)) {
+    return notices;
+  }
+  return [...notices, notice].slice(-MAX_NOTICES);
 }
 
 const SNAPSHOT_REASONING_FLUSH_MS = 50;
@@ -301,6 +313,7 @@ export class HarnxHttpAgent extends HttpAgent {
   private snapshotResultIds = new Set<string>();
   private readonly onRunTerminalCb?: () => void;
   private readonly onTurnInterruptedCb?: () => void;
+  private readonly onNotice?: (notice: SessionNotice) => void;
   private readonly isForeground: boolean;
   private handoffBoundarySeq?: number;
   private explicitTransactionCount = 0;
@@ -345,6 +358,7 @@ export class HarnxHttpAgent extends HttpAgent {
     this.onHistoryToolCoalesceCb = options.onHistoryToolCoalesce;
     this.onRunTerminalCb = options.onRunTerminal;
     this.onTurnInterruptedCb = options.onTurnInterrupted;
+    this.onNotice = options.onNotice;
     this.isForeground = options.isForeground !== false;
   }
 
@@ -422,6 +436,7 @@ export class HarnxHttpAgent extends HttpAgent {
         this.onTurnInterruptedCb?.();
         this.onRunTerminalCb?.();
       },
+      onNotice: this.onNotice,
       isForeground: this.isForeground,
     });
   }
@@ -1632,6 +1647,8 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
   });
   const [statusText, setStatusText] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [notices, setNotices] = useState<SessionNotice[]>([]);
+  const clearNotices = useCallback(() => setNotices([]), []);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageData | null>(null);
   const [toolSummaries, setToolSummaries] = useState<Map<string, string>>(new Map());
@@ -1763,6 +1780,10 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
         if (!isCurrentAgent()) return;
         setErrorText(message);
       },
+      onNotice: (notice) => {
+        if (!isCurrentAgent()) return;
+        setNotices((prev) => withNotice(prev, notice));
+      },
       onUsage: (newUsage) => {
         if (!isCurrentAgent()) return;
         setUsage(newUsage);
@@ -1878,6 +1899,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
   useEffect(() => {
     setStatusText(null);
     setErrorText(null);
+    clearNotices();
     setStatusMessage(null);
     setCompactionMetadata(null);
     setCompactionPhase({ phase: 'idle' });
@@ -1889,7 +1911,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     clearPendingInteraction();
     setHasHistoryReasoning(false);
     setCoalesceKeys(EMPTY_TOOL_COALESCE_KEYS);
-  }, [agentName, sessionId, clearHydratedApprovals, clearPendingInteraction]);
+  }, [agentName, sessionId, clearHydratedApprovals, clearPendingInteraction, clearNotices]);
 
   const subAgentContext = useMemo(() => ({
     notes: subAgentState.notes,
@@ -1939,11 +1961,11 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
 
   const pendingContextValue = useMemo(() => ({
     statusText, setStatusText, errorText, setErrorText,
-    statusMessage, setStatusMessage,
+    notices, clearNotices, statusMessage, setStatusMessage,
     hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
     pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch
   }), [
-    statusText, errorText, statusMessage,
+    statusText, errorText, notices, clearNotices, statusMessage,
     hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
     pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch,
   ]);

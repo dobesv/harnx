@@ -2,6 +2,8 @@
 //!
 //! Validates end-to-end persistence of a full turn via NatsSessionLog.
 
+#[path = "nats_worker/activation_consumer_recovery.rs"]
+mod activation_consumer_recovery;
 #[path = "nats_worker/activation_error_disposition.rs"]
 mod activation_error_disposition;
 #[path = "nats_worker/activation_failure_budget.rs"]

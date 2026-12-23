@@ -12,7 +12,7 @@ Harnx can load environment variables from a `.env` file located in the data dire
 - **HARNX_TOP_P**: The top_p setting for the model.
 - **HARNX_STREAM**: Whether to stream the output (boolean).
 - **HARNX_SAVE**: Whether to save the conversation history (boolean).
-- **HARNX_EDITOR**: The editor to use for editing messages or configuration.
+- **HARNX_EDITOR**: The editor to use for editing messages or configuration. Overrides `editor` in `config.yaml`. See [how the editor is chosen](configuration/layout.md#choosing-an-editor).
 - **HARNX_WRAP**: Whether to wrap the output text (boolean).
 - **HARNX_WRAP_CODE**: Whether to wrap code blocks (boolean).
 - **HARNX_SAVE_SESSION**: Whether to save the session (boolean).
@@ -86,6 +86,10 @@ starts.
 
 - **HARNX_LOG_LEVEL**: `off`, `error`, `warn`, `info`, `debug`, or `trace`.
   Default `info`. Falls back to a bare level in `RUST_LOG` if unset.
+  Periodic successes such as session lease renewals are logged at `debug`. When
+  trace export is off, `debug` also adds a line for each tracing span
+  (`tool_call`, `llm_request`, `agent_activation`) and each field recorded on it;
+  those lines are still labelled `INFO`.
 - **HARNX_LOG_FORMAT**: `text` (default) or `json`. JSON writes one object per
   line, normally `{"ts","level","pid","target","message"}`.
   `harnx-a2a-server` tracing events use `{"timestamp","level","target","fields"}`
@@ -235,7 +239,7 @@ answering its stdio handshake.
 
 - **HTTPS_PROXY / ALL_PROXY**: Proxy settings for network requests.
 - **NO_COLOR**: Disable colored output.
-- **EDITOR**: The default editor.
+- **VISUAL / EDITOR**: The editor to use when neither `HARNX_EDITOR` nor the `editor` setting is set. `VISUAL` wins over `EDITOR`. See [how the editor is chosen](configuration/layout.md#choosing-an-editor).
 - **XDG_CONFIG_HOME**: The base directory for configuration files on Linux.
 
 ### A2A task events

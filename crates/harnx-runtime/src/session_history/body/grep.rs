@@ -4,12 +4,12 @@
 
 use super::args::GrepQuery;
 use super::page::{
-    end_of_empty_body, fit_largest, fit_largest_with, fitting_prefix, requested_last, Found, Shown,
+    end_of_empty_body, fit_largest_with, fitting_prefix, requested_last, Found, Shown,
 };
 use super::text::BodyText;
 use super::too_small;
 use harnx_core::safety::GREP_MAX_LINE_LENGTH;
-use rows::{clip, render_rows, search, GrepRow, LineKind};
+use rows::{clip, marker_free_widths, render_rows, search, GrepRow, LineKind};
 use serde_json::{json, Value};
 
 mod rows;
@@ -104,7 +104,9 @@ impl Found<'_> {
             context_truncated: first_match > 0
                 || trailing(search, first_match, search.rows.len()) > 0,
         };
-        fit_largest(GREP_MAX_LINE_LENGTH, self.budget, |width| {
+        let row = search.rows[first_match];
+        let steps = marker_free_widths(search.text.line(row.n), row);
+        fit_largest_with(GREP_MAX_LINE_LENGTH, &steps, self.budget, |width| {
             self.assemble(search.text, self.grep_page(search, narrow(width)))
         })
         .map(|(width, _)| narrow(width))

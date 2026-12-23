@@ -27,7 +27,7 @@ async fn child_session_wait_returns_blocked_when_interaction_pending() -> Result
 
     // Unready before SuspensionReady -> still pending
     let pending = f
-        .poll(json!({"seconds": 1, "include_partial": false}))
+        .observe_once(json!({"include_partial": false}), f.wait_context())
         .await?;
     assert_eq!(pending["status"], "pending");
 
@@ -40,7 +40,7 @@ async fn child_session_wait_returns_blocked_when_interaction_pending() -> Result
     .await?;
 
     let blocked = f
-        .poll(json!({"seconds": 1, "include_partial": false}))
+        .observe_once(json!({"include_partial": false}), f.wait_context())
         .await?;
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(blocked["terminal"], false);
@@ -61,7 +61,7 @@ async fn child_session_wait_returns_blocked_when_interaction_pending() -> Result
     f.append(end(prompt.prompt.user_msg_seq())).await?;
 
     let completed = f
-        .poll(json!({"seconds": 1, "include_partial": false}))
+        .observe_once(json!({"include_partial": false}), f.wait_context())
         .await?;
     assert_eq!(completed["status"], "completed");
     assert_eq!(completed["terminal"], true);

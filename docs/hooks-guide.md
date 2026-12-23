@@ -30,6 +30,7 @@ Existing section links are kept here; each link opens the topic page.
   - <a id="helper-tool-server-startup-on-workers"></a>[Helper tool server startup on workers](hooks/lifecycle.md#helper-tool-server-startup-on-workers)
   - <a id="downgrades-and-rollback"></a>[Downgrades and rollback](hooks/lifecycle.md#downgrades-and-rollback)
 - <a id="composition"></a>[Composition](hooks/lifecycle.md#composition)
+- <a id="when-a-hook-fails"></a>[When a hook fails](hooks/lifecycle.md#when-a-hook-fails)
 - <a id="where-added-context-goes"></a>[Where added context goes](hooks/lifecycle.md#where-added-context-goes)
 - <a id="legacy-process-hooks"></a>[Legacy process hooks](hooks/lifecycle.md#legacy-process-hooks)
 - <a id="auth-proxy-harnx-proxy-auth-and-middleware-migration"></a>[Auth proxy (`harnx-proxy-auth`) and middleware migration](hooks/auth-and-credentials.md#auth-proxy-harnx-proxy-auth-and-middleware-migration)

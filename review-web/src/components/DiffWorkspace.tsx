@@ -29,6 +29,7 @@ import {
   buildFileDiffMetadata,
   isQuoteInVisibleHunks,
 } from '../lib/diffModel.ts';
+import { DiffScroller } from '../lib/diffScroller.ts';
 import { FILE_PREFETCH_ROOT_MARGIN } from '../lib/fileScheduler.ts';
 import {
   classifyComment,
@@ -72,6 +73,7 @@ interface DiffWorkspaceProps {
   pendingViewed?: Record<string, { viewed: boolean; collapsed: boolean }>;
   viewedBusyKeys: Record<string, boolean>;
   diffStyle: 'split' | 'unified';
+  wrapLines?: boolean;
   activeFileKey: string | null;
   onToggleViewed: (file: FileEntry, viewed: boolean, collapsed: boolean) => Promise<void>;
   onToggleCollapse: (file: FileEntry, viewed: boolean, collapsed: boolean) => Promise<void>;
@@ -161,6 +163,7 @@ function DiffWorkspaceInner({
   pendingViewed = {},
   viewedBusyKeys,
   diffStyle,
+  wrapLines = false,
   activeFileKey,
   onToggleViewed,
   onToggleCollapse,
@@ -364,6 +367,7 @@ function DiffWorkspaceInner({
               }
             }}
             diffStyle={diffStyle}
+            wrapLines={wrapLines}
             review={review}
             actor={actor}
             publicBase={publicBase}
@@ -491,6 +495,7 @@ interface FileDiffCardProps {
   onToggleViewed: (viewed: boolean) => void;
   onToggleCollapse: () => void;
   diffStyle: 'split' | 'unified';
+  wrapLines?: boolean;
   review: ReviewDoc | null;
   actor: BrowserActor | null;
   publicBase: string;
@@ -554,6 +559,7 @@ function FileDiffCard({
   onToggleViewed,
   onToggleCollapse,
   diffStyle,
+  wrapLines = false,
   review,
   actor,
   publicBase,
@@ -596,6 +602,7 @@ function FileDiffCard({
   rateLimitActive = false,
 }: FileDiffCardProps) {
   const [lineSelectionError, setLineSelectionError] = useState<string | null>(null);
+  const [scroller] = useState(() => new DiffScroller());
   const cardNodeRef = useRef<HTMLElement | null>(null);
   const headerNodeRef = useRef<HTMLElement | null>(null);
   const cardRef = useCallback(
@@ -946,6 +953,8 @@ function FileDiffCard({
                 selectedLines={selectedLinesProp}
                 options={{
                   diffStyle,
+                  overflow: wrapLines ? 'wrap' : 'scroll',
+                  onPostRender: scroller.onPostRender,
                   hunkSeparators: 'line-info',
                   disableFileHeader: true,
                   theme: { dark: 'github-dark', light: 'github-light' },
@@ -995,6 +1004,19 @@ function FileDiffCard({
                   );
                 }}
               />
+            </div>
+          )}
+
+          {fileDiff && (
+            <div
+              ref={scroller.setBar}
+              className="rv-diff-scrollbar"
+              role="group"
+              aria-label={`Scroll ${path} horizontally`}
+              tabIndex={0}
+              hidden
+            >
+              <div className="rv-diff-scrollbar-range" />
             </div>
           )}
         </div>

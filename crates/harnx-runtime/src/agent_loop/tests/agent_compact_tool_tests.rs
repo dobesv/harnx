@@ -621,3 +621,102 @@ async fn context_size_note_is_sent_last_after_the_timing_note() {
         .count();
     assert_eq!(logged_notes, 1, "one note per multiple");
 }
+
+fn model_with_limit(name: &str, limit: usize) -> harnx_core::model::Model {
+    let mut model = harnx_core::model::Model::new("test", name);
+    model.data_mut().max_input_tokens = Some(limit);
+    model
+}
+
+/// Runs the real retry chain for each model call. `test:primary` always
+/// fails; `test:fallback`, with a 30,000-token window, calls the compact tool
+/// on its first answer and finishes on its second.
+fn fallback_answers(answered: Arc<std::sync::Mutex<Vec<String>>>) -> AgentCallFn {
+    use harnx_engine::retry::{call_with_retry_and_fallback_custom, TurnContext};
+    let mut client: crate::client::ClientConfig = serde_yaml::from_str(
+        "type: openai-compatible\napi_base: http://127.0.0.1:9\nmodels:\n  - name: fallback\n    max_input_tokens: 30000\n",
+    )
+    .unwrap();
+    client.set_name("test".into());
+    Arc::new(move |input, _, abort| {
+        let answered = answered.clone();
+        let turn = TurnContext {
+            default_model_id: "test:primary".into(),
+            clients: vec![client.clone()],
+            model_cooldowns: Default::default(),
+            warn_fn: Arc::new(|_| {}),
+            event_fn: Arc::new(|_| {}),
+            init_client_fn: Arc::new(|_, model| {
+                Ok(Box::new(MockClient::builder().model(model.clone()).build()))
+            }),
+            select_model_fn: Arc::new(|input, model| input.agent_mut().set_model(model.clone())),
+        };
+        Box::pin(async move {
+            call_with_retry_and_fallback_custom(input, &turn, abort, move |_, client, _| {
+                let answered = answered.clone();
+                Box::pin(async move {
+                    let id = client.model().id();
+                    if id == "test:primary" {
+                        return Err(harnx_core::error::LlmError {
+                            status: 401,
+                            message: "no credentials".into(),
+                            retry_after: None,
+                        }
+                        .into());
+                    }
+                    let mut answered = answered.lock().unwrap();
+                    answered.push(id);
+                    let calls = match answered.len() {
+                        1 => vec![ToolCall::new(
+                            TOOL_NAME.into(),
+                            json!({"notes": NOTES, "mode": null}),
+                            Some("compact-1".into()),
+                            None,
+                        )],
+                        _ => vec![],
+                    };
+                    Ok(("answer".into(), None, calls, Default::default()))
+                })
+            })
+            .await
+        })
+    })
+}
+
+/// About 20K tokens is small for the configured model's window but over half
+/// of the fallback's, and the fallback is what the next request goes to. The
+/// compact call is judged against the fallback and accepted.
+#[tokio::test]
+async fn a_compact_call_is_judged_against_the_fallback_that_answered() {
+    let (config, log) = harness(Setup {
+        notice: None,
+        ..Default::default()
+    });
+    {
+        let mut guard = config.write();
+        let primary = model_with_limit("primary", 1_000_000);
+        guard.session.as_mut().unwrap().set_model(primary.clone());
+        let agent = guard.agent.as_mut().unwrap();
+        agent.set_model(primary);
+        agent.set_model_fallbacks(vec!["test:fallback".into()]);
+    }
+    let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut ctx = context(&config);
+    ctx.call_fn = Some(fallback_answers(answered.clone()));
+
+    let (result, lifecycle) = run_turn(&ctx, PROMPT).await;
+
+    assert!(matches!(result.unwrap(), LoopResult::Completed));
+    assert_eq!(
+        *answered.lock().unwrap(),
+        ["test:fallback", "test:fallback"]
+    );
+    let output = logged_output(&log, "compact-1").to_string();
+    assert!(output.contains(SCHEDULED_TEXT), "{output}");
+    assert_eq!(lifecycle, ["started", "completed"]);
+    assert_eq!(
+        config.read().session.as_ref().unwrap().model().id(),
+        "test:primary",
+        "a fallback doesn't change the configured model"
+    );
+}

@@ -20,13 +20,11 @@ async fn normal_prompt_observes_for_unrelated_caller_with_correct_content_and_st
         }),
         ..Default::default()
     };
-    let pending = wait(
-        &f.toolset,
-        f.wait_args(json!({"seconds": 1})),
-        CancellationToken::new(),
-        context.clone(),
-    )
-    .await?;
+    let observer = ToolInvocationContext {
+        new_message: CancellationToken::new(),
+        ..context.clone()
+    };
+    let pending = f.observe_once(json!({}), observer).await?;
     assert_eq!(pending["status"], "pending");
     assert_eq!(pending["terminal"], false);
     assert!(pending.get("response").is_none(), "{pending}");
@@ -35,7 +33,7 @@ async fn normal_prompt_observes_for_unrelated_caller_with_correct_content_and_st
     f.append(end(dispatched.prompt.user_msg_seq())).await?;
     let completed = wait(
         &f.toolset,
-        f.wait_args(json!({"seconds": 1})),
+        f.wait_args(json!({"seconds": 30})),
         CancellationToken::new(),
         context,
     )
@@ -50,9 +48,9 @@ async fn normal_prompt_observes_for_unrelated_caller_with_correct_content_and_st
 async fn live_polls_have_changing_observation_metadata() -> Result<()> {
     let f = Fixture::new().await?;
     f.dispatch().await?;
-    let first = f.poll(json!({"seconds": 1})).await?;
+    let first = f.poll(json!({"seconds": EXPIRING_WAIT_SECS})).await?;
     tokio::time::sleep(Duration::from_millis(2)).await;
-    let second = f.poll(json!({"seconds": 1})).await?;
+    let second = f.poll(json!({"seconds": EXPIRING_WAIT_SECS})).await?;
     assert_pending(&first, true);
     assert_eq!(first["observation"]["error"], "soft_wait_expired");
     assert_ne!(
@@ -67,7 +65,7 @@ async fn initial_send_wait_and_later_wait_share_formatter_and_soft_expiry_never_
 ) -> Result<()> {
     let f = Fixture::new().await?;
     let mut args = f.request.args.clone();
-    args["wait"] = json!({"seconds": 1});
+    args["wait"] = json!({"seconds": EXPIRING_WAIT_SECS});
     let first = send(&f.toolset, args, CancellationToken::new(), f.send_context()).await?;
     assert_eq!(first["status"], "pending");
     assert_eq!(first["wait_expired"], true);
@@ -78,7 +76,7 @@ async fn initial_send_wait_and_later_wait_share_formatter_and_soft_expiry_never_
         .await?
         .iter()
         .any(|(_, e)| matches!(e, SessionLogEntry::Cancel { .. })));
-    let later = f.poll(json!({"seconds": 1})).await?;
+    let later = f.poll(json!({"seconds": EXPIRING_WAIT_SECS})).await?;
     assert_pending(&later, true);
     f.append(message(
         "done",
@@ -87,9 +85,9 @@ async fn initial_send_wait_and_later_wait_share_formatter_and_soft_expiry_never_
     ))
     .await?;
     f.append(end(1)).await?;
-    let completed = f.poll(json!({"seconds": 1})).await?;
+    let completed = f.poll(json!({"seconds": 30})).await?;
     let mut replay = f.request.args.clone();
-    replay["wait"] = json!({"seconds": 1});
+    replay["wait"] = json!({"seconds": 30});
     let initial_replay = send(
         &f.toolset,
         replay,
@@ -151,7 +149,7 @@ async fn missing_or_inconsistent_context_wrong_agent_session_token_and_missing_b
     ] {
         assert!(wait(
             &f.toolset,
-            f.wait_args(json!({"seconds": 1})),
+            f.wait_args(json!({"seconds": 30})),
             CancellationToken::new(),
             context
         )
@@ -167,7 +165,7 @@ async fn missing_or_inconsistent_context_wrong_agent_session_token_and_missing_b
         // scope still fails closed.
         ("__harnx_parent_session_id", "untrusted-parent"),
     ] {
-        let mut args = f.wait_args(json!({"seconds": 1}));
+        let mut args = f.wait_args(json!({"seconds": 30}));
         args[key] = json!(value);
         assert!(
             wait(&f.toolset, args, CancellationToken::new(), f.wait_context())
@@ -187,7 +185,7 @@ async fn missing_or_inconsistent_context_wrong_agent_session_token_and_missing_b
     );
     assert!(wait(
         &wrong_agent,
-        f.wait_args(json!({"seconds": 1})),
+        f.wait_args(json!({"seconds": 30})),
         CancellationToken::new(),
         f.wait_context()
     )
@@ -282,7 +280,7 @@ async fn new_message_ends_session_wait_with_its_pending_result() -> Result<()> {
     assert_eq!(result["stopped_by"], "new_message");
     assert!(result["elapsed_ms"].as_u64().unwrap() < 20_000, "{result}");
     // An ordinary expiry names no stop, and the child kept running.
-    let expired = f.poll(json!({"seconds": 1})).await?;
+    let expired = f.poll(json!({"seconds": EXPIRING_WAIT_SECS})).await?;
     assert!(expired.get("stopped_by").is_none(), "{expired}");
     assert_pending(&expired, true);
     Ok(())

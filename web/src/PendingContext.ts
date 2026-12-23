@@ -1,5 +1,5 @@
 import { createContext } from 'react';
-import type { PendingInteraction } from './harnxCustomEvents';
+import type { PendingInteraction, SessionNotice } from './harnxCustomEvents';
 
 /** Hydrated HITL pending approval from durable log. */
 export interface HydratedPendingApproval {
@@ -12,6 +12,9 @@ export const PendingContext = createContext<{
   setStatusText: (t: string | null) => void;
   errorText: string | null;
   setErrorText: (t: string | null) => void;
+  /** Notices from the turn started by the latest prompt. */
+  notices?: SessionNotice[];
+  clearNotices?: () => void;
   /** Status message for neutral feedback (e.g., "Nothing to compact"). */
   statusMessage: string | null;
   setStatusMessage: (t: string | null) => void;

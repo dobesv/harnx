@@ -114,6 +114,7 @@ fn config(setup: Setup, entries: &[SessionLogEntry]) -> GlobalConfig {
     )
     .unwrap();
     let mut session = session;
+    let model = session.model().clone();
     // Tool execution records the round it's running; here that's the last
     // round in the log, under a durable sequence unlike any message's
     // `log_seq`, as on a shared stream.
@@ -121,6 +122,7 @@ fn config(setup: Setup, entries: &[SessionLogEntry]) -> GlobalConfig {
         SessionLogEntry::ToolCalls { calls, .. } => Some(harnx_core::session::ExecutingToolRound {
             seq: DURABLE_BASE + *seq as u64,
             call_ids: calls.iter().filter_map(|call| call.id.clone()).collect(),
+            model: model.clone(),
         }),
         _ => None,
     });

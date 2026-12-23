@@ -47,6 +47,7 @@ impl std::error::Error for WorkerShutdownDeadlineExceeded {}
 pub use super::activation::{
     new_remote_session_id, new_worker_id, SessionActivate, SessionActivationRoute,
 };
+use super::activation_recovery::{ActivationReceiver, ReopenPolicy};
 use super::activation_transport::ensure_activation_consumer;
 pub(super) use super::activation_transport::spawn_readiness_publisher;
 pub use super::activation_transport::{
@@ -370,7 +371,7 @@ struct PreparedWorkerDaemon {
     _tool_reservations: tokio_util::task::AbortOnDropHandle<()>,
     _readiness_publisher: tokio_util::task::AbortOnDropHandle<()>,
     runtime: Arc<WorkerRuntime>,
-    consumer: jetstream::consumer::Consumer<pull::Config>,
+    receiver: ActivationReceiver,
 }
 
 fn log_worker_startup(
@@ -440,8 +441,7 @@ async fn prepare_worker_daemon_runtime(
         }
         return Ok(None);
     }
-    let consumer = startup.consumer.clone();
-    let daemon = setup.daemon.clone();
+    let receiver = ActivationReceiver::new(&startup, setup.daemon.clone());
     let runtime = build_worker_runtime(WorkerRuntimeBuild {
         setup,
         startup,
@@ -450,17 +450,15 @@ async fn prepare_worker_daemon_runtime(
         lease_bucket,
         activation_failures,
     });
-    finish_worker_daemon_runtime(runtime, consumer, &daemon, readiness).await
+    finish_worker_daemon_runtime(runtime, receiver, readiness).await
 }
 
 async fn finish_worker_daemon_runtime(
     runtime: Arc<WorkerRuntime>,
-    consumer: async_nats::jetstream::consumer::Consumer<
-        async_nats::jetstream::consumer::pull::Config,
-    >,
-    daemon: &WorkerDaemonConfig,
+    receiver: ActivationReceiver,
     readiness: &Option<harnx_healthz::Readiness>,
 ) -> Result<Option<PreparedWorkerDaemon>> {
+    let daemon = &receiver.daemon;
     let Some(tool_reservations) = await_startup_or_shutdown(
         &runtime.shutdown,
         readiness,
@@ -475,7 +473,7 @@ async fn finish_worker_daemon_runtime(
         spawn_readiness_publisher(runtime.client.clone(), daemon, &runtime.identity)?;
     Ok(Some(PreparedWorkerDaemon {
         runtime,
-        consumer,
+        receiver,
         _tool_reservations: tool_reservations,
         _operator_tools: operator_tools,
         _readiness_publisher: readiness_publisher,
@@ -597,7 +595,7 @@ pub async fn run_worker_daemon_with_shutdown(
     };
     let Some(PreparedWorkerDaemon {
         runtime,
-        consumer,
+        receiver,
         _tool_reservations,
         _readiness_publisher,
         _operator_tools,
@@ -614,16 +612,11 @@ pub async fn run_worker_daemon_with_shutdown(
     let _readiness_shutdown = mark_worker_ready_until_shutdown(&readiness, &shutdown);
     let deadline_on_shutdown = spawn_shutdown_deadline(shutdown.clone(), shutdown_timeout);
     let activation_runtime = Arc::clone(&runtime);
+    let receiver = Arc::new(Mutex::new(receiver));
     reconnect_activation_stream(
         move || {
-            let consumer = consumer.clone();
-            async move {
-                harnx_metrics::time_nats_operation(
-                    "consumer_fetch",
-                    consumer.stream().max_messages_per_batch(8).messages(),
-                )
-                .await
-            }
+            let receiver = Arc::clone(&receiver);
+            async move { receiver.lock().await.open().await }
         },
         move |message, delivered_wall| {
             let runtime = Arc::clone(&activation_runtime);
@@ -651,7 +644,9 @@ pub async fn run_worker_daemon_with_shutdown(
 ///
 /// `async-nats` reports a missed idle heartbeat as an item error. The stream
 /// may become usable again, but recreating it issues a fresh pull request and
-/// also handles streams that closed while the client reconnected. An active
+/// also handles streams that closed while the client reconnected, or whose
+/// consumer `open` has to replace. Failures in a row are retried after a
+/// growing delay, starting at `retry_delay`. An active
 /// turn is independently protected by its lease; losing the activation stream
 /// must not terminate the worker process and strand later reactivations.
 async fn reconnect_activation_stream<
@@ -692,30 +687,23 @@ async fn reconnect_activation_stream<
     let mut handlers = tokio::task::JoinSet::new();
     let mut buffered_messages = None;
     let mut pending_message = None;
+    let mut policy = ReopenPolicy::new(retry_delay);
 
     'reconnect: loop {
         metrics::gauge!(harnx_metrics::WORKER_ADMISSION_PERMITS)
             .set(permits.available_permits() as f64);
         metrics::gauge!(harnx_metrics::WORKER_ACTIVATION_HANDLERS).set(handlers.len() as f64);
         metrics::gauge!(harnx_metrics::WORKER_ACTIVATIONS_WAITING).set(0.0);
-        let opened = {
-            let open_future = open();
-            tokio::pin!(open_future);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break 'reconnect,
-                    joined = handlers.join_next(), if !handlers.is_empty() => {
-                        log_admission_result(joined);
-                    }
-                    opened = &mut open_future => break opened,
-                }
-            }
+        let Some(opened) = finish_unless_shutdown(open(), &mut handlers, shutdown).await else {
+            break;
         };
 
+        let mut next_delay = retry_delay;
         match opened {
             Ok(messages) => {
                 buffered_messages = Some(messages);
+                let settled = tokio::time::sleep(policy.settle_time());
+                tokio::pin!(settled);
                 loop {
                     metrics::gauge!(harnx_metrics::WORKER_ADMISSION_PERMITS)
                         .set(permits.available_permits() as f64);
@@ -728,6 +716,10 @@ async fn reconnect_activation_stream<
                         }
                         joined = handlers.join_next(), if !handlers.is_empty() => {
                             log_admission_result(joined);
+                            continue;
+                        }
+                        _ = &mut settled, if policy.is_recovering() => {
+                            policy.recovered();
                             continue;
                         }
                         message = harnx_metrics::time_nats_operation("consumer_messages", async {
@@ -764,9 +756,12 @@ async fn reconnect_activation_stream<
                         delivered_at.elapsed(),
                     );
                     let message = match pending_message.take().expect("received activation") {
-                        Ok(message) => message,
+                        Ok(message) => {
+                            policy.recovered();
+                            message
+                        }
                         Err(error) => {
-                            log::warn!("worker activation stream failed; reopening: {error}");
+                            next_delay = policy.failed(&error);
                             buffered_messages = None;
                             break;
                         }
@@ -782,22 +777,15 @@ async fn reconnect_activation_stream<
                     });
                 }
             }
-            Err(error) => {
-                log::warn!("failed to open worker activation stream; retrying: {error}");
-            }
+            Err(error) => next_delay = policy.failed(&error),
         }
 
-        let retry = tokio::time::sleep(retry_delay);
-        tokio::pin!(retry);
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => break 'reconnect,
-                joined = handlers.join_next(), if !handlers.is_empty() => {
-                    log_admission_result(joined);
-                }
-                _ = &mut retry => break,
-            }
+        let retry = tokio::time::sleep(next_delay);
+        if finish_unless_shutdown(retry, &mut handlers, shutdown)
+            .await
+            .is_none()
+        {
+            break;
         }
     }
 
@@ -849,6 +837,26 @@ async fn reconnect_activation_stream<
     metrics::gauge!(harnx_metrics::WORKER_ADMISSION_PERMITS).set(0.0);
     metrics::gauge!(harnx_metrics::WORKER_ACTIVATION_HANDLERS).set(0.0);
     metrics::gauge!(harnx_metrics::WORKER_ACTIVATIONS_WAITING).set(0.0);
+}
+
+/// Wait for `work`, logging the handlers that fail meanwhile. Returns `None`
+/// once the worker is shutting down.
+async fn finish_unless_shutdown<Work: Future, HandleError: Display + 'static>(
+    work: Work,
+    handlers: &mut tokio::task::JoinSet<std::result::Result<(), HandleError>>,
+    shutdown: &CancellationToken,
+) -> Option<Work::Output> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return None,
+            joined = handlers.join_next(), if !handlers.is_empty() => {
+                log_admission_result(joined);
+            }
+            finished = &mut work => return Some(finished),
+        }
+    }
 }
 
 fn log_admission_result<HandleError: Display>(
@@ -1092,6 +1100,7 @@ mod tests {
             // the stream just acknowledged, so wait for the delivery.
             let mut messages = self
                 .prepared
+                .receiver
                 .consumer
                 .batch()
                 .max_messages(1)

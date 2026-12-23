@@ -736,10 +736,10 @@ async fn apply_resume_params(
         .await
         {
             Ok(decision_applied) => applied |= decision_applied,
-            Err(message) => {
+            Err(error) => {
                 return Err(Box::new(json_rpc_response(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    json_rpc_error(id, JSON_RPC_UNAVAILABLE_CODE, &message, None),
+                    json_rpc_error(id, JSON_RPC_UNAVAILABLE_CODE, &error.to_string(), None),
                 )));
             }
         }
@@ -840,10 +840,29 @@ async fn handle_hitl_decision(
             StatusCode::OK,
             json!({ "jsonrpc": "2.0", "id": id, "result": { "applied": applied } }),
         ),
-        Err(message) => json_rpc_response(
+        Err(error) => json_rpc_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            json_rpc_error(id, -32003, &message, None),
+            json_rpc_error(id, -32003, &error.to_string(), None),
         ),
+    }
+}
+
+/// Why a decision sent to a session actor was not applied.
+#[derive(Debug)]
+pub(crate) enum DecisionError {
+    /// No answer came back. Whether the decision landed is unknown, but
+    /// sending it again is safe: it can only be applied once.
+    NoReply,
+    /// The actor answered that routing the decision failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for DecisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoReply => f.write_str("session actor unavailable"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
     }
 }
 
@@ -852,7 +871,7 @@ pub(crate) async fn route_hitl_decision(
     tool_call_id: String,
     approved: bool,
     note: Option<String>,
-) -> Result<bool, String> {
+) -> Result<bool, DecisionError> {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     handle
         .tx
@@ -863,10 +882,11 @@ pub(crate) async fn route_hitl_decision(
             reply: reply_tx,
         })
         .await
-        .map_err(|_| "session actor unavailable".to_string())?;
+        .map_err(|_| DecisionError::NoReply)?;
     reply_rx
         .await
-        .map_err(|_| "session actor unavailable".to_string())?
+        .map_err(|_| DecisionError::NoReply)?
+        .map_err(DecisionError::Failed)
 }
 
 async fn session_exists(

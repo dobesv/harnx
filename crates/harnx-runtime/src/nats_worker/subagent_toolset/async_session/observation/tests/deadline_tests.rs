@@ -40,7 +40,7 @@ fn assert_caller_deadline(result: &Value, status: &str, max_ms: u64) {
         (stopped_by, Some(false), Some(status), Some(terminal)),
         "{result}"
     );
-    // Sized for a degraded runner; the bound itself is about a second.
+    // Sized for a degraded runner; the bound itself is a few seconds.
     assert!(result["elapsed_ms"].as_u64().unwrap() < max_ms, "{result}");
 }
 
@@ -48,10 +48,9 @@ fn assert_caller_deadline(result: &Value, status: &str, max_ms: u64) {
 async fn caller_deadline_a_minute_away_ends_forever_and_long_waits_early() -> Result<()> {
     let f = Fixture::new().await?;
     f.dispatch().await?;
-    for (options, in_secs) in [
-        (json!({"forever": true}), 61),
-        (json!({"seconds": 240}), 62),
-    ] {
+    // The bound is the caller's deadline less a minute.
+    let in_secs = 60 + i64::try_from(EXPIRING_WAIT_SECS)?;
+    for options in [json!({"forever": true}), json!({"seconds": 240})] {
         let result = wait_under_deadline(&f, options, in_secs).await?;
         assert_caller_deadline(&result, "pending", 20_000);
     }

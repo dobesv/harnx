@@ -130,7 +130,9 @@ reserved via `create_or_read_session_metadata` — live in
   `AuthorizedIncarnation::admits(authorized, attached)` against
   `LocalObserver::incarnation()`, returning HTTP `503` (`INCARNATION_CHANGED`)
   if the attached incarnation differs or is unconfirmed (including a same-owner
-  delete/recreate, which clears on retry). When `attach_for_run` carries `resume`
+  delete/recreate, which clears on retry). A failed read leaves the incarnation
+  unconfirmed too, so the client gets that same `503`; the actor logs a warning
+  naming the session and the cause. When `attach_for_run` carries `resume`
   decisions, it attaches first via `subscribe_current`, routes decisions to that
   same `SessionHandle` rather than re-looking up the key, resubscribes on that
   handle (returning `503` if `handle.tx.is_closed()` so a retired actor's
