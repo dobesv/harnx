@@ -1306,7 +1306,7 @@ mod tests {
     #[test]
     fn test_bash_exec_call_template_fence_closes_on_own_line() {
         // This is the actual template used by the bash exec tool.
-        let template = "```sh\n$ {{ args.command }}\n```{% if args.working_dir or args.timeout_secs or args.head_lines or args.tail_lines or args.max_output_bytes %}\n{% if args.working_dir %}({{ args.working_dir }}) {% endif %}{% if args.timeout_secs %}[{{ args.timeout_secs }}s] {% endif %}{% if args.head_lines is not none %}[head:{{ args.head_lines }}] {% endif %}{% if args.tail_lines is not none %}[tail_lines:{{ args.tail_lines }}] {% endif %}{% if args.max_output_bytes is not none %}[:{{ args.max_output_bytes }}b] {% endif %}{% endif %}";
+        let template = "```sh\n$ {{ args.command }}\n```{% if args.working_dir or args.timeout_secs or args.head_lines is number or args.tail_lines is number or args.max_output_bytes is number %}\n{% if args.working_dir %}({{ args.working_dir }}) {% endif %}{% if args.timeout_secs %}[{{ args.timeout_secs }}s] {% endif %}{% if args.head_lines is number %}[head:{{ args.head_lines }}] {% endif %}{% if args.tail_lines is number %}[tail_lines:{{ args.tail_lines }}] {% endif %}{% if args.max_output_bytes is number %}[:{{ args.max_output_bytes }}b] {% endif %}{% endif %}";
 
         // No extras — bare fence, closing ``` is the last line.
         let out =
