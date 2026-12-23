@@ -254,11 +254,12 @@ impl BashCliFixture {
                      set +e; fs_grep --pattern no-such-text-here --path {dir}; echo \"status=$?\"; set -e\n\
                      if fs_grep --pattern reserved --path {dir} >/dev/null; then echo found; fi\n\
                      echo \"grep: $(fs_grep --pattern reserved --path {dir} | grep -c ':1:reserved content$')\"\n\
+                     echo \"ranked: $(fs_grep --mode ranked --pattern 'CONTENT reserved' --path {dir} --include '*.txt' | grep -c ':1:reserved content$')\"\n\
                      echo \"find: $(fs_find --pattern '*.txt' --path {dir} | grep -c txt)\"\n\
                      echo \"ls: $(fs_ls --path {dir} | grep -c sample.txt)\"\n\
                      fs_find --pattern '*.txt' --path {dir} | while read -r p; do echo \"loop: $(fs_read --path \"$p\")\"; done"
                 ),
-                "read: reserved content\nnumbered: 1: reserved content\nstatus=1\nfound\ngrep: 1\nfind: 1\nls: 1\nloop: reserved content\n"
+                "read: reserved content\nnumbered: 1: reserved content\nstatus=1\nfound\ngrep: 1\nranked: 1\nfind: 1\nls: 1\nloop: reserved content\n"
                     .to_string(),
             ),
             (

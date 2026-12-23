@@ -72,7 +72,7 @@ Path lists can also come from `HARNX_TOOLS_ALLOW_READ`, `HARNX_TOOLS_ALLOW_WRITE
 - `insert`: Insert text at a line and column.
 - `re_replace`: Replace text using regular expressions.
 - `ls`: List directory contents.
-- `grep`: Search file contents with a regex.
+- `grep`: Search file contents with a regex or discover relevant files with [ranked search](#ranked-content-search).
 - `find`: Find files by glob pattern.
 - `rollback_file`: Restore the files recorded in a harnx history snapshot into the working tree. `commit_id` is a snapshot id, in full or as a prefix of at least 7 hex digits. The first id on a summary line is the state before that change and the second is the state after it; the `commit` line of a full diff is the state after. Only the snapshot's recorded paths are restored, as uncommitted working-tree changes: paths absent from the snapshot are kept, and HEAD, refs and the index are not moved. A snapshot with an empty tree restores nothing. To undo one change, reverse-apply its diff instead (see below).
 
@@ -357,6 +357,37 @@ newline, or starting with `[`, remain ambiguous. Byte fitting uses collected row
 boundaries, not that parser; this change does not redefine filename display or
 progress parsing.
 
+### Ranked content search
+
+Use `fs_grep` with `mode: "ranked"` to explore code, docs, and tests when
+you have search terms but don't yet know the identifiers or paths. Omitting
+`mode`, passing `null`, or choosing `"regex"` uses regular-expression search.
+
+```text
+fs_grep(mode="ranked", pattern="folder move cycle", max_results=5)
+fs_grep(mode="ranked", pattern="broker reconnect", path="docs", include="*.md")
+```
+
+Ranked search reads the current filesystem. Pass a nonempty `pattern` of at
+most 1 KiB containing up to 12 distinct whitespace-separated terms. Terms match
+literal substrings, so `folder move cycle` can find `assertNoFolderMoveCycles`.
+`ignore_case` defaults to `true` and uses ASCII case folding for ASCII queries
+and Unicode lowercase for other queries. Pass `ignore_case: false` to require
+the same case. `path` scopes the search to a directory or a single file, and
+`include` filters directory searches by basename glob.
+
+Ranked search favors files covering more terms and selects one representative
+matching line per file. It defaults to five files and mixes results from code,
+docs, and tests when available. `max_results` is capped at 100 files. When
+`path` names a file, ranked search returns its best matching line. Use regex
+mode to find multiple occurrences. `context_lines` adds nearby source, up to
+20 lines per side. Model results show the group and, when available, an
+enclosing symbol or heading alongside the real `path:line:text` rows.
+
+The response is capped at 128 KiB and reports when matches or context were
+omitted. If the scan reaches its entry, byte, or time budget, the tool returns
+an error. Narrow `path` or `include` to search a smaller set of files.
+
 ### Output in `bash` scripts
 
 This applies when the `bash` tool calls `harnx-fs-tools` natively, behind `harnx-mcp-bridge` with `--mcp-stdio`, or through the k8s sandbox gateway. A server built before the request travelled over MCP answers in the direct-call style, and the command then prints that text.
@@ -372,14 +403,20 @@ When a `bash` script calls these tools, they behave like the shell commands of t
   - `full` prints the whole diff (with a `commit <sha>` header).
   A file outside a git repository has no snapshot, so it reports nothing at any level. A direct call defaults to `summary` and appends the report as a second content block. Request `diff: "full"` to see the diff body. With `-o json` the confirmation is the `message` field and the report is `diff`. The two ids on a summary line are the snapshots before and after the change. To undo the change, add `--binary` to the line's command and pipe it into `git -C <repo> apply -R`: `git -C <repo> diff --binary <before> <after> | git -C <repo> apply -R`. That touches only the files the change touched and leaves the branch alone. `fs_rollback_file --commit-id` accepts an id of 7 or more hex digits and restores the paths that snapshot records into the working tree, leaving other files, the staged index and the branch alone; a snapshot with an empty tree records no paths and restores nothing.
 - `fs_grep` exits 1 when nothing matched. Scripts run with `set -e`, so a bare no-match `fs_grep` ends the script: use it in `if` or `||`, or add `|| true`. It exits 2, with the reason on stderr, when the path it was given can't be read, is not a regular file or directory, is over the search size limit or is a binary file; unreadable, oversized or binary files found inside a searched directory are skipped without a report.
-- `fs_find` and `fs_grep` stop at `max_results`, `fs_ls` at 500 entries, and all three at 128 KiB of output, each with a note on stderr.
+- `fs_find` and `fs_grep` limit the returned results to `max_results`, and `fs_ls` limits the listing to 500 entries. All three cap output at 128 KiB and report omitted results on stderr.
 
 ```bash
 fs_find --pattern '*.rs' --path src | while read -r p; do fs_read --path "$p" | grep -n TODO | head -3; done
 if fs_grep --pattern TODO --path src >/dev/null; then echo found; fi
 ```
 
-`-o json` prints the result's fields instead: `fs_read` gives `text`, `notes`, `path`, `total_lines`, `start_line` and `end_line`; `fs_ls` gives `entries` and `notes`; `fs_find` gives `paths` and `notes`; `fs_grep` gives `matches` (rows of `path`, `line`, `text` and, for context lines, `context`), `notes` and `exit_code`. A direct call from a model is unchanged except that `fs_read` takes `line_numbers` (default true there, false in a script) and `fs_grep` searches a file when `path` names one.
+With `-o json`, `fs_read` gives `text`, `notes`, `path`, `total_lines`, `start_line` and `end_line`. `fs_ls` gives `entries` and `notes`, and `fs_find` gives `paths` and `notes`. `fs_grep` gives `matches`, `notes` and `exit_code`. Each match row has `path`, `line` and `text`. Surrounding rows carry `context: true`.
+
+`fs_grep --mode ranked --pattern 'folder move cycle'` prints the same
+`path:line:text` rows on stdout, with selection and truncation notes on
+stderr. `-o json` also includes `group` on ranked hits (`code`, `docs`, or
+`tests`) and `symbol` when an enclosing symbol or heading is available. Both
+modes exit 0 if they find a match, even with `--max-results 0`.
 
 `fs_read --view outline` prints outline rows to stdout and metadata/continuation
 notes to stderr. `-o json` adds `entries`, `language`, `snapshot`,

@@ -4,7 +4,7 @@ use crate::server::model_list::find_locations;
 use crate::server::{
     location_args, EditFileParams, FindFilesParams, FsServer, InsertParams, ListDirectoryParams,
     ReReplaceParams, ReadFileParams, RollbackParams, SearchFilesParams, WriteAttachmentParams,
-    WriteBytesParams, WriteFileParams, WRITE_BYTES_DESCRIPTION,
+    WriteBytesParams, WriteFileParams, GREP_DESCRIPTION, WRITE_BYTES_DESCRIPTION,
 };
 use crate::tool_templates;
 use async_trait::async_trait;
@@ -192,6 +192,7 @@ fn discovered_locations(
 
 fn grep_locations(root: &Path, text: &str) -> Vec<ToolProgressLocation> {
     let mut locations = std::collections::BTreeMap::new();
+    let base = root.parent().filter(|_| root.is_file()).unwrap_or(root);
     for line in text.lines() {
         let Some((path, remainder)) = line.split_once(':') else {
             continue;
@@ -202,7 +203,7 @@ fn grep_locations(root: &Path, text: &str) -> Vec<ToolProgressLocation> {
         let Ok(line_number) = line_number.parse::<u32>() else {
             continue;
         };
-        locations.entry(root.join(path)).or_insert(line_number);
+        locations.entry(base.join(path)).or_insert(line_number);
     }
     locations
         .into_iter()
@@ -238,14 +239,14 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         spec::<ListDirectoryParams>("ls", "List directory contents, optionally recursively. Prefer this tool over running bash ls.", true, tool_templates::LS_CALL)
         .with_script_output(script_schema::list_output("entries", "one entry per line, like ls -1"))
         .with_output_schema(script_schema::ls_schema()),
-        spec::<SearchFilesParams>("grep", "Search file contents with regex and optional context lines. Prefer this tool over running bash grep.", true, tool_templates::GREP_CALL)
+        spec::<SearchFilesParams>("grep", GREP_DESCRIPTION, true, tool_templates::GREP_CALL)
         .with_script_output(ScriptOutput {
             stdout: Some("matches".to_string()),
             row: Some("{path}:{line}:{text}".to_string()),
             stderr: Some("notes".to_string()),
             exit_code: Some("exit_code".to_string()),
             error_exit_code: Some(2),
-            summary: Some("path:line:text per line, path usable as --path, like grep -n; exit 1 when nothing matched".to_string()),
+            summary: Some("path:line:text per line, with paths usable as --path. --mode ranked selects one best match per file. Exit 1 when nothing matched, or 2 on error.".to_string()),
             ..Default::default()
         })
         .with_output_schema(script_schema::grep_schema()),
@@ -283,11 +284,11 @@ impl Toolset for FsToolset {
         &self,
         tool: &str,
         args: Value,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<Value, ToolInvokeError> {
         let result = self
             .server
-            .invoke_tool_value_presented(tool, args, ResultStyle::Model)
+            .invoke_tool_value_presented(tool, args, ResultStyle::Model, &cancel)
             .await;
         map_result(result)
     }
@@ -308,8 +309,12 @@ impl Toolset for FsToolset {
         let result = NATIVE_DISPATCH
             .scope(
                 (),
-                self.server
-                    .invoke_tool_value_presented(&invocation.tool, invocation.args, style),
+                self.server.invoke_tool_value_presented(
+                    &invocation.tool,
+                    invocation.args,
+                    style,
+                    &invocation.cancel,
+                ),
             )
             .await;
         let deferred_find = style == ResultStyle::Model
@@ -499,6 +504,36 @@ mod tests {
             .await
             .unwrap();
         assert_success_shape(&result);
+    }
+
+    #[tokio::test]
+    async fn ranked_grep_reports_direct_file_location_and_honors_cancellation() {
+        let root = TestDir::new();
+        let dir = root.0.canonicalize().unwrap();
+        let file = dir.join("notes.md");
+        std::fs::write(&file, "# Examples\nnew caller\n").unwrap();
+        let mut allowlist = ResolvedAllowlist::new();
+        allowlist.insert_read(dir);
+        let tools = FsToolset::new(allowlist);
+        let recorder = Arc::new(RecordingProgress::default());
+        let args = json!({"path":file,"pattern":"caller","mode":"ranked"});
+        invoke_with_progress(&tools, &recorder, "grep", args.clone()).await;
+        let location = recorder
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .locations
+            .as_ref()
+            .unwrap()[0]
+            .clone();
+        assert_eq!(location.path, file);
+        assert_eq!(location.line, Some(2));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let error = tools.invoke("grep", args, cancelled).await.unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
     }
 
     #[tokio::test]

@@ -134,6 +134,7 @@ mod edit_ops;
 mod history_diff;
 mod insert_ops;
 mod protocol;
+mod ranked;
 mod read_ops;
 mod regex_replace;
 mod rollback;

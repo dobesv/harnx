@@ -2,6 +2,10 @@
 use super::mutation_result::{diff_schema, DIFF_DESCRIPTION};
 use super::*;
 
+mod grep;
+pub(crate) use grep::GREP_DESCRIPTION;
+pub use grep::{SearchFilesParams, SearchMode};
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ReadFileParams {
     pub path: String,
@@ -71,21 +75,6 @@ pub struct ListDirectoryParams {
     pub path: String,
     #[serde(default)]
     pub recursive: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SearchFilesParams {
-    pub pattern: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub include: Option<String>,
-    #[serde(default)]
-    pub context_lines: Option<usize>,
-    #[serde(default)]
-    pub ignore_case: Option<bool>,
-    #[serde(default)]
-    pub max_results: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -265,52 +254,6 @@ impl JsonSchema for ListDirectoryParams {
                 ("recursive", "If true, list recursively. Default: false.", recursive),
             ],
             &["path"],
-        )
-    }
-}
-
-impl JsonSchema for SearchFilesParams {
-    fn schema_name() -> Cow<'static, str> {
-        Cow::Borrowed("SearchFilesParams")
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let pattern = generator.subschema_for::<String>();
-        let path = generator.subschema_for::<Option<String>>();
-        let include = generator.subschema_for::<Option<String>>();
-        let context_lines = generator.subschema_for::<Option<usize>>();
-        let ignore_case = generator.subschema_for::<Option<bool>>();
-        let max_results = generator.subschema_for::<Option<usize>>();
-        object_schema_with_desc(
-            vec![
-                (
-                    "pattern",
-                    "Regex pattern to search for. Prefer this tool over running bash grep.",
-                    pattern,
-                ),
-                (
-                    "path",
-                    "Directory or file to search in. Defaults to project root.",
-                    path,
-                ),
-                (
-                    "include",
-                    "Glob pattern to filter files (e.g. '*.rs').",
-                    include,
-                ),
-                (
-                    "context_lines",
-                    "Number of lines of context around each match.",
-                    context_lines,
-                ),
-                ("ignore_case", "Case-insensitive search.", ignore_case),
-                (
-                    "max_results",
-                    "Maximum number of matching lines to return.",
-                    max_results,
-                ),
-            ],
-            &["pattern"],
         )
     }
 }

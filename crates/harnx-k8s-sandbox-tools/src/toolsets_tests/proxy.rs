@@ -254,14 +254,29 @@ async fn bash_routes_to_3002_and_fs_routes_to_3003() -> Result<()> {
         .await
         .unwrap();
 
-    // Call fs tool "ls"
+    // The gateway supplies the schema and forwards the mode to the pod.
+    let grep = fixture
+        .fs
+        .tools()
+        .into_iter()
+        .find(|s| s.name == "grep")
+        .unwrap();
+    assert!(grep.input_schema["properties"]["mode"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|mode| mode == "ranked"));
+    let args = json!({"path": "/workspace", "pattern": "folder move", "mode": "ranked"});
     fixture
         .fs
         .invoke_with_context(ToolInvocation {
-            tool: "ls".to_string(),
-            args: json!({"path": "/workspace"}),
+            tool: "grep".to_string(),
+            args: args.clone(),
             context: ToolInvocationContext {
                 call_id: "call-fs".to_string(),
+                capabilities: BTreeSet::from([
+                    harnx_toolset::CAPABILITY_STRUCTURED_RESULT.to_string()
+                ]),
                 invoking_session_id: Some(harnx_core::session_identity::session_key(
                     Some("coder"),
                     "session-routing",
@@ -285,7 +300,11 @@ async fn bash_routes_to_3002_and_fs_routes_to_3003() -> Result<()> {
     // FS call
     assert_eq!(calls[1].sandbox_id, "claim-routing");
     assert_eq!(calls[1].endpoint, "http://10.0.0.8:3003/mcp");
-    assert_eq!(calls[1].tool, "ls");
+    assert_eq!(calls[1].tool, "grep");
+    assert_eq!(&calls[1].args, args.as_object().unwrap());
+    assert!(calls[1]
+        .capabilities
+        .contains(harnx_toolset::CAPABILITY_STRUCTURED_RESULT));
 
     Ok(())
 }

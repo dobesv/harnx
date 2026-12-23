@@ -128,6 +128,15 @@ Toolsets that need the hosting NATS connection at construction time (like `harnx
 
 Binaries with `-mcp-` in the name are genuine MCP infrastructure (`harnx-mcp-bridge`, `harnx-mcp-remote`, `harnx-mcp-server`) or test fixtures (`harnx-mock-mcp`), not native toolsets.
 
+### Rolling out ranked search to Kubernetes sandboxes
+
+The sandbox gateway advertises the `fs_grep` schema compiled into the gateway,
+and the filesystem server in the pod executes the call. Older filesystem
+servers silently ignore `mode: "ranked"` and interpret the query as a regex.
+Upgrade the sandbox image and replace or drain older pods, including warm-pool
+pods, before deploying a gateway that advertises the new mode.
+See [sandbox MCP endpoints](../kubernetes-sandbox-tools.md#sandbox-mcp-endpoints).
+
 ### Worker-managed server lifetime
 
 User-facing behavior of `linger` (values, defaults, crash and restart
