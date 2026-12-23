@@ -66,8 +66,16 @@ pub(crate) fn list_tasks_schema() -> Value {
 
 pub(crate) fn list_notes_schema() -> Value {
     let mut item = note_schema();
-    item["properties"]["body"]["description"] = json!("Literal first body line, capped at 200 Unicode scalar values; use get_note for the full body");
-    page_schema(item, "notes with body previews")
+    item["properties"]["summary"]["description"] =
+        json!("First summary line, capped at 200 Unicode scalar values");
+    item["properties"]["body"] = output_nullable_field(
+        "string",
+        "null when the note has a summary; otherwise the literal first body line, capped at 200 Unicode scalar values. Use get_note for the full body",
+    );
+    page_schema(
+        item,
+        "note summaries, or body previews for notes without one",
+    )
 }
 
 fn page_schema(item: Value, description: &str) -> Value {
@@ -281,11 +289,12 @@ mod tests {
         assert_eq!(task, task_schema());
         let mut note = notes["properties"]["items"]["items"].clone();
         assert_eq!(
-            note["properties"]["body"]["description"],
-            "Literal first body line, capped at 200 Unicode scalar values; use get_note for the full body",
+            note["properties"]["body"]["type"],
+            json!(["string", "null"])
         );
-        note["properties"]["body"]["description"] =
-            json!("Markdown body after optional literal line selection");
+        for field in ["summary", "body"] {
+            note["properties"][field] = note_schema()["properties"][field].clone();
+        }
         assert_eq!(note, note_schema());
     }
 

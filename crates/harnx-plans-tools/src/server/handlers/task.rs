@@ -44,7 +44,7 @@ pub(crate) async fn list(
             continue;
         }
         let mut value = task_json(&task);
-        value["body"] = body_preview(&task.body).into();
+        value["body"] = line_preview(&task.body).into();
         tasks.push((key, value));
     }
     page.bounded(tasks, options, context.structured_result, "list_tasks")

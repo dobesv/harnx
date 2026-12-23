@@ -64,8 +64,8 @@ stored plan URL (`cid:plan:...`); otherwise skip it and omit `Plan:`. Publish BE
 the final commit message so the `Plan:` URL is known.
 
 Read the plan (`plans_get_plan`), all task statuses (`plans_list_tasks`, `filter: "all"`)
-and every note in full. Page task and note lists until `next_cursor` is null. List bodies
-are first-line previews, not full records; use `plans_get_note` for every note and
+and every note in full. Page task and note lists until `next_cursor` is null. Lists
+show summaries or first-line previews, not full records; use `plans_get_note` for every note and
 `plans_get_task` when rendering task bodies. For these publication reads, pass an explicit
 sufficient `max_output_bytes` (start with 131072) and `on_overflow: "error"` on getters
 and lists. Retry an output-budget error with the reported required size if native transport

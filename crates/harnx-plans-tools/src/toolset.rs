@@ -170,7 +170,7 @@ impl Toolset for PlansToolset {
             AddPlanParams: "add_plan", false, ADD_PLAN_CALL,
                 "Create a plan owned by the caller session. Returns its cid:plan URL.";
             GetPlanParams: "get_plan", true, GET_PLAN_CALL,
-                "Read a plan by full cid:plan URL. Default 131072 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads.", script_schema::document_output, script_schema::plan_schema;
+                "Read a plan by full cid:plan URL. Default 131072 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads. To read one section or search, use attachment_read on the same URL with view=outline, select or grep.", script_schema::document_output, script_schema::plan_schema;
             UpdatePlanParams: "update_plan", false, UPDATE_PLAN_CALL,
                 "Update a plan by full cid:plan URL. Body edits use revision CAS.";
             DeletePlanParams: "delete_plan", false, DELETE_PLAN_CALL,
@@ -180,17 +180,17 @@ impl Toolset for PlansToolset {
             AddTaskParams: "add_task", false, ADD_TASK_CALL,
                 "Create a task in a plan. Dependencies must be task URLs.";
             GetTaskParams: "get_task", true, GET_TASK_CALL,
-                "Read a task. Plan and task ID parameters are full cid:plan URLs. Default 16384 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads.", script_schema::document_output, script_schema::task_schema;
+                "Read a task. Plan and task ID parameters are full cid:plan URLs. Default 16384 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads. To read one section or search, use attachment_read on the same URL with view=outline, select or grep.", script_schema::document_output, script_schema::task_schema;
             UpdateTaskParams: "update_task", false, UPDATE_TASK_CALL,
                 "Update a task by full item URL using revision CAS.";
             DeleteTaskParams: "delete_task", false, DELETE_TASK_CALL,
                 "Delete a task by full item URL.";
             ListNotesParams: "list_notes", true, LIST_NOTES_CALL,
-                "List notes for a full cid:plan URL sorted by key. Bodies are literal first-line previews capped at 200 Unicode scalar values; use get_note with the note URL to read the full body. limit defaults to 20, clamped to 1..100. Returns {items, next_cursor}; pass next_cursor as cursor with the same plan until null. Default 131072 serialized envelope bytes. auto, head_tail and outline fit whole-record prefixes with continuation, not textual cuts or outlines; error requires the ordinary page intact. Non-null head_lines/tail_lines are rejected; use getters.", script_schema::list_output, script_schema::list_notes_schema;
+                "List notes for a full cid:plan URL sorted by key. Each item has its summary's first line and a null body or, without a summary, the literal first body line; both are capped at 200 Unicode scalar values. Use get_note with the note URL to read the full body. limit defaults to 20, clamped to 1..100. Returns {items, next_cursor}; pass next_cursor as cursor with the same plan until null. Default 131072 serialized envelope bytes. auto, head_tail and outline fit whole-record prefixes with continuation, not textual cuts or outlines; error requires the ordinary page intact. Non-null head_lines/tail_lines are rejected; use getters.", script_schema::list_output, script_schema::list_notes_schema;
             AddNoteParams: "add_note", false, ADD_NOTE_CALL,
                 "Create a note in a plan using an optional bare note ID or full note URL belonging to the plan, and return its full item URL.";
             GetNoteParams: "get_note", true, GET_NOTE_CALL,
-                "Read a note using a bare note ID or full note URL belonging to the supplied plan. Default 16384 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads.", script_schema::document_output, script_schema::note_schema;
+                "Read a note using a bare note ID or full note URL belonging to the supplied plan. Default 16384 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads. To read one section or search, use attachment_read on the note URL with view=outline, select or grep.", script_schema::document_output, script_schema::note_schema;
             UpdateNoteParams: "update_note", false, UPDATE_NOTE_CALL,
                 "Update a note using a bare note ID or full note URL belonging to the supplied plan, using revision CAS.";
             DeleteNoteParams: "delete_note", false, DELETE_NOTE_CALL,

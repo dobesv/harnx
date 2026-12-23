@@ -261,7 +261,8 @@ async fn seed_prefix_fixture(
             &context
                 .invoke(
                     "add_note",
-                    json!({"plan": plan, "id": id, "summary": summary, "body": "first\r\nsecond"}),
+                    // Listings cap a note's summary, so its author carries the bytes.
+                    json!({"plan": plan, "id": id, "author": summary, "body": "first\r\nsecond"}),
                     None,
                 )
                 .await,
@@ -299,6 +300,8 @@ async fn seed_large_summaries(context: &TestContext, plan: &str) {
             }
             if tool == "add_note" {
                 args["body"] = json!("body");
+                // Listings cap a note's summary, so its author carries the bytes.
+                args["author"] = json!(summary);
             }
             let result = context
                 .invoke(tool, args, Some(context.caller.clone()))

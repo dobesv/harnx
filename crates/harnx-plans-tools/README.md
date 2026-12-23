@@ -71,8 +71,10 @@ owner, it lists every session. Combining `owner` and `all_sessions: true` is an
 error. Listing leaves session activity alone.
 
 `list_tasks` and `list_notes` require a full plan URL and list only that plan's
-children. Both `list_notes` and `list_tasks` return literal first-line body
-previews, capped at 200 Unicode scalar values. The first LF or CRLF terminates
+children. `list_tasks` returns literal first-line body previews, capped at 200
+Unicode scalar values. `list_notes` returns the first line of each note's
+`summary` under the same cap, with a `null` `body`; a note without a summary gets
+a body preview instead. The first LF or CRLF terminates
 the preview and isn't included. Leading/trailing whitespace and an empty first
 line are preserved; nothing is trimmed and no ellipsis is appended. Use
 `get_note` or `get_task` with an item's full URL to read its complete body. Task
@@ -179,6 +181,11 @@ For example, inside Bash (substitute an existing plan URL and note ID):
 plans_get_note --plan "$PLAN_URL" --note-id "$NOTE_ID" \
   --max-output-bytes 262144 --on-overflow error | jq -r '.body'
 ```
+
+To read part of a long document, use `attachment_read` with the same `cid:plan:`
+URL: `view=outline` lists the sections, `select` returns one by outline ID or
+heading, and `grep` filters lines. The getters have no search or section
+parameters.
 
 When native transport can't carry the result, increasing a presentation budget
 doesn't create unlimited inline retrieval or lossless paging. `attachment_read`

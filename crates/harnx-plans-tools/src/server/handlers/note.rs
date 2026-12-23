@@ -236,7 +236,14 @@ fn note_json(note: &NoteDocument) -> Value {
 
 fn listed_note_json(note: &NoteDocument) -> Value {
     let mut value = note_json(note);
-    value["body"] = Value::String(body_preview(&note.body));
+    // A summary already says what the note holds. Repeating the body's first
+    // line beside it was over a third of a long listing.
+    if let Some(summary) = non_empty(note.front.summary.as_deref()) {
+        value["summary"] = line_preview(summary).into();
+        value["body"] = Value::Null;
+    } else {
+        value["body"] = line_preview(&note.body).into();
+    }
     value
 }
 

@@ -1,6 +1,7 @@
 ## Reading plans and notes
 
-Task and note lists show only the first body line, capped at 200 characters.
+Task lists show only the first body line, capped at 200 characters. Note lists
+show the summary instead when a note has one, with a null body.
 Follow `next_cursor` and use the matching getter for full bodies. Note and task
 getters default to 16 KiB. For complete reads, especially before publication,
 pass `max_output_bytes: 131072` and `on_overflow: "error"` to each list and getter.

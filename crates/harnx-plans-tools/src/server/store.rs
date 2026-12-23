@@ -239,11 +239,11 @@ pub(crate) fn result_structured(value: Value) -> CallToolResult {
     result
 }
 
-/// Discovery bodies are literal first lines, not generated summaries.
-pub(crate) fn body_preview(body: &str) -> String {
-    let first = body
+/// Discovery text is a literal first line, not a generated summary.
+pub(crate) fn line_preview(text: &str) -> String {
+    let first = text
         .split_once('\n')
-        .map_or(body, |(line, _)| line.strip_suffix('\r').unwrap_or(line));
+        .map_or(text, |(line, _)| line.strip_suffix('\r').unwrap_or(line));
     first.chars().take(200).collect()
 }
 

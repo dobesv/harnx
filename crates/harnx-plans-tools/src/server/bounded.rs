@@ -122,7 +122,7 @@ fn recovery(url: &CidUrl, options: ReadOptions, size: usize) -> String {
     if let Some(tail) = options.tail_lines {
         args["tail_lines"] = tail.into();
     }
-    format!("Retry {tool} {args} with this larger budget (native transport limits still apply).")
+    format!("To read one section or search, use attachment_read on {url} with view=outline, select or grep. For the whole document, retry {tool} {args} with this larger budget (native transport limits still apply).")
 }
 
 pub(crate) fn serialized_len(result: &CallToolResult) -> usize {
