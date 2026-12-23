@@ -21,6 +21,11 @@ import {
 } from './thinkingFixtures';
 import { getToolCoalesceSnapshot, getToolCoalesceKeys } from './toolCoalesceFixtures';
 import {
+  getSubAgentRowsProgress,
+  getSubAgentRowsSnapshot,
+  SUB_AGENT_ROWS_ACTIVE_SESSION_IDS,
+} from './subAgentRowFixtures';
+import {
   getRuntimeNotesSnapshot,
   getRuntimeNotesMap,
   getRuntimeNotesCompaction,
@@ -28,7 +33,7 @@ import {
 } from './runtimeNoteFixtures';
 
 const SUB_AGENT_SESSION_ID = 'child-session-0001';
-const activeSessions = new Set<string>();
+const activeSessions = new Set<string>(SUB_AGENT_ROWS_ACTIVE_SESSION_IDS);
 const pendingStreamAfterNote = new Set<string>();
 const extraRuntimeNoteMaps = new Map<string, Record<string, string>>();
 const openRunControllers = new Map<string, Set<any>>();
@@ -126,7 +131,8 @@ function buildSnapshot(session: string) {
   }
   const special =
     getSpecialSnapshot(session) ??
-    getToolCoalesceSnapshot(session);
+    getToolCoalesceSnapshot(session) ??
+    getSubAgentRowsSnapshot(session);
   if (special) return special;
   if (session === 'handoff-target') return HANDOFF_TARGET_SNAPSHOT;
   if (session === SUB_AGENT_SESSION_ID) {
@@ -271,7 +277,7 @@ function emitSnapshot(
       },
     }));
   }
-  const states = controlStates.get(session) || [];
+  const states = [...getSubAgentRowsProgress(session), ...(controlStates.get(session) || [])];
   const isLiveHandoff = pendingLiveHandoffSessions.delete(session);
   for (const state of states) {
     let value = state.value;
