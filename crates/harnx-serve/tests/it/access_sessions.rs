@@ -39,6 +39,8 @@ fn deletion_config(f: &Fixture) -> harnx_runtime::config::Config {
             name: "local".to_string(),
             url: f._nats.url().to_string(),
             token: None,
+            user: None,
+            password: None,
             replicas: None,
             tls: None,
             tls_cert: None,

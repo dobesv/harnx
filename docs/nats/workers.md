@@ -102,7 +102,8 @@ HARNX_NATS_URL=nats://nats:4222 HARNX_NATS_TOKEN=… \
 only tells the worker which `nats_servers/<cluster>.yaml` to use for the
 *session* connection (leases, session log, control plane). Discovering tool
 servers is a separate connection that never reads that file — it
-always resolves from `HARNX_NATS_URL`/`HARNX_NATS_TOKEN` (and, on a TLS or
+always resolves from `HARNX_NATS_URL`/`HARNX_NATS_TOKEN` (or, on a broker that
+names its users, `HARNX_NATS_USER` and `HARNX_NATS_PASSWORD`; and, on a TLS or
 mTLS cluster, `HARNX_NATS_TLS`, `HARNX_NATS_TLS_CERT`, `HARNX_NATS_TLS_KEY`,
 `HARNX_NATS_TLS_CA`, plus `HARNX_NATS_IGNORE_DISCOVERED_SERVERS` when that is
 set explicitly) in the worker's own environment. A worker pod must carry
@@ -110,6 +111,8 @@ these env vars *in addition to* `--cluster`, even when `prod.yaml` already
 has the same URL and TLS settings — otherwise the worker connects fine for
 sessions but can't discover any tool server, or (on a TLS cluster)
 can't discover them at all because that connection falls back to plaintext.
+A worker refuses `HARNX_NATS_URL` with no login at all. If the broker needs
+none, set `HARNX_NATS_TOKEN` to any value.
 
 Both sides must carry the same scope value. A mismatch is not an error — the
 worker finds no servers and logs that it searched an empty scope.

@@ -14,8 +14,9 @@ use harnx_core::instance::{ServerScope, HARNX_SERVER_SCOPE};
 use harnx_core::sink::emit_agent_event;
 const HARNX_PACKAGE_DIR_ENV: &str = "HARNX_PACKAGE_DIR";
 use harnx_nats_common::connect::{
-    format_bool_env, NatsEndpoint, HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV, HARNX_NATS_TLS_CA_ENV,
-    HARNX_NATS_TLS_CERT_ENV, HARNX_NATS_TLS_ENV, HARNX_NATS_TLS_KEY_ENV,
+    format_bool_env, NatsEndpoint, HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV,
+    HARNX_NATS_PASSWORD_ENV, HARNX_NATS_TLS_CA_ENV, HARNX_NATS_TLS_CERT_ENV, HARNX_NATS_TLS_ENV,
+    HARNX_NATS_TLS_KEY_ENV, HARNX_NATS_USER_ENV,
 };
 use harnx_toolset::{server_identity_token, HARNX_SERVER_CONFIG, HARNX_SERVER_PACKAGE};
 use harnx_toolset_server::registration_key;
@@ -37,7 +38,12 @@ pub struct ToolServerStartConfig {
     client: async_nats::Client,
     instance_id: ServerScope,
     nats_url: String,
+    /// Empty when the broker takes no token, as in the environment a child
+    /// reads it back from.
     token: String,
+    /// The user to log in as on `nats_url`, for a broker that names its users.
+    user: Option<String>,
+    password: Option<String>,
     /// JetStream replica count for buckets this cluster's tool servers
     /// create. `None` means 1; see `docs/nats-ha.md`.
     replicas: Option<usize>,
@@ -71,6 +77,8 @@ impl ToolServerStartConfig {
             instance_id,
             nats_url: nats_url.into(),
             token: token.into(),
+            user: None,
+            password: None,
             replicas: None,
             tls: None,
             tls_cert: None,
@@ -80,6 +88,19 @@ impl ToolServerStartConfig {
             inherit_child_output: false,
             process_manager: ChildProcessManager::new(),
         }
+    }
+
+    /// Everything spawned tool servers need to reach the broker at `endpoint`,
+    /// which `client` is connected to.
+    pub fn for_endpoint(
+        client: async_nats::Client,
+        instance_id: ServerScope,
+        endpoint: &NatsEndpoint,
+    ) -> Self {
+        let token = endpoint.token.as_deref().unwrap_or_default();
+        Self::new(client, instance_id, &endpoint.url, token)
+            .with_replicas(endpoint.replicas)
+            .with_broker_settings(endpoint)
     }
 
     /// Show tool-server output on this process's stdio rather than the worker log.
@@ -101,6 +122,8 @@ impl ToolServerStartConfig {
     /// worker discovering over TLS spawns children that connect plaintext and
     /// can never reach the broker.
     pub fn with_broker_settings(mut self, endpoint: &NatsEndpoint) -> Self {
+        self.user = endpoint.user.clone();
+        self.password = endpoint.password.clone();
         self.tls = endpoint.tls;
         self.tls_cert = endpoint.tls_cert.clone();
         self.tls_key = endpoint.tls_key.clone();
@@ -465,7 +488,19 @@ fn child_output_sink(config: &ToolServerStartConfig) -> Stdio {
 /// the exact same variable names `NatsEndpoint::from_env` reads. A spawned
 /// server that can't see these connects plaintext to a TLS-only broker and
 /// never reaches it.
+///
+/// A user this config doesn't have is removed, not left as the child inherited
+/// it: it would win over the credentials in the broker's URL.
 fn apply_broker_env(command: &mut Command, config: &ToolServerStartConfig) {
+    for (name, value) in [
+        (HARNX_NATS_USER_ENV, &config.user),
+        (HARNX_NATS_PASSWORD_ENV, &config.password),
+    ] {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     if let Some(tls) = format_bool_env(config.tls) {
         command.env(HARNX_NATS_TLS_ENV, tls);
     }

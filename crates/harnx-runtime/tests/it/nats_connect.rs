@@ -1,6 +1,9 @@
 use crate::common;
 
-use common::{spawn_nats_server, spawn_nats_server_with_options, SpawnNatsServerOptions};
+use common::{
+    spawn_configured_nats_server, spawn_nats_server, spawn_nats_server_with_options,
+    SpawnNatsServerOptions,
+};
 use harnx_core::require_nextest;
 use harnx_runtime::client::Model;
 use harnx_runtime::config::Config;
@@ -138,4 +141,66 @@ async fn nats_client_fails_with_clear_error_when_token_wrong() {
     let config = test_config_from_tmp(&tmp);
     let error = config.nats_client("secure").await.unwrap_err().to_string();
     assert!(error.contains("Failed to connect to NATS cluster 'secure' at '"));
+}
+
+/// A name with no password in the URL is a token, as in other NATS clients. A
+/// `token` setting wins over it.
+#[tokio::test]
+async fn nats_client_connects_with_a_token_in_the_url() {
+    require_nextest();
+    let Some(server) = spawn_nats_server_with_options(SpawnNatsServerOptions {
+        auth_token: Some("t0k/en".to_string()),
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let url = server.url().replacen("nats://", "nats://t0k%2Fen@", 1);
+    let tmp = tempfile::tempdir().unwrap();
+    write_fixture_config(&tmp, "in-url", &format!("url: {url}\n"));
+    write_fixture_config(&tmp, "set", &format!("url: {url}\ntoken: wrong\n"));
+    let config = test_config_from_tmp(&tmp);
+
+    config.nats_client("in-url").await.unwrap();
+
+    let error = format!("{:#}", config.nats_client("set").await.unwrap_err());
+    assert!(error.contains("authorization"), "{error}");
+    assert!(!error.contains("t0k"), "{error}");
+}
+
+/// `no_auth_user` lets a connection in without credentials, so the broker has
+/// to say which user it is.
+#[tokio::test]
+async fn nats_client_logs_in_with_the_configured_user_and_password() {
+    require_nextest();
+    let Some(server) = spawn_configured_nats_server(
+        "no_auth_user: anonymous\n\
+         authorization { users: [\n\
+         { user: anonymous, password: unused },\n\
+         { user: app, password: \"hunter2\" }\n\
+         ] }\n",
+    )
+    .await
+    .unwrap() else {
+        return;
+    };
+    let _password = EnvGuard::set_value("NATS_TEST_PASSWORD", "hunter2");
+    let tmp = tempfile::tempdir().unwrap();
+    write_fixture_config(
+        &tmp,
+        "secure",
+        &format!(
+            "url: {}\nuser: app\npassword: ${{NATS_TEST_PASSWORD}}\n",
+            server.url()
+        ),
+    );
+    let config = test_config_from_tmp(&tmp);
+
+    let client = config.nats_client("secure").await.unwrap();
+    let reply = client
+        .request("$SYS.REQ.USER.INFO", "".into())
+        .await
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(info["data"]["user"], "app", "{info}");
 }

@@ -649,6 +649,8 @@ fn stats_config(url: &str) -> crate::config::Config {
             name: "stats".to_string(),
             url: url.to_string(),
             token: None,
+            user: None,
+            password: None,
             replicas: None,
             tls: None,
             tls_cert: None,

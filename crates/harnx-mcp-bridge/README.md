@@ -106,7 +106,7 @@ Patches aren't a secret channel. Expressions, including any literal values in th
 
 ## Child Environment and Isolation
 
-- **NATS Environment Stripping**: `harnx-mcp-bridge` strips `HARNX_SERVER_SCOPE`, `HARNX_NATS_URL`, and `HARNX_NATS_TOKEN` from the child process environment before spawning. If the child process itself requires NATS connectivity (e.g., a native Harnx toolset server running in stdio mode), pass those variables explicitly to the child command:
+- **NATS Environment Stripping**: `harnx-mcp-bridge` strips `HARNX_SERVER_SCOPE`, `HARNX_NATS_URL`, `HARNX_NATS_TOKEN`, `HARNX_NATS_USER`, and `HARNX_NATS_PASSWORD` from the child process environment before spawning. If the child process itself requires NATS connectivity (e.g., a native Harnx toolset server running in stdio mode), pass those variables explicitly to the child command:
   ```sh
   harnx-mcp-bridge --call-tool get_current_time -- env HARNX_NATS_URL=nats://127.0.0.1:4222 harnx-time-tools --mcp-stdio
   ```

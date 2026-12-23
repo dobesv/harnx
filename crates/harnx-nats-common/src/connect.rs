@@ -1,4 +1,4 @@
-//! Shared NATS connect-options builder: token auth plus TLS/mTLS.
+//! Shared NATS connect-options builder: login (token, user) plus TLS/mTLS.
 //!
 //! `harnx-runtime` (config-file-defined clusters) and the standalone tool/hook
 //! server binaries (environment-defined clusters) both need to turn the same
@@ -16,6 +16,9 @@ use async_nats::{
     rustls::pki_types::{CertificateDer, PrivateKeyDer},
     ConnectOptions,
 };
+
+mod login;
+pub use login::{redacted_url, HARNX_NATS_PASSWORD_ENV, HARNX_NATS_USER_ENV};
 
 /// Env var enabling TLS for a standalone tool server's broker connection.
 /// `"1"` or `"true"` enables it; see [`NatsEndpoint::has_tls_settings`] for
@@ -88,8 +91,9 @@ pub fn parse_replicas_env() -> Result<Option<usize>> {
 /// `harnx-runtime`) or from `HARNX_NATS_*` environment variables (standalone
 /// tool servers, see [`NatsEndpoint::from_env`]).
 ///
-/// Never log or format a `NatsEndpoint` with `{:?}`: `Debug` prints `token` and
-/// any `url` userinfo in plain text. Callers surfacing startup or connect
+/// Never log or format a `NatsEndpoint` with `{:?}`: `Debug` prints `token`,
+/// `password` and any `url` userinfo in plain text. To name the URL, use
+/// [`redacted_url`]. Callers surfacing startup or connect
 /// errors (such as `harnx-review/src/nats.rs`) must also guard against
 /// `VarError::NotUnicode` error sources and `async_nats` errors that echo the
 /// raw URL.
@@ -98,6 +102,10 @@ pub struct NatsEndpoint {
     pub name: String,
     pub url: String,
     pub token: Option<String>,
+    /// The user to log in as, on a broker that names its users. Goes with
+    /// `password`; the pair wins over a user and password in `url`.
+    pub user: Option<String>,
+    pub password: Option<String>,
     /// JetStream replica count for buckets created on this endpoint.
     /// `None` means 1 (single replica, no HA).
     pub replicas: Option<usize>,
@@ -199,6 +207,8 @@ impl NatsEndpoint {
             name: "environment".to_string(),
             url,
             token: std::env::var("HARNX_NATS_TOKEN").ok(),
+            user: std::env::var(HARNX_NATS_USER_ENV).ok(),
+            password: std::env::var(HARNX_NATS_PASSWORD_ENV).ok(),
             replicas,
             tls: parse_bool_env(HARNX_NATS_TLS_ENV),
             tls_cert: std::env::var(HARNX_NATS_TLS_CERT_ENV).ok(),
@@ -271,12 +281,12 @@ impl NatsEndpoint {
             .await
             .context("connect_options task panicked")??;
         options
-            .connect(&self.url)
+            .connect(self.address())
             .await
-            .with_context(|| format!("connect to NATS at {}", self.url))
+            .with_context(|| format!("connect to NATS at {}", redacted_url(&self.url)))
     }
 
-    /// Build the `ConnectOptions` for this endpoint: token auth, and TLS or
+    /// Build the `ConnectOptions` for this endpoint: its login, and TLS or
     /// mTLS if configured.
     pub fn connect_options(&self) -> Result<ConnectOptions> {
         // Every production role uses this policy. Preserve the Client across
@@ -284,18 +294,11 @@ impl NatsEndpoint {
         // operations still need their own deadlines and replay semantics.
         let mut options = reconnecting_options();
         let transport = self.transport();
-        options = self.apply_auth_options(options);
+        options = self.apply_login(options)?;
         options = self.apply_tls_options(options, transport)?;
         options = self.apply_transport_options(options, transport);
 
         Ok(options)
-    }
-
-    fn apply_auth_options(&self, mut options: ConnectOptions) -> ConnectOptions {
-        if let Some(token) = &self.token {
-            options = options.token(token.clone());
-        }
-        options
     }
 
     /// Apply everything TLS-related in one place.

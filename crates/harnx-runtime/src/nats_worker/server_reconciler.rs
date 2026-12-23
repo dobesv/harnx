@@ -12,7 +12,6 @@ use super::daemon::WorkerDaemonConfig;
 use super::daemon_background::should_start_tool_servers;
 use super::tool_supervisor::ToolServerStartConfig;
 use crate::config::{resolve_local_nats_server_config, GlobalConfig, ToolServerConfig};
-use anyhow::Context;
 use async_trait::async_trait;
 use harnx_core::instance::ServerScope;
 use std::collections::{HashMap, HashSet};
@@ -457,13 +456,11 @@ pub(super) async fn build_server_reconciler(
     }
     let result = async {
         let server = resolve_local_nats_server_config().await?;
-        let token = server
-            .token
-            .as_deref()
-            .context("local NATS tool servers require HARNX_NATS_TOKEN")?;
-        let start = ToolServerStartConfig::new(client, instance_id.clone(), &server.url, token)
-            .with_replicas(server.replicas)
-            .with_broker_settings(&harnx_nats_common::connect::NatsEndpoint::from(&server));
+        let start = ToolServerStartConfig::for_endpoint(
+            client,
+            instance_id.clone(),
+            &harnx_nats_common::connect::NatsEndpoint::from(&server),
+        );
         anyhow::Result::<SupervisorLauncher>::Ok(SupervisorLauncher::new(start))
     }
     .await;

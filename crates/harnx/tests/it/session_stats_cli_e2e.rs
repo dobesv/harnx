@@ -171,6 +171,8 @@ fn fixture_config(url: &str) -> Config {
             name: CLUSTER.to_string(),
             url: url.to_string(),
             token: None,
+            user: None,
+            password: None,
             replicas: None,
             tls: None,
             tls_cert: None,

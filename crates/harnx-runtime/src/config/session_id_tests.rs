@@ -320,6 +320,8 @@ async fn isolated_session_config() -> Option<(
         name: TEST_CLUSTER.to_string(),
         url,
         token: None,
+        user: None,
+        password: None,
         replicas: Some(1),
         tls: None,
         tls_cert: None,

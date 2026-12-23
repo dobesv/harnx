@@ -5188,6 +5188,7 @@ dependencies = [
  "harnx-core",
  "harnx-test-bins",
  "log",
+ "percent-encoding",
  "rcgen",
  "rustls-native-certs",
  "rustls-pemfile",

@@ -279,6 +279,8 @@ fn admin_config(url: &str) -> Config {
             name: "local".into(),
             url: url.into(),
             token: None,
+            user: None,
+            password: None,
             replicas: Some(1),
             tls: Some(false),
             tls_cert: None,

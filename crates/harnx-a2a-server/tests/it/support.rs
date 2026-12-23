@@ -77,6 +77,8 @@ impl Drop for EnvGuard {
     }
 }
 
+const BROKER_LOG: &str = "nats-server.log";
+
 pub(super) struct Broker {
     child: Child,
     _dir: tempfile::TempDir,
@@ -155,6 +157,7 @@ impl Broker {
             let path = dir.path().join("nats.conf");
             std::fs::write(&path, config)?;
             command.arg("--config").arg(path);
+            command.arg("--log").arg(dir.path().join(BROKER_LOG));
         }
         let child = command
             .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
@@ -166,6 +169,20 @@ impl Broker {
             .spawn()
             .context("required test broker")?;
         Ok(Self { child, _dir: dir })
+    }
+
+    /// The publishes and subscriptions this broker refused, from its log: the
+    /// client is told of one only through an event. Needs
+    /// [`Self::start_with_config`], which is what writes a log.
+    pub(super) fn permission_violations(&self) -> Result<Vec<String>> {
+        let log = std::fs::read_to_string(self._dir.path().join(BROKER_LOG))?;
+        Ok(log
+            .lines()
+            .filter(|line| {
+                line.contains("Publish Violation") || line.contains("Subscription Violation")
+            })
+            .map(str::to_owned)
+            .collect())
     }
 
     async fn wait_for_client(&mut self) -> Result<(String, async_nats::Client)> {
@@ -334,6 +351,8 @@ fn isolated_environment(root: &tempfile::TempDir, url: &str) -> Result<Vec<EnvGu
     for name in [
         "HARNX_CONFIG_FILE",
         "HARNX_NATS_SERVER",
+        "HARNX_NATS_USER",
+        "HARNX_NATS_PASSWORD",
         "HARNX_NATS_TLS",
         "HARNX_NATS_TLS_CERT",
         "HARNX_NATS_TLS_KEY",

@@ -144,6 +144,8 @@ pub(super) fn test_nats_server_config(
         name: cluster.to_string(),
         url,
         token: Some(token),
+        user: None,
+        password: None,
         replicas: Some(1),
         tls: None,
         tls_cert: None,

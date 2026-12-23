@@ -78,6 +78,8 @@ impl Fixture {
                 name: "local".to_string(),
                 url: self._server.url().to_string(),
                 token: None,
+                user: None,
+                password: None,
                 replicas: None,
                 tls: None,
                 tls_cert: None,

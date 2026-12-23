@@ -171,6 +171,8 @@ pub(super) async fn delete_history(f: &Fixture) -> Result<()> {
             name: "local".into(),
             url: f._nats.url().into(),
             token: None,
+            user: None,
+            password: None,
             replicas: None,
             tls: None,
             tls_cert: None,

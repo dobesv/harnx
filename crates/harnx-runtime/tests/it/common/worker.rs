@@ -127,6 +127,8 @@ pub fn local_nats_config(spec: NatsServerSpec<'_>) -> Config {
             name: spec.name.to_string(),
             url: spec.url.to_string(),
             token: spec.token.map(str::to_string),
+            user: None,
+            password: None,
             replicas: None,
             tls: None,
             tls_cert: None,

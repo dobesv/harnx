@@ -9,7 +9,7 @@
 //! A cached client keeps the settings it was built with. Its TLS config is
 //! read once, so `tls_cert`, `tls_key` and `tls_ca` files rotated in place
 //! take effect only after a restart. A config that names a different `url`
-//! or token for the cluster is a different key: the next connect opens a new
+//! or login for the cluster is a different key: the next connect opens a new
 //! client, and the old one stays open, reconnecting, until the process
 //! exits. The managed local broker is not shared.
 use super::NatsServerConfig;
@@ -78,6 +78,8 @@ impl From<&NatsServerConfig> for ClientKey {
             name: _,
             url,
             token,
+            user,
+            password,
             // Session identity and bucket replicas: not the socket.
             user_id: _,
             replicas: _,
@@ -94,6 +96,8 @@ impl From<&NatsServerConfig> for ClientKey {
             (
                 url,
                 token,
+                user,
+                password,
                 tls,
                 tls_cert,
                 tls_key,
@@ -286,6 +290,8 @@ mod tests {
             name: "test".into(),
             url: url.into(),
             token: token.map(str::to_owned),
+            user: None,
+            password: None,
             user_id: None,
             replicas: None,
             tls: None,
@@ -598,6 +604,22 @@ mod tests {
             .await
             .expect_err("the broker is gone");
         assert!(error.is::<RecoveryDeadlineExceeded>(), "{error:#}");
+    }
+
+    /// Sharing across users would run one user's requests with another's
+    /// permissions.
+    #[test]
+    fn different_users_and_passwords_are_different_keys() {
+        let key = |user: &str, password: &str| {
+            ClientKey::from(&NatsServerConfig {
+                user: Some(user.into()),
+                password: Some(password.into()),
+                ..server("nats://127.0.0.1:1", None)
+            })
+        };
+        assert!(key("a", "x") == key("a", "x"));
+        assert!(key("a", "x") != key("b", "x"));
+        assert!(key("a", "x") != key("a", "y"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

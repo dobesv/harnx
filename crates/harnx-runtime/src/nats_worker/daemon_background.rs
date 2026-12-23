@@ -81,13 +81,11 @@ async fn start_local_tool_servers(
     }
     let result = async {
         let server = resolve_local_nats_server_config().await?;
-        let token = server
-            .token
-            .as_deref()
-            .context("local NATS tool servers require HARNX_NATS_TOKEN")?;
-        let start = ToolServerStartConfig::new(client, instance_id.clone(), &server.url, token)
-            .with_replicas(server.replicas)
-            .with_broker_settings(&harnx_nats_common::connect::NatsEndpoint::from(&server));
+        let start = ToolServerStartConfig::for_endpoint(
+            client,
+            instance_id.clone(),
+            &harnx_nats_common::connect::NatsEndpoint::from(&server),
+        );
         ToolServerSupervisor::start_local(start, servers)
             .await
             .context("start local NATS tool servers")
@@ -116,10 +114,7 @@ pub async fn start_local_tool_servers_for_test(
 ) -> Option<ToolServerSupervisor> {
     let servers = configured_worker_services(config);
     let server = resolve_local_nats_server_config().await.ok()?;
-    let token = server.token.as_deref()?;
-    let client = async_nats::ConnectOptions::new()
-        .token(token.to_string())
-        .connect(&server.url)
+    let client = crate::config::Config::connect_nats_server(&server)
         .await
         .ok()?;
     let instance_id = harnx_core::instance::ServerScope::new();

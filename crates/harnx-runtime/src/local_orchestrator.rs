@@ -19,8 +19,9 @@ use harnx_core::child_process::ChildProcessManager;
 use harnx_core::event::{AgentEvent, NoticeEvent};
 use harnx_core::sink::emit_agent_event;
 use harnx_nats_common::connect::{
-    HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV, HARNX_NATS_REPLICAS_ENV, HARNX_NATS_TLS_CA_ENV,
-    HARNX_NATS_TLS_CERT_ENV, HARNX_NATS_TLS_ENV, HARNX_NATS_TLS_KEY_ENV,
+    HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV, HARNX_NATS_PASSWORD_ENV, HARNX_NATS_REPLICAS_ENV,
+    HARNX_NATS_TLS_CA_ENV, HARNX_NATS_TLS_CERT_ENV, HARNX_NATS_TLS_ENV, HARNX_NATS_TLS_KEY_ENV,
+    HARNX_NATS_USER_ENV,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -570,6 +571,8 @@ pub fn build_local_worker_command(
         .arg("--manage-servers")
         .env(HARNX_NATS_URL_ENV, nats_url)
         .env(HARNX_NATS_TOKEN_ENV, nats_token)
+        .env_remove(HARNX_NATS_USER_ENV)
+        .env_remove(HARNX_NATS_PASSWORD_ENV)
         .env_remove(HARNX_NATS_TLS_ENV)
         .env_remove(HARNX_NATS_TLS_CERT_ENV)
         .env_remove(HARNX_NATS_TLS_KEY_ENV)
@@ -803,6 +806,8 @@ mod tests {
             )
         );
         for name in [
+            HARNX_NATS_USER_ENV,
+            HARNX_NATS_PASSWORD_ENV,
             HARNX_NATS_TLS_ENV,
             HARNX_NATS_TLS_CERT_ENV,
             HARNX_NATS_TLS_KEY_ENV,

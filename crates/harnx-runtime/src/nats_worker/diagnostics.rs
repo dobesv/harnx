@@ -11,13 +11,11 @@
 use super::daemon_background::configured_worker_services;
 use super::tool_registry::ensure_registry_bucket;
 use super::tool_supervisor::{ToolServerStartConfig, ToolServerSupervisor};
-use crate::config::{
-    resolve_local_nats_server_config, GlobalConfig, ToolServerConfig, HARNX_NATS_TOKEN_ENV,
-    HARNX_NATS_URL_ENV,
-};
+use crate::config::{nats_server_from_env, GlobalConfig, ToolServerConfig, LOCAL_CLUSTER_KEY};
 use anyhow::{Context, Result};
 use futures_util::TryStreamExt;
 use harnx_core::instance::ServerScope;
+use harnx_nats_common::connect::NatsEndpoint;
 use harnx_toolset::{server_identity_token, Registration};
 use harnx_toolset_server::registration_key;
 use std::collections::HashMap;
@@ -50,41 +48,30 @@ pub async fn diagnose_tool_servers(config: &GlobalConfig) -> Result<String> {
     // starts a shared server on its fallback path and drops the owner before
     // returning, which kills it again; the worker never notices because its
     // supervisor always hands it a broker through the environment.
-    let owned_broker = match (
-        std::env::var(HARNX_NATS_URL_ENV).ok(),
-        std::env::var(HARNX_NATS_TOKEN_ENV).ok(),
-    ) {
-        (Some(_), Some(_)) => None,
-        _ => Some(
-            crate::nats_local_server::ensure_shared_server()
-                .await
-                .context("start the shared local NATS broker")?,
-        ),
-    };
+    //
     // The auto-managed embedded broker is always single-node and TLS-less, so
     // only a full environment handoff to a real cluster ever has a replica
-    // count or TLS settings to carry into the spawned tool servers below.
-    let (url, token, replicas, tls_endpoint) = match &owned_broker {
-        Some(server) => (
-            server.url.clone(),
-            server.token.clone(),
-            None,
-            harnx_nats_common::connect::NatsEndpoint::default(),
-        ),
+    // count, a user or TLS settings to carry into the spawned tool servers.
+    let handoff = nats_server_from_env().context("resolve the local NATS broker")?;
+    let (owned_broker, endpoint) = match handoff {
+        Some(server) => (None, NatsEndpoint::from(&server)),
         None => {
-            let local = resolve_local_nats_server_config()
+            let broker = crate::nats_local_server::ensure_shared_server()
                 .await
-                .context("resolve the local NATS broker")?;
-            let tls_endpoint = harnx_nats_common::connect::NatsEndpoint::from(&local);
-            let token = local.token.clone().context("local NATS requires a token")?;
-            (local.url, token, local.replicas, tls_endpoint)
+                .context("start the shared local NATS broker")?;
+            let endpoint = NatsEndpoint {
+                name: LOCAL_CLUSTER_KEY.to_string(),
+                url: broker.url.clone(),
+                token: Some(broker.token.clone()),
+                ..Default::default()
+            };
+            (Some(broker), endpoint)
         }
     };
-    let client = async_nats::ConnectOptions::new()
-        .token(token.clone())
-        .connect(&url)
+    let client = endpoint
+        .connect()
         .await
-        .with_context(|| format!("connect to the local NATS broker at {url}"))?;
+        .context("connect to the local NATS broker")?;
     let instance_id = ServerScope::new();
 
     let mut report = format!(
@@ -94,16 +81,15 @@ pub async fn diagnose_tool_servers(config: &GlobalConfig) -> Result<String> {
         DIAGNOSE_TIMEOUT.as_secs()
     );
 
-    let start = ToolServerStartConfig::new(client.clone(), instance_id.clone(), &url, &token)
-        .inheriting_child_output()
-        .with_replicas(replicas)
-        .with_broker_settings(&tls_endpoint);
+    let start = ToolServerStartConfig::for_endpoint(client.clone(), instance_id.clone(), &endpoint)
+        .inheriting_child_output();
     let began = Instant::now();
     let supervisor =
         ToolServerSupervisor::start_local_with_timeout(start, &servers, DIAGNOSE_TIMEOUT).await?;
     let elapsed = began.elapsed();
 
-    let registered = registered_tool_counts(&client, &instance_id, replicas.unwrap_or(1)).await;
+    let registered =
+        registered_tool_counts(&client, &instance_id, endpoint.resolved_replicas()).await;
     let outcomes = collect_outcomes(&servers, &registered);
     render_outcomes(&mut report, &outcomes, elapsed);
     drop(supervisor);

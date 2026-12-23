@@ -38,6 +38,7 @@ use harnx_runtime::{
 use std::time::Duration;
 
 mod flow_control;
+mod turns;
 
 pub const TASK_STREAM_NAME: &str = "HARNX_A2A_TASK_EVENTS";
 
@@ -77,9 +78,9 @@ async fn ensure_task_events_stream(
 async fn pin_nats_server_version_and_capabilities() -> Result<()> {
     harnx_core::require_nextest();
     let config = load_permissions_config();
-    let (_broker, _, admin_client) = Broker::start_with_config(&config).await?;
+    let (_broker, _, client) = Broker::start_with_config(&config).await?;
 
-    let info = admin_client.server_info();
+    let info = client.server_info();
     assert_eq!(
         info.version, "2.15.3",
         "nats-server must be pinned to 2.15.3"
@@ -250,7 +251,7 @@ async fn backend_permissions_flow() -> Result<()> {
     )
     .await?;
 
-    backend_cannot_list_or_delete_cohort_streams(&client, &mut error_rx).await?;
+    backend_cannot_do_the_workers_part(&client, &mut error_rx).await?;
 
     // 9. Negative: Backend attempting unapproved subject
     expect_permissions_violation(
@@ -266,12 +267,20 @@ async fn backend_permissions_flow() -> Result<()> {
 }
 
 /// The backend neither lists streams nor deletes a cohort stream: only the
-/// worker's sweeps do either.
-async fn backend_cannot_list_or_delete_cohort_streams(
+/// worker's sweeps do either. Nor may it use the work queue's consumer. The
+/// grants for reading session logs cover any stream, so only the deny list
+/// keeps it from taking or losing the workers' activations.
+async fn backend_cannot_do_the_workers_part(
     client: &async_nats::Client,
     error_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
-    expect_permissions_violation(client, error_rx, "$JS.API.STREAM.LIST", "{}").await?;
+    for subject in [
+        "$JS.API.STREAM.LIST",
+        "$JS.API.CONSUMER.MSG.NEXT.WORK_NOTIFY_runner.workers",
+        "$JS.API.CONSUMER.DELETE.WORK_NOTIFY_runner.workers",
+    ] {
+        expect_permissions_violation(client, error_rx, subject, "{}").await?;
+    }
     let location = CohortLocation::mint(Some("test-agent"), "backend_perm_session", Utc::now())?;
     expect_permissions_violation(
         client,
@@ -522,10 +531,8 @@ async fn worker_cohort_stream_flow() -> Result<()> {
 /// The requests both hourly sweeps make to find session logs: the stream
 /// listing `list_orphan_session_streams` makes (`$JS.API.STREAM.LIST`), then
 /// each cohort stream's first-entry subjects, the leader read its prefix
-/// listing makes. The product function is not called: it connects through a
-/// runtime configuration, which authenticates with a token or a TLS
-/// certificate. async-nats does not send a user and password written in the
-/// URL, so here it would connect as the anonymous admin and prove nothing.
+/// listing makes. The product function is not called: it opens its own
+/// connection, whose permission errors this test couldn't see.
 async fn sweep_listing(js: &jetstream::Context) -> Result<Vec<String>> {
     let names: Vec<String> = js
         .streams()

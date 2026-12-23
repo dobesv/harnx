@@ -219,6 +219,11 @@ whichever process launched them.
   routing; use `HARNX_NATS_SERVER` to join an external cluster.
 - `HARNX_NATS_TOKEN` — token auth for that connection. Front-ends ignore this variable
   for `__local__` routing; use `HARNX_NATS_SERVER` to join an external cluster.
+- `HARNX_NATS_USER` and `HARNX_NATS_PASSWORD` — the login for a broker that
+  names its users. Set both or neither. Credentials written in
+  `HARNX_NATS_URL` (`nats://user:password@host`, or `nats://token@host`) work
+  too; these variables and `HARNX_NATS_TOKEN` win over them. See
+  [Broker login](nats/setup.md#broker-login).
 - `HARNX_NATS_SERVER` — names a cluster from `nats_servers/<name>.yaml` for front-ends (`harnx`, `harnx-serve`). Runs the front-end as a pure client without starting a local `nats-server`, worker, or tool servers. Bare agent names route to that cluster as `<agent>@<name>`. Local (`__local__`) agents are unavailable in this mode. When unset, front-ends self-host a local broker and worker and ignore operator `HARNX_NATS_URL`/`HARNX_NATS_TOKEN` for `__local__` routing.
 - `HARNX_NATS_TLS`, `HARNX_NATS_TLS_CERT`, `HARNX_NATS_TLS_KEY`, `HARNX_NATS_TLS_CA` — TLS settings, matching the keys in `nats_servers/<cluster>.yaml`.
 - `HARNX_NATS_IGNORE_DISCOVERED_SERVERS` — ignore the peers a clustered broker
