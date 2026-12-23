@@ -558,7 +558,7 @@ async fn assert_imposter_rejected(f: &Fixture, handle: &PromptHandle) -> Result<
 
 #[tokio::test]
 async fn send_to_busy_session_joins_active_turn_and_replays_identically() -> Result<()> {
-    let f = Fixture::new(json!({"message": "work", "session_id": "busy"})).await?;
+    let f = Fixture::new(json!({"message": "work", "session_id": "busy-1"})).await?;
     let (accepted, _) = f.send().await?;
     let storage =
         harnx_core::session_identity::session_key(Some("helper"), &accepted.handle.session_id);
@@ -617,7 +617,7 @@ async fn send_to_busy_session_joins_active_turn_and_replays_identically() -> Res
     let context = joining_context(&f, &joining).await?;
     let (retry, _) = dispatch_send(
         &f.toolset,
-        json!({"message": "changed retry", "timeout_secs": 1234, "session_id": "busy"}),
+        json!({"message": "changed retry", "timeout_secs": 1234, "session_id": "busy-1"}),
         CancellationToken::new(),
         context,
     )

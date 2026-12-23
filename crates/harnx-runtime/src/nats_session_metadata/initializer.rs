@@ -35,8 +35,8 @@ pub struct SessionInitializer {
     /// cohort. It is only a request: the creation functions resolve it
     /// through `SessionMetadataStore::creation_initializer`, which turns
     /// cohort into legacy on a server too old for it and refuses an agent
-    /// name that can't form a stream name. A session that exists keeps the
-    /// layout its record names, whatever this asks for.
+    /// name that can't form a `SessionRef` or a stream name. A session that
+    /// exists keeps the layout its record names, whatever this asks for.
     log_layout: SessionLogLayout,
 }
 
@@ -46,13 +46,13 @@ impl SessionInitializer {
         harnx_core::session_identity::session_key(self.agent_name(), session_id)
     }
 
-    /// Get the SessionRef for this initializer + session id.
-    pub fn session_ref(&self, session_id: &str) -> SessionRef {
+    /// Get the SessionRef for this initializer + session id. Fails when the
+    /// agent name or the ID has characters a `SessionRef` can't carry.
+    pub fn session_ref(&self, session_id: &str) -> Result<SessionRef> {
         SessionRef::new(
             self.agent_name().map(|s| s.to_string()),
             session_id.to_string(),
         )
-        .expect("session_id is valid")
     }
 
     /// An initializer for `agent` with nothing else set, such as one rebuilt

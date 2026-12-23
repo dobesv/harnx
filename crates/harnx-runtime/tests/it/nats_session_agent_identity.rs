@@ -7,7 +7,7 @@ use harnx_runtime::{
     nats_admin::delete_remote_session,
     nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease},
     nats_session_log::NatsSessionLog,
-    nats_session_metadata::SessionMetadataStore,
+    nats_session_metadata::{SessionMetadata, SessionMetadataStore},
     session_log_layout::SessionLogLayout,
     NatsSession, NatsSessionConfig, SessionActivationRoute, SessionInitializer,
 };
@@ -100,7 +100,7 @@ async fn upload_shared_attachment(
         harnx_core::crypto::base64_encode(b"review attachment")
     );
     let beta_cid = harnx_core::attachments::cid_for_data_url_with_session(
-        &sessions[1].session_ref(),
+        &sessions[1].session_ref()?,
         &data_url,
     );
     for session in sessions {
@@ -110,7 +110,11 @@ async fn upload_shared_attachment(
             },
         }]);
         harnx_runtime::nats_attachments::externalize_message_attachments(
-            harnx_runtime::nats_attachments::AttachmentLocation::new(js, 1, &session.session_ref()),
+            harnx_runtime::nats_attachments::AttachmentLocation::new(
+                js,
+                1,
+                &session.session_ref()?,
+            ),
             &mut content,
             None,
         )
@@ -135,32 +139,114 @@ async fn reserved_inline_name_cannot_create_a_named_session() -> Result<()> {
             harnx_runtime::utils::create_abort_signal(),
         )
     };
-    // A new session asks for a cohort log, whose stream name the reserved
-    // name can't form, so it is refused before any record is built.
-    let error = create(config(name))
-        .await
-        .err()
-        .expect("reserved inline name must not create a second storage identity");
-    assert!(
-        format!("{error:#}").contains(&format!("cannot create a session for agent '{name}'")),
-        "{error:#}"
-    );
-    // A legacy log names no stream after the agent, so a legacy request
-    // reaches the record's validation, which refuses the reserved name too.
     let mut legacy = config(name);
     legacy.initializer = legacy
         .initializer
         .with_log_layout(SessionLogLayout::Legacy)?;
-    let error = create(legacy)
-        .await
-        .err()
-        .expect("reserved inline name must not create a second storage identity");
-    assert!(
-        format!("{error:#}").contains("reserved inline-agent name"),
-        "{error:#}"
-    );
+    // Refused for either log layout, before any record is built.
+    for config in [config(name), legacy] {
+        let error = create(config)
+            .await
+            .err()
+            .expect("reserved inline name must not create a second storage identity");
+        assert!(
+            format!("{error:#}").contains(&format!("cannot create a session for agent '{name}'")),
+            "{error:#}"
+        );
+    }
     let metadata = SessionMetadataStore::ensure(&js, 1).await?;
     assert!(metadata.list().await?.is_empty());
+    Ok(())
+}
+
+/// Agent and session ID pairs a `SessionRef` refuses, with the text the error
+/// must carry for each.
+const REFUSED_IDENTITIES: [(&str, &str, &str); 3] = [
+    ("a.b", "review-12345", "A-Za-z0-9"),
+    ("alpha", "bad.id1", "A-Za-z0-9_-"),
+    ("alpha", "demo", "min 6 chars"),
+];
+
+fn identity_config(
+    agent: &str,
+    session_id: &str,
+    layout: SessionLogLayout,
+) -> Result<NatsSessionConfig> {
+    let mut config = config(agent);
+    config.session_id = Some(session_id.into());
+    config.initializer = config.initializer.with_log_layout(layout)?;
+    Ok(config)
+}
+
+#[tokio::test]
+async fn an_unusable_agent_name_or_session_id_creates_no_record() -> Result<()> {
+    let Some(server) = common::spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let client = async_nats::connect(server.url()).await?;
+    let js = async_nats::jetstream::new(client.clone());
+    for (agent, session_id, expected) in REFUSED_IDENTITIES {
+        for layout in [SessionLogLayout::Cohort, SessionLogLayout::Legacy] {
+            let error = NatsSession::new(
+                identity_config(agent, session_id, layout)?,
+                client.clone(),
+                js.clone(),
+                harnx_runtime::utils::create_abort_signal(),
+            )
+            .await
+            .err()
+            .with_context(|| format!("{agent}/{session_id} was created"))?;
+            let message = format!("{error:#}");
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+    let metadata = SessionMetadataStore::ensure(&js, 1).await?;
+    assert!(metadata.list().await?.is_empty());
+    Ok(())
+}
+
+/// Earlier releases could create these records. The session still opens, and a
+/// prompt to it fails without reaching the log.
+#[tokio::test]
+async fn a_prompt_to_an_existing_unusable_session_fails() -> Result<()> {
+    let Some(server) = common::spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let client = async_nats::connect(server.url()).await?;
+    let js = async_nats::jetstream::new(client.clone());
+    let metadata = SessionMetadataStore::ensure(&js, 1).await?;
+    let input = harnx_runtime::config::Input::new(
+        "hello".into(),
+        ("hello".into(), Vec::new()),
+        Default::default(),
+    );
+    for (agent, session_id, expected) in REFUSED_IDENTITIES {
+        let config = identity_config(agent, session_id, SessionLogLayout::Legacy)?;
+        metadata
+            .create(&SessionMetadata::new(
+                session_id,
+                config.initializer.clone(),
+            ))
+            .await?
+            .context("record already existed")?;
+        let session = NatsSession::new(
+            config,
+            client.clone(),
+            js.clone(),
+            harnx_runtime::utils::create_abort_signal(),
+        )
+        .await?
+        .with_external_admission();
+        let error = session
+            .admit_input(&input, None)
+            .await
+            .err()
+            .with_context(|| format!("{agent}/{session_id} admitted a prompt"))?;
+        let message = format!("{error:#}");
+        assert!(message.contains(expected), "{message}");
+        let log = NatsSessionLog::new_with_replicas(js.clone(), session.storage_key(), 1);
+        assert!(log.load_events_async().await?.is_empty());
+    }
     Ok(())
 }
 
@@ -244,7 +330,7 @@ async fn assert_beta_survived_deletion(
     let beta_log = NatsSessionLog::new_with_replicas(js.clone(), beta.storage_key(), 1);
     let hydrated = tempfile::tempdir()?;
     harnx_runtime::nats_attachments::hydrate_attachment_refs(
-        harnx_runtime::nats_attachments::AttachmentLocation::new(js, 1, &beta.session_ref()),
+        harnx_runtime::nats_attachments::AttachmentLocation::new(js, 1, &beta.session_ref()?),
         hydrated.path(),
         std::slice::from_ref(attachment_cid),
     )
