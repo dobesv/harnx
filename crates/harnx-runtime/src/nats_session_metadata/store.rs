@@ -19,7 +19,6 @@ mod run_limits;
 
 pub use a2a::{a2a_message_key, a2a_session_prefix, a2a_task_key, a2a_tasks_prefix};
 pub use a2a_index::{a2a_task_index_key, TaskIndex, TaskIndexEntry, TaskState};
-pub(crate) use creation::UnnamableAgent;
 pub(super) use extension_validation::validate_extensions;
 pub use extensions::SessionExtensionUpdate;
 pub use keys::{
@@ -30,6 +29,14 @@ pub use listing::{SessionSnapshot, SnapshotEntry};
 pub use lookup::metadata_belongs_to_agent;
 pub use mutation::is_cas_conflict;
 pub(in crate::nats_session_metadata) use mutation::{is_wrong_last_revision, PatchGuard};
+
+/// Whether a bucket failed to open because it doesn't exist.
+// qual:allow(coupling, deh) reason: "async-nats keeps the failed stream lookup only as the bucket error's source."
+fn bucket_missing(error: &jetstream::context::KeyValueError) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<jetstream::context::GetStreamError>())
+        .is_some_and(|lookup| crate::nats_admin::stream_missing(&lookup.kind()))
+}
 
 #[derive(Clone, Debug)]
 pub struct SessionMetadataStore {
@@ -53,7 +60,7 @@ impl SessionMetadataStore {
             .await;
         let store = match create {
             Ok(store) => store,
-            Err(_) => {
+            Err(create_error) => {
                 if let Err(error) = harnx_nats_common::registry::reconcile_bucket(
                     jetstream,
                     SESSION_METADATA_BUCKET,
@@ -66,15 +73,24 @@ impl SessionMetadataStore {
                         "could not reconcile config for bucket '{SESSION_METADATA_BUCKET}': {error:#}"
                     );
                 }
-                jetstream
-                    .get_key_value(SESSION_METADATA_BUCKET)
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .with_context(|| {
-                        format!(
-                            "Failed to open session metadata bucket '{SESSION_METADATA_BUCKET}'"
-                        )
-                    })?
+                match jetstream.get_key_value(SESSION_METADATA_BUCKET).await {
+                    Ok(store) => store,
+                    // That it is missing only says that creating it failed.
+                    Err(error) if bucket_missing(&error) => {
+                        return Err(create_error).with_context(|| {
+                            format!(
+                                "Failed to create session metadata bucket '{SESSION_METADATA_BUCKET}'"
+                            )
+                        })
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "Failed to open session metadata bucket '{SESSION_METADATA_BUCKET}'"
+                            )
+                        })
+                    }
+                }
             }
         };
         Ok(Self {

@@ -6,7 +6,7 @@ use super::{MetadataRecord, SessionInitializer, SessionMetadata, SessionMetadata
 use crate::session_log_layout::{
     agent_label, cohort_logs_supported, SessionLogLayout, COHORT_LOGS_MIN_SERVER,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set once the process has warned that its server is too old for cohort
@@ -58,25 +58,6 @@ impl SessionMetadataStore {
     }
 }
 
-/// A new session refused because its agent's name can't form a cohort
-/// stream's label. Typed so that a caller retrying failures that may pass,
-/// such as a broker still starting, can return this one at once: every
-/// attempt is refused the same way.
-#[derive(Debug)]
-pub(crate) struct UnnamableAgent {
-    agent: String,
-    reason: String,
-}
-
-impl std::fmt::Display for UnnamableAgent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { agent, reason } = self;
-        write!(f, "cannot create a session for agent '{agent}': {reason}")
-    }
-}
-
-impl std::error::Error for UnnamableAgent {}
-
 /// The layout a session asking for `requested` is created with, on a server
 /// reporting `server_version`, for `agent`. An old server never refuses a
 /// name: its sessions are legacy, whose stream name doesn't carry it.
@@ -88,9 +69,9 @@ fn creation_layout(
     if requested == SessionLogLayout::Legacy || !cohort_logs_supported(server_version) {
         return Ok(SessionLogLayout::Legacy);
     }
-    agent_label(agent).map_err(|reason| UnnamableAgent {
-        agent: agent.unwrap_or_default().to_owned(),
-        reason: reason.to_string(),
+    agent_label(agent).map_err(|reason| {
+        let agent = agent.unwrap_or_default();
+        anyhow!("cannot create a session for agent '{agent}': {reason}")
     })?;
     Ok(SessionLogLayout::Cohort)
 }
