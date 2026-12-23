@@ -1,7 +1,7 @@
 //! AG-UI projection of the shared default transcript view.
 
 use crate::history_projection::{
-    project_message, HistoryReasoning, HistoryRuntimeNotes, HistoryToolCoalesce,
+    project_message, HistoryReasoning, HistoryRuntimeNotes, HistoryToolCoalesce, StableIds,
 };
 use ag_ui_core::{
     event::{BaseEvent, CustomEvent, Event},
@@ -89,9 +89,13 @@ impl From<Vec<AgUiMessage>> for HistorySnapshot {
 
 impl HistorySnapshot {
     pub(crate) fn from_messages(history: &[Message]) -> Self {
+        Self::project(history.to_vec(), StableIds::for_messages())
+    }
+
+    fn project(history: Vec<Message>, mut ids: StableIds) -> Self {
         let mut snapshot = Self::from(Vec::with_capacity(history.len()));
-        for (ordinal, message) in history.iter().enumerate() {
-            let projected = project_message(message, ordinal);
+        for (ordinal, mut message) in history.into_iter().enumerate() {
+            let projected = project_message(&mut message, ordinal, &mut ids);
             snapshot.messages.extend(projected.rows);
             snapshot.reasoning.extend(projected.reasoning);
             snapshot.tool_coalesce.extend(projected.tool_coalesce);
@@ -107,7 +111,8 @@ impl HistorySnapshot {
     ) -> anyhow::Result<Self> {
         let view = default_view(entries)?;
         let session = replay_history(&view.entries, base, preserve_pending)?;
-        Ok(Self::from_messages(&session.messages).with_compaction(view.compaction))
+        let ids = StableIds::for_replay(&view.entries);
+        Ok(Self::project(session.messages, ids).with_compaction(view.compaction))
     }
 
     fn with_compaction(mut self, marker: Option<CompactionMarker>) -> Self {
