@@ -13,7 +13,6 @@
 //! the next call reconnects in-process under a single-flight lock. Exiting is
 //! not an option: the worker's supervisor doesn't respawn exited children.
 
-mod challenge;
 mod toolset;
 mod upstream;
 

@@ -11,6 +11,7 @@
 //! registrations, and shares HTTP auth, TLS, and redaction helpers with
 //! client-credentials mode.
 
+mod challenge;
 pub mod cli;
 pub mod client_credentials;
 pub mod client_handler;

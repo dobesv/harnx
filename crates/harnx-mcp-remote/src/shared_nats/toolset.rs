@@ -106,11 +106,11 @@ impl SharedToolset {
     /// modes forward it so the user can answer it, with the configured
     /// credentials redacted from its display text, or withhold it when a
     /// credential sits in its link or surface structure; see
-    /// [`super::challenge`].
+    /// [`crate::challenge`].
     fn input_required(&self, challenge: Box<harnx_toolset::ToolInputRequired>) -> ToolInvokeError {
         self.challenge_auth().map_or_else(
             || ToolInvokeError::Recoverable(WITHHELD_INPUT_REQUEST.into()),
-            |auth| super::challenge::forward(challenge, auth),
+            |auth| crate::challenge::forward(challenge, auth),
         )
     }
 
@@ -529,7 +529,7 @@ mod tests {
         let toolset = answering(false, crate::fake_mrtr_upstream::harnx_challenge(&leaky)).await;
         assert_eq!(
             recoverable_text(call_error(&toolset).await),
-            super::super::challenge::WITHHELD_CREDENTIAL_CHALLENGE
+            crate::challenge::WITHHELD_CREDENTIAL_CHALLENGE
         );
     }
 
@@ -589,7 +589,7 @@ mod tests {
         let toolset = answering(false, crate::fake_mrtr_upstream::harnx_challenge(&leaky)).await;
         assert_eq!(
             recoverable_text(call_error(&toolset).await),
-            super::super::challenge::WITHHELD_CREDENTIAL_CHALLENGE
+            crate::challenge::WITHHELD_CREDENTIAL_CHALLENGE
         );
     }
 

@@ -69,6 +69,8 @@ Behavior to plan for:
 
 `--mcp-stdio` makes the binary a stdio-to-HTTP proxy: you can treat a remote HTTP-based MCP server as if it were running locally via stdio. It handles transport negotiation and authentication for forwarded MCP capabilities such as tools, prompts, and resources. It needs no NATS and no `--name`.
 
+The proxy never follows HTTP redirects, so the bearer token, `--header` values and request bodies only reach the configured `--url`. If the upstream redirects (for example from `/mcp` to `/mcp/`), set `--url` to the final address.
+
 ### Connection Lifecycle
 
 The upstream connection opens lazily, on the first request that needs it. Legacy clients connect at the `initialize` handshake as before; MCP 2026-07-28 discover-flow clients never send `initialize`, so their first `tools/list`, `tools/call`, `prompts/list`, or `resources/list` connects on demand. Concurrent first requests share one connection attempt, a failed attempt is retried on the next request, and shutdown cancels a connect that is still in progress. In this stdio proxy mode there is no deadline on the upstream handshake: if the upstream accepts the connection but never answers, requests block until shutdown. (Shared and native modes bound their connects instead: shared mode a 10-second startup budget, native mode a 30-second handshake budget and an 80-second credential-refresh budget, so a stalled upstream can't hold a startup or a per-user pool slot indefinitely.)
@@ -320,6 +322,11 @@ Native-mode flags:
 In native mode `--bearer-token` and auth values in `--header` are rejected at
 startup, so no process-wide credential can act as a fallback for another
 user's calls.
+
+The credential in use is removed from upstream error text, tool results and
+input requests. An input request that contains it in a link or in the form's
+structure or data is withheld, by the same rules as in [shared
+mode](#shared-nats-mode-default).
 
 Instances refresh user registrations every 30 seconds. Each instance also
 adopts live registrations whose catalog and active credential have the same

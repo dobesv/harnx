@@ -1,6 +1,6 @@
-//! Shared mode's upstream client refuses every redirect (`Policy::none()` in
-//! `static_credential_parts`): the bearer token, `--header` values and the
-//! request body never reach a redirect target, even on the same origin.
+//! The plain upstream clients of shared mode and `--mcp-stdio` refuse every
+//! redirect: the bearer token, `--header` values and the request body never
+//! reach a redirect target, even on the same origin.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,8 @@ use axum::Router;
 use clap::Parser;
 
 use crate::cli::Cli;
+use crate::client_handler::RemoteClientHandler;
+use crate::native::upstream_connector::connect_over;
 
 const API_KEY: &str = "redirect-api-key-4f1d";
 const BEARER: &str = "redirect-bearer-9c2e";
@@ -107,4 +109,38 @@ async fn shared_mode_refuses_every_redirect() {
     }
     assert_eq!(target.hits.load(Ordering::SeqCst), 0);
     assert!(target.credentials.lock().expect("lock").is_empty());
+}
+
+/// Drives the real `--mcp-stdio` transport: its first MCP request is
+/// redirected, so the connect fails and the target sees nothing.
+#[tokio::test]
+async fn stdio_mode_refuses_every_redirect() {
+    harnx_core::require_nextest();
+    let target = Arc::new(Target::default());
+    let base = redirecting_upstream(target.clone()).await;
+    let header = format!("x-api-key: {API_KEY}");
+    for path in ["/cross", "/same"] {
+        let url = format!("{base}{path}");
+        let cli = Cli::parse_from([
+            "harnx-mcp-remote",
+            "--mcp-stdio",
+            "--url",
+            &url,
+            "--bearer-token",
+            BEARER,
+            "--header",
+            &header,
+        ]);
+        let transport = crate::transport::build_transport(&cli)
+            .await
+            .expect("stdio transport");
+        let connected = connect_over(RemoteClientHandler, transport).await;
+        assert!(connected.is_err(), "{path}: a redirect is not an MCP reply");
+        assert_eq!(
+            *target.credentials.lock().expect("lock"),
+            Vec::<String>::new(),
+            "{path}"
+        );
+        assert_eq!(target.hits.load(Ordering::SeqCst), 0, "{path}");
+    }
 }

@@ -1,27 +1,29 @@
-//! What shared NATS mode forwards of an upstream MRTR challenge outside
-//! client-credentials mode (which withholds every challenge).
+//! What native mode and shared NATS mode forward of an upstream MRTR
+//! challenge. Client-credentials mode doesn't come here: it withholds every
+//! challenge.
 //!
-//! Every NATS caller sees the challenge, and the journal keeps it, so the
-//! process-wide credentials must not appear in it. Only text shown to the
-//! user is rewritten: the message, the summary and an A2UI surface's
-//! display strings. Rewriting anything else would change what the
-//! challenge does (a link's target, a component id, a data binding path,
-//! a data-model default or action context that is submitted back), so a
-//! credential there withholds the whole challenge instead.
+//! The challenge reaches the session transcript and the journal, and in
+//! shared mode every NATS caller, so the credentials in use must not appear
+//! in it. Only text shown to the user is rewritten: the message, the
+//! summary and an A2UI surface's display strings. Rewriting anything else
+//! would change what the challenge does (a link's target, a component id, a
+//! data binding path, a data-model default or action context that is
+//! submitted back), so a credential there withholds the whole challenge
+//! instead.
 //!
 //! `key` and `request_state` are a documented exception: they are routing
 //! data the upstream reads back on the rerun, so they are forwarded as the
-//! upstream wrote them, as native mode also does. They reach every NATS
-//! caller and the journal unredacted; upstreams should keep them opaque.
+//! upstream wrote them. They reach the caller and the journal unredacted;
+//! upstreams should keep them opaque.
 
 use harnx_toolset::{ToolInputRequired, ToolInvokeError};
 use serde_json::Value;
 
 use crate::native::toolset::json_redaction::has_secret;
 
-/// What a NATS caller sees instead of a challenge that quotes a configured
+/// What the caller sees instead of a challenge that quotes a configured
 /// credential in a link or in a surface's structure.
-pub(super) const WITHHELD_CREDENTIAL_CHALLENGE: &str =
+pub(crate) const WITHHELD_CREDENTIAL_CHALLENGE: &str =
     "the remote MCP server asked for input that quotes a configured credential in a link or form \
      structure, so harnx did not present it";
 
@@ -49,7 +51,7 @@ const URL_DECODE_ROUNDS: usize = 3;
 
 /// The challenge with credentials redacted from its display text, or a
 /// recoverable error when a credential sits where it can't be rewritten.
-pub(super) fn forward(
+pub(crate) fn forward(
     challenge: Box<ToolInputRequired>,
     auth: &dyn crate::UpstreamAuth,
 ) -> ToolInvokeError {

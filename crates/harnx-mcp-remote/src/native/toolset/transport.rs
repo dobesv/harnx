@@ -53,7 +53,8 @@ pub(crate) enum CallFailure {
     /// The response channel closed before the upstream answered.
     Exited,
     /// Already a harnx tool error: invalid arguments, cancellation, an MRTR
-    /// challenge or an unexpected response.
+    /// challenge or an unexpected response. A challenge is still as the
+    /// upstream wrote it, so each caller sanitizes it for its credential mode.
     Tool(ToolInvokeError),
     /// An MRTR input request harnx can't turn into a challenge. The text
     /// quotes upstream-controlled data (request keys, decode errors), so
@@ -65,7 +66,9 @@ pub(crate) enum CallFailure {
 /// responses and state ride beside the arguments, an upstream
 /// `input_required` becomes a harnx challenge, and cancellation is
 /// cooperative. Upstream-sourced text (JSON-RPC errors, tool result
-/// content) is redacted against the in-use credential first.
+/// content, challenge text) is redacted against the in-use credential first;
+/// a challenge that can't be redacted safely is withheld (see
+/// [`crate::challenge`]).
 ///
 /// `--tool-call-patch` rewrites the finished params (MRTR fields, `_meta`
 /// and trace context included) right before the send; a failure stops the
@@ -83,6 +86,9 @@ pub(super) async fn call_upstream(
         Err(CallFailure::Exited) => Err(ToolInvokeError::Fatal(
             "remote MCP server exited during call".into(),
         )),
+        Err(CallFailure::Tool(ToolInvokeError::InputRequired(challenge))) => {
+            Err(crate::challenge::forward(challenge, client.auth()))
+        }
         Err(CallFailure::Tool(error)) => Err(error),
         Err(CallFailure::UnusableInputRequest(text)) => Err(ToolInvokeError::Recoverable(
             client.redact(&text).into_owned(),
@@ -316,6 +322,82 @@ mod tests {
             panic!("expected a challenge, got {error:?}");
         };
         assert_eq!(challenge.key, "confirm");
+    }
+
+    async fn call_failure(response: rmcp::model::InputRequiredResult) -> ToolInvokeError {
+        let (_connection, client) = fake_client(response).await;
+        call_upstream(
+            &invocation(&[]),
+            &client,
+            &MessagePatches::default(),
+            "remote",
+        )
+        .await
+        .expect_err("an input request is not a result")
+    }
+
+    /// A challenge that quotes the in-use credential in its display text is
+    /// still presented, without the credential.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn challenge_text_is_redacted() {
+        harnx_core::require_nextest();
+        let message = format!("Send {SECRET} again?");
+        for response in [
+            crate::fake_mrtr_upstream::confirm_request(&message),
+            crate::fake_mrtr_upstream::form_request(&message),
+        ] {
+            let error = call_failure(response).await;
+            let ToolInvokeError::InputRequired(challenge) = error else {
+                panic!("expected a challenge, got {error:?}");
+            };
+            let text = serde_json::to_string(&challenge).expect("serializable");
+            assert!(text.contains("Send "), "{text}");
+            assert!(text.contains(" again?"), "{text}");
+            assert!(!text.contains(SECRET), "{text}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn secret_free_challenge_is_forwarded_unchanged() {
+        harnx_core::require_nextest();
+        let link = harnx_toolset::ToolInputRequired::url(
+            "login",
+            "https://login.example/start?session=abc%20def",
+            "Sign in",
+            json!({ "step": 2 }),
+        );
+        for response in [
+            crate::fake_mrtr_upstream::form_request("Which region?"),
+            crate::fake_mrtr_upstream::harnx_challenge(&link),
+        ] {
+            let expected =
+                harnx_toolset_server::mrtr::challenge_from_mrtr(&response).expect("presentable");
+            let error = call_failure(response).await;
+            let ToolInvokeError::InputRequired(challenge) = error else {
+                panic!("expected a challenge, got {error:?}");
+            };
+            assert_eq!(
+                serde_json::to_value(&challenge).expect("serializable"),
+                serde_json::to_value(&expected).expect("serializable")
+            );
+        }
+    }
+
+    /// Redacting a link would break it, so the challenge is withheld.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn challenge_with_the_credential_in_its_link_is_withheld() {
+        harnx_core::require_nextest();
+        let link = harnx_toolset::ToolInputRequired::url(
+            "login",
+            format!("https://login.example/start?token={SECRET}"),
+            "Sign in",
+            Value::Null,
+        );
+        let error = call_failure(crate::fake_mrtr_upstream::harnx_challenge(&link)).await;
+        let ToolInvokeError::Recoverable(text) = error else {
+            panic!("expected a recoverable error, got {error:?}");
+        };
+        assert_eq!(text, crate::challenge::WITHHELD_CREDENTIAL_CHALLENGE);
     }
 
     #[test]
