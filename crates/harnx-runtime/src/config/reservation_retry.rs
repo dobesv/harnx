@@ -24,7 +24,7 @@ type Cause = dyn std::error::Error + 'static;
 
 /// Repeat `attempt` until it succeeds, fails in a way a broker hand-off
 /// doesn't explain, or `deadline` passes. The timeout error carries the last
-/// attempt's failure as its cause.
+/// failure an attempt returned as its cause.
 pub(super) async fn reserve_until<T, F, Fut>(deadline: Instant, mut attempt: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -33,17 +33,15 @@ where
     let mut last_failure = None;
     loop {
         let attempt_deadline = deadline.min(Instant::now() + ATTEMPT_TIMEOUT);
-        let failure = match timeout_at(attempt_deadline, attempt()).await {
-            Ok(Err(error)) if may_pass(&error) => error,
+        match timeout_at(attempt_deadline, attempt()).await {
+            Ok(Err(error)) if may_pass(&error) => last_failure = Some(error),
             Ok(answer) => return answer,
-            Err(_) => anyhow!("the attempt did not finish in time"),
-        };
-        // An attempt the deadline cut short says less than the one before it.
-        if last_failure.is_none() || Instant::now() < deadline {
-            last_failure = Some(failure);
+            // An attempt cut short names no cause, so an earlier one that
+            // did stays the failure to report.
+            Err(_) => {}
         }
         if timeout_at(deadline, sleep(RETRY_DELAY)).await.is_err() {
-            let cause = last_failure.unwrap_or_else(|| anyhow!("no attempt was made"));
+            let cause = last_failure.unwrap_or_else(|| anyhow!("no attempt finished in time"));
             return Err(cause).context(TIMED_OUT);
         }
     }
@@ -234,11 +232,15 @@ mod tests {
         );
     }
 
+    /// The budget outlasts several attempts here, so some are cut short by
+    /// their own time limit and the last by the deadline.
     #[tokio::test(start_paused = true)]
-    async fn an_attempt_the_deadline_cuts_short_does_not_replace_the_last_failure() {
-        let first = Cell::new(true);
-        let error = reserve_until(Instant::now() + Duration::from_secs(1), || {
-            let first = first.replace(false);
+    async fn attempts_cut_short_do_not_replace_the_last_failure() {
+        let started = Instant::now();
+        let attempts = Cell::new(0);
+        let error = reserve_until(started + BUDGET, || {
+            attempts.set(attempts.get() + 1);
+            let first = attempts.get() == 1;
             async move {
                 if !first {
                     std::future::pending::<()>().await;
@@ -248,6 +250,22 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(format!("{error:#}").contains("no responders"), "{error:#}");
+        assert_eq!(started.elapsed(), BUDGET);
+        assert!(attempts.get() > 2, "only {} attempts", attempts.get());
+        assert_eq!(
+            format!("{error:#}"),
+            format!("{TIMED_OUT}: {:#}", no_responders())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_timeout_says_so_when_no_attempt_finished() {
+        let error = reserve_until(Instant::now() + BUDGET, std::future::pending::<Result<()>>)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("{TIMED_OUT}: no attempt finished in time")
+        );
     }
 }
