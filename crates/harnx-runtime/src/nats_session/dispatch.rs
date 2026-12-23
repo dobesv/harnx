@@ -86,12 +86,7 @@ impl NatsSession {
             .parent_session_id
             .as_deref()
             .context("dispatch requires trusted parent storage scope")?;
-        let mut intent = InvocationAdmission::new(
-            authority,
-            id.into(),
-            self.admission_timeout,
-            self.admission_token_budget,
-        );
+        let mut intent = self.admission_intent(authority, id.into());
         intent.parent_storage_key = Some(parent.into());
         intent.prompt_content = Some(content);
         for round in 0..JOIN_BUSY_ROUNDS {

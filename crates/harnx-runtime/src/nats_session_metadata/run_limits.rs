@@ -19,6 +19,7 @@
 //! - Omitted/null/nonpositive timeout inherits from target/global policy
 //! - Unconfigured policy has a finite 86400-second (24-hour) fallback
 //! - Positive timeout overrides local allowance, then ancestor deadline clamps
+//! - A shorten-only timeout applies only when shorter than target/global policy
 //! - Replay/config reload cannot extend active deadlines
 
 use chrono::{DateTime, Utc};
@@ -242,19 +243,20 @@ impl EffectiveDeadline {
             .and_then(|agent| agent.run_limits())
             .and_then(|limits| limits.timeout_secs);
         let configured = global.resolve(target_override.as_ref()).timeout_secs;
-        let (timeout, mut source) = match call {
-            CallTimeoutOverride::Omitted => {
-                let source = match (target, target_override) {
-                    (Some(agent), Some(timeout)) if !timeout.is_omit() => {
-                        RunLimitsPolicySource::TargetAgent {
-                            agent_name: agent.name().to_owned(),
-                        }
-                    }
-                    _ => RunLimitsPolicySource::GlobalDefault,
-                };
-                (configured, source)
-            }
-            CallTimeoutOverride::Finite(secs) => (secs, RunLimitsPolicySource::ExplicitOverride),
+        let applied = match call {
+            CallTimeoutOverride::Omitted => None,
+            CallTimeoutOverride::Finite(secs) => Some(secs),
+            CallTimeoutOverride::AtMost(secs) => Some(secs).filter(|secs| *secs < configured),
+        };
+        let (timeout, mut source) = match (applied, target, target_override) {
+            (Some(secs), _, _) => (secs, RunLimitsPolicySource::ExplicitOverride),
+            (None, Some(agent), Some(timeout)) if !timeout.is_omit() => (
+                configured,
+                RunLimitsPolicySource::TargetAgent {
+                    agent_name: agent.name().to_owned(),
+                },
+            ),
+            _ => (configured, RunLimitsPolicySource::GlobalDefault),
         };
         let local = compute_deadline(admitted_at, timeout.get())?;
         // Equal deadlines retain the local source; the ancestor did not shorten it.
@@ -272,7 +274,7 @@ impl EffectiveDeadline {
         };
         Ok(Self {
             deadline,
-            local_override_applied: !matches!(call, CallTimeoutOverride::Omitted),
+            local_override_applied: applied.is_some(),
             ancestor_clamped,
             source,
         })
@@ -285,8 +287,11 @@ impl EffectiveDeadline {
 pub enum CallTimeoutOverride {
     /// No explicit override - use target policy.
     Omitted,
-    /// Explicit positive timeout.
+    /// Explicit positive timeout. Replaces the target policy, longer or shorter.
     Finite(std::num::NonZeroU64),
+    /// Positive timeout from a caller that may only shorten the target policy.
+    /// The target policy applies when it is already as short.
+    AtMost(std::num::NonZeroU64),
 }
 
 impl CallTimeoutOverride {
@@ -295,6 +300,14 @@ impl CallTimeoutOverride {
         match secs {
             None | Some(0) => Self::Omitted,
             Some(n) => Self::Finite(std::num::NonZeroU64::new(n).expect("n > 0")),
+        }
+    }
+
+    /// Like [`Self::from_optional`], for a caller that may only shorten the policy.
+    pub fn at_most(secs: Option<u64>) -> Self {
+        match Self::from_optional(secs) {
+            Self::Finite(secs) => Self::AtMost(secs),
+            other => other,
         }
     }
 }
@@ -463,6 +476,26 @@ mod tests {
         let zero = resolve(CallTimeoutOverride::from_optional(Some(0)), None);
         assert_eq!(zero, configured);
         assert!(!zero.local_override_applied);
+    }
+
+    #[test]
+    fn at_most_shortens_the_target_policy_but_never_extends_it() {
+        let target = AgentConfig::from_markdown(
+            "pkg/target",
+            "---\nrun_limits:\n  timeout_secs: 40\n---\nTarget",
+        )
+        .unwrap();
+        let resolve = |call| {
+            EffectiveDeadline::resolve(finite(80), Some(&target), call, None, time()).unwrap()
+        };
+        assert_eq!(
+            resolve(CallTimeoutOverride::at_most(Some(10))),
+            resolve(CallTimeoutOverride::from_optional(Some(10)))
+        );
+        let configured = resolve(CallTimeoutOverride::Omitted);
+        for secs in [None, Some(0), Some(40), Some(60), Some(u64::MAX)] {
+            assert_eq!(resolve(CallTimeoutOverride::at_most(secs)), configured);
+        }
     }
 
     #[test]

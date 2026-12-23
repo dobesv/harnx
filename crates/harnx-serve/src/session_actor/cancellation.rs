@@ -46,7 +46,7 @@ impl SessionActor {
                 session
                     .with_external_admission()
                     .with_steering_admission()
-                    .with_admission_timeout(timeout_override)
+                    .with_shorten_only_admission_timeout(timeout_override)
             }
         };
         Box::pin(session.admit_observed_input_pinned(
@@ -63,6 +63,10 @@ impl SessionActor {
     /// HTTP callers can only shorten, never extend, the target agent's
     /// run limits. Positive values less than the configured limit are
     /// passed through. Otherwise, `None` is returned to inherit policy.
+    ///
+    /// Without the agent's configuration (an agent served by a cluster) the
+    /// limit is unknown here and this server's global default is not it, so the
+    /// request is passed through and the worker applies the same rule.
     pub(super) async fn clamp_timeout_override(&self, requested: Option<u64>) -> Option<u64> {
         let requested = requested?;
         if requested == 0 {
@@ -70,8 +74,10 @@ impl SessionActor {
         }
         let prompt_config = self.prompt_config().await;
         let cfg = prompt_config.read();
-        let agent_config = cfg.agent.as_deref();
-        let resolved = cfg.resolve_run_limits(agent_config);
+        let Some(agent_config) = cfg.agent.as_deref() else {
+            return Some(requested);
+        };
+        let resolved = cfg.resolve_run_limits(Some(agent_config));
         let configured_secs = resolved.timeout_secs.get();
         // Clamp: client cannot extend beyond configured policy
         if requested < configured_secs {
@@ -95,10 +101,9 @@ impl SessionActor {
             )
         };
         let now = Utc::now();
-        let timeout_override =
-            harnx_runtime::nats_session_metadata::CallTimeoutOverride::from_optional(
-                self.clamp_timeout_override(options.timeout_secs).await,
-            );
+        let timeout_override = harnx_runtime::nats_session_metadata::CallTimeoutOverride::at_most(
+            self.clamp_timeout_override(options.timeout_secs).await,
+        );
         let resolved = match options.runtime_parent.as_deref() {
             Some(parent) => harnx_runtime::nats_session_metadata::RunLimitsRecord::admit_child(
                 parent,

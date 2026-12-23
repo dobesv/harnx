@@ -222,6 +222,108 @@ async fn nats_remote_agent_turn_runs_on_shared_worker_and_persists_bare_agent() 
     Ok(())
 }
 
+/// Prompts a fresh session with a client timeout, waits for the worker to finish
+/// the turn and returns the allowance the worker froze for it, in seconds.
+async fn admitted_allowance_secs(
+    server: &Server,
+    config: &Config,
+    timeout_secs: Option<u64>,
+) -> Result<i64> {
+    let session_id = format!("remote-timeout-{}", uuid::Uuid::new_v4());
+    let handle = server
+        .session_registry
+        .get_or_spawn(crate::session_actor::SessionKey::new(
+            ResolvedAgentTarget::new("sisyphus", "shared"),
+            &session_id,
+        ));
+    let mut events = subscribe(&handle).await;
+    let (reply, result) = oneshot::channel();
+    handle
+        .tx
+        .send(crate::session_actor::SessionCommand::Prompt {
+            text: "bounded turn".into(),
+            options: crate::session_actor::SessionPromptOptions {
+                timeout_secs,
+                ..Default::default()
+            },
+            reply,
+        })
+        .await?;
+    let run_id = match result.await? {
+        crate::session_actor::PromptResult::Accepted { run_id, .. } => run_id,
+        other => anyhow::bail!("bounded turn was not accepted: {other:?}"),
+    };
+    wait_for_run_finished(&mut events, &run_id, "bounded turn").await?;
+
+    let jetstream = config.nats_jetstream("shared").await?;
+    let storage = harnx_core::session_identity::session_key(Some("sisyphus"), &session_id);
+    let prompt_id =
+        harnx_runtime::nats_session_log::NatsSessionLog::new(jetstream.clone(), storage.clone())
+            .load_events_latest_async()
+            .await?
+            .into_iter()
+            .find_map(|(_, entry)| match entry {
+                harnx_core::session::SessionLogEntry::Message {
+                    id: Some(id), role, ..
+                } if role.is_user() => Some(id),
+                _ => None,
+            })
+            .context("durable prompt")?;
+    let store =
+        harnx_runtime::nats_session_metadata::SessionMetadataStore::ensure(&jetstream, 1).await?;
+    let admission = store
+        .prompt_admission(&storage, &prompt_id)
+        .await?
+        .context("prompt admission")?;
+    let limits = store
+        .get_invocation_limits(&storage, admission.invocation_id.as_str())
+        .await?
+        .context("worker froze no limits")?;
+    let deadline = limits.deadline.context("frozen deadline")?;
+    Ok((deadline - limits.admitted_at).num_seconds())
+}
+
+/// A server that addresses an agent on a cluster never loads its config, so
+/// only the worker can hold a client's timeout to the agent's own limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nats_remote_agent_client_timeout_only_shortens_the_workers_agent_limit() -> Result<()> {
+    harnx_core::require_nextest();
+    let sandbox = crate::test_support::TestConfigSandbox::new();
+    if !crate::test_support::ensure_test_nats().await {
+        return Ok(());
+    }
+    let config = shared_agent_config(&sandbox).await?;
+    let limit_agent = |secs: u64| {
+        sandbox.write_agent_with_front_matter(
+            "sisyphus",
+            &format!("model: openai:gpt-4o\nrun_limits:\n  timeout_secs: {secs}"),
+            "Complete the test turn.",
+        )
+    };
+    let daemon = spawn_shared_worker(config.clone(), Arc::new(AtomicUsize::new(0))).await?;
+    let global = Arc::new(harnx_runtime::config::ConfigLock::new(config.clone()));
+    let server = Server::new(&global, PathBuf::from("web-assets"));
+
+    // Expected values are what the client asked for or the agent's limit,
+    // whichever is shorter. The last case is longer than this server's own
+    // 24-hour default, which is not the agent's policy and must not decide.
+    let cases = [
+        (600, None, 600),
+        (600, Some(7_200), 600),
+        (600, Some(60), 60),
+        (604_800, Some(100_000), 100_000),
+    ];
+    let mut admitted = Vec::new();
+    for (agent_limit, requested, _) in cases {
+        limit_agent(agent_limit);
+        let secs = admitted_allowance_secs(&server, &config, requested).await?;
+        admitted.push((agent_limit, requested, secs));
+    }
+    assert_eq!(admitted, cases);
+    daemon.abort();
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nats_unreachable_remote_session_listing_hides_configured_url() -> Result<()> {
     harnx_core::require_nextest();

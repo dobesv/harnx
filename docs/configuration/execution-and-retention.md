@@ -46,7 +46,7 @@ The field accepts integers, not strings. There is no deadline-disable setting. D
 
 At every configuration and delegation level, **omitted, `null`, zero and negative integers all mean inherit/default**. A target with any of these values uses the global allowance; a global setting with any of these values uses 24 hours. A delegation override with any of these values uses the target's effective policy. None can bypass or extend a shorter inherited deadline.
 
-An HTTP caller (AG-UI SSE or JSON-RPC `session/prompt`) may set `timeout_secs` to shorten the run. The value is clamped at or below the target agent's configured policy and cannot extend the policy deadline (see `harnx-serve` README for request parameters).
+An HTTP caller (AG-UI SSE or JSON-RPC `session/prompt`) may set `timeout_secs` to shorten the run. The value is clamped at or below the target agent's configured policy and cannot extend the policy deadline. The target worker makes this comparison with its own effective configuration, so it doesn't matter whether `harnx-serve` can load the agent (see `harnx-serve` README for request parameters).
 
 #### Frozen Admissions
 

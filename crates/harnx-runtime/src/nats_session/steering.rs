@@ -80,12 +80,7 @@ impl NatsSession {
         let authority = self.admission_authority.as_ref().context(
             "execution admission requires explicit frontend authority or inherited run context",
         )?;
-        let mut intent = InvocationAdmission::new(
-            authority,
-            user_msg_id.to_owned(),
-            self.admission_timeout,
-            self.admission_token_budget,
-        );
+        let mut intent = self.admission_intent(authority, user_msg_id.to_owned());
         intent.parent_storage_key = self.parent_session_id.clone();
         intent.prompt_content = content.cloned();
         let target = match self
