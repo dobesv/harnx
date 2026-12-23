@@ -175,6 +175,14 @@ fn session_key(f: &ClaimFixture, id: &str) -> SessionKey {
     SessionKey::new(f.target.clone(), id)
 }
 
+/// No actor may be registered for a refused ID.
+fn assert_no_actor(f: &ClaimFixture, id: &str) {
+    assert!(
+        !f.server.session_registry.has_session(&session_key(f, id)),
+        "no actor for '{id}'"
+    );
+}
+
 /// Create canonical metadata owned by `user`, the racing winner's record.
 async fn create_metadata(f: &ClaimFixture, session: &str, user: &str) -> Result<()> {
     let initializer = SessionInitializer::named(AGENT, Default::default()).with_user_id(user);
@@ -242,23 +250,9 @@ async fn assert_nothing_claimed(f: &ClaimFixture, session: &str) -> Result<()> {
 
 async fn assert_no_transcript(f: &ClaimFixture, session: &str) -> Result<()> {
     let log = NatsSessionLog::for_agent(f.jetstream.clone(), AGENT, session);
-    let name = stream_name_for_session(log.storage_key());
-    // The typed absence answer (CodeRabbit 4677217439): STREAM_NOT_FOUND,
-    // never some other lookup failure that would hide a wrongly-present
-    // stream behind an `is_err`.
-    match f.jetstream.get_stream(&name).await {
-        Err(error) => match error.kind() {
-            async_nats::jetstream::context::GetStreamErrorKind::JetStream(api)
-                if api.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND =>
-            {
-                Ok(())
-            }
-            other => bail!(
-                "stream lookup for '{session}' must fail with STREAM_NOT_FOUND, got {other:?}"
-            ),
-        },
-        Ok(_) => bail!("a transcript stream exists for '{session}'"),
-    }
+    crate::test_support::assert_no_transcript(&f.jetstream, log.storage_key())
+        .await
+        .with_context(|| session.to_string())
 }
 
 /// The session transcript serialized to JSON, for text-containment checks.
@@ -815,6 +809,7 @@ async fn claim_session_ids_the_runtime_rejects_stay_hidden() -> Result<()> {
             .await
             .with_context(|| format!("runtime-refused id '{id}'"))?;
         assert_nothing_claimed(&f, id).await?;
+        assert_no_actor(&f, id);
     }
     // When a record with a runtime-refused ID already exists (owned by
     // bob), alice's prompt gets the guard's 404 from the ownership check
@@ -826,6 +821,7 @@ async fn claim_session_ids_the_runtime_rejects_stay_hidden() -> Result<()> {
         Some("bob".into()),
         "the existing record must be untouched"
     );
+    assert_no_actor(&f, "demo");
     // The passing control: a 6-plus ID inside the alphabet creates.
     let created = rpc_prompt(&f, "thread-1", "alice", "from alice")
         .send()
@@ -836,6 +832,12 @@ async fn claim_session_ids_the_runtime_rejects_stay_hidden() -> Result<()> {
         Some("alice".into()),
         "the runtime-valid id creates alice's session"
     );
+    // The control's actor is found under the same key the refusals are
+    // checked with, so their absence is not a key mismatch.
+    assert!(f
+        .server
+        .session_registry
+        .has_session(&session_key(&f, "thread-1")));
     Ok(())
 }
 
