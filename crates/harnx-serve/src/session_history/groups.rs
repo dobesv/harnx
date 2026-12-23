@@ -1,7 +1,4 @@
-use crate::{
-    ag_ui_sync::wire_message_id,
-    history_projection::{is_runtime_note, project_message_with_ids},
-};
+use crate::history_projection::{is_runtime_note, project_message_with_ids, StableIds};
 use ag_ui_core::types::message::Message as AgUiMessage;
 use anyhow::Result;
 use harnx_core::{
@@ -27,29 +24,24 @@ pub(super) fn message_groups(view: &TranscriptView, base: &Session) -> Result<Ve
         base.id(),
         base.clone(),
     )?;
-    // Per-seq ordinals separate edit replacements without depending on window position.
     // Rebuilds after eviction must return the same IDs as cache hits.
-    let mut occurrences = HashMap::<usize, usize>::new();
-    let mut runtime_notes = Vec::with_capacity(session.messages.len());
-    for message in &mut session.messages {
-        // Replay synthesis already carries reserved IDs; only actual ID-less
-        // Message rows may take the legacy receipt exception before stabilization.
-        runtime_notes.push(is_runtime_note(message));
-        let ordinal = occurrences.entry(message.log_seq.unwrap_or(0)).or_default();
-        stabilize_history_id(message, *ordinal);
-        *ordinal += 1;
-    }
+    let mut ids = StableIds::for_replay(&view.entries);
     let mut rounds = round_bounds(&view.entries);
     Ok(session
         .messages
-        .iter()
-        .zip(runtime_notes)
+        .iter_mut()
         .enumerate()
-        .map(|(ordinal, (message, is_runtime_note))| {
+        .map(|(ordinal, message)| {
             let seq = message.log_seq.unwrap_or(0) as u64;
             let end = round_end(&mut rounds, message, seq);
-            let mut projected = project_message_with_ids(message, ordinal, None, is_runtime_note);
-            stabilize_tool_ids(&mut projected.rows);
+            // Replay synthesis already carries reserved IDs; only actual ID-less
+            // Message rows may take the legacy receipt exception before assignment.
+            let is_runtime_note = is_runtime_note(message);
+            let generated = ids.assign(message);
+            // Edit replacements share a sequence, so synthesized tool call IDs
+            // need the assigned ID to stay distinct within a page.
+            message.id.get_or_insert_with(|| generated.message.clone());
+            let projected = project_message_with_ids(message, ordinal, &generated, is_runtime_note);
             Group {
                 from: seq.min(end),
                 to: seq.max(end),
@@ -61,16 +53,6 @@ pub(super) fn message_groups(view: &TranscriptView, base: &Session) -> Result<Ve
             }
         })
         .collect())
-}
-
-fn stabilize_tool_ids(rows: &mut [AgUiMessage]) {
-    let Some(first) = rows.first() else { return };
-    let base = first.id().to_string();
-    for (index, row) in rows.iter_mut().enumerate() {
-        if let AgUiMessage::Tool { id, .. } = row {
-            *id = wire_message_id(&format!("history-result:{base}:{index}"));
-        }
-    }
 }
 
 fn round_end(bounds: &mut HashMap<u64, VecDeque<u64>>, message: &Message, seq: u64) -> u64 {
@@ -98,16 +80,6 @@ fn round_bounds(entries: &[(u64, SessionLogEntry)]) -> HashMap<u64, VecDeque<u64
         }
     }
     bounds
-}
-
-fn stabilize_history_id(message: &mut Message, ordinal: usize) {
-    if message.id.is_none() || matches!(message.content, MessageContent::ToolCalls(_)) {
-        // Orphan-round repair assigns a fresh ID during replay, not in the log.
-        message.id = Some(format!(
-            "history:{}:{ordinal}",
-            message.log_seq.unwrap_or(0)
-        ));
-    }
 }
 
 #[cfg(test)]
