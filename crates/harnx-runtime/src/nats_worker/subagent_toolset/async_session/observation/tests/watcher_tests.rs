@@ -96,7 +96,7 @@ async fn wait_started_watcher_announces_and_finishes_from_durable_terminal() -> 
         assert_eq!(running.status, SubAgentProgressStatus::Running);
         assert_eq!(running.invocation_id, "original-prompt");
         assert_eq!(running.agent, "helper");
-        assert_eq!(running.session_id, "child");
+        assert_eq!(running.session_id, "child-1");
         f.append(end(original.prompt.user_msg_seq())).await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -107,7 +107,7 @@ async fn wait_started_watcher_announces_and_finishes_from_durable_terminal() -> 
     // The settled result carries the pair the TUI history rebuild needs: the
     // `sub_agent` marker and the terminal progress summary.
     assert_eq!(result["sub_agent"]["agent"], "helper");
-    assert_eq!(result["sub_agent"]["session_id"], "child");
+    assert_eq!(result["sub_agent"]["session_id"], "child-1");
     let summary: SubAgentProgress = serde_json::from_value(result["sub_agent_progress"].clone())?;
     assert_eq!(summary.status, SubAgentProgressStatus::Done);
     assert_eq!(summary.invocation_id, "original-prompt");
@@ -252,7 +252,7 @@ async fn unknown_prompt_watcher_announces_nothing() -> Result<()> {
         progress::WatchedPrompt {
             parent: f.request.parent_session_id.clone().expect("fixture parent"),
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "no-such-prompt".into(),
             tool_call_id: None,
         },
@@ -318,7 +318,7 @@ async fn watcher_advisories_render_after_the_parent_log_advances() -> Result<()>
         progress::WatchedPrompt {
             parent: parent.clone(),
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "original-prompt".into(),
             tool_call_id: Some("parent-transcript-call".into()),
         },
@@ -371,11 +371,11 @@ async fn watcher_counts_child_advisories_published_on_the_storage_key_subject() 
     // First publish on the LOCAL-id subject: with the correct subscription
     // this must not be counted (what a watcher subscribed to the wrong
     // subject would miss in production, inverted).
-    publish_child_tool_start(&client, "child").await?;
+    publish_child_tool_start(&client, "child-1").await?;
     client.flush().await?;
-    let storage = harnx_core::session_identity::session_key(Some("helper"), "child");
+    let storage = harnx_core::session_identity::session_key(Some("helper"), "child-1");
     assert_ne!(
-        storage, "child",
+        storage, "child-1",
         "the fixture's storage key must differ from the local id for this test to bite"
     );
     // Give a wrongly-subscribed watcher several heartbeat ticks to (wrongly)
@@ -449,7 +449,7 @@ async fn a_later_watcher_is_prefilled_with_the_finished_terminal_snapshot() -> R
         progress::WatchedPrompt {
             parent: parent.clone(),
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "original-prompt".into(),
             tool_call_id: Some("parent-transcript-call".into()),
         },
@@ -503,7 +503,7 @@ async fn reconfirmation_after_transient_refresh_failures_never_announces_running
         progress::WatchedPrompt {
             parent: parent.clone(),
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "original-prompt".into(),
             tool_call_id: Some("parent-transcript-call".into()),
         },
@@ -564,7 +564,7 @@ async fn joined_prompt_watcher_announces_and_settles_through_the_shared_turn() -
         progress::WatchedPrompt {
             parent: "parent-b".into(),
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "join-call".into(),
             tool_call_id: Some("parent-b-call".into()),
         },
@@ -602,7 +602,7 @@ async fn joining_send(
     request.operation_id = format!("{call}-operation");
     request.parent_session_id = Some("parent-b".into());
     request.run_context = Some(crate::nats_session::test_support::inherited_tool_context());
-    request.args = json!({"message": message, "session_id": "child"});
+    request.args = json!({"message": message, "session_id": "child-1"});
     f.journal
         .record(&request, ("session_send", "helper", "server"))
         .await?;
@@ -685,7 +685,7 @@ async fn doctored_joined_record_is_rejected_at_bind() -> Result<()> {
         progress::WatchedPrompt {
             parent: parent.clone(),
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "original-prompt".into(),
             tool_call_id: None,
         },
@@ -742,7 +742,7 @@ async fn ensure_test_watcher(f: &Fixture, tool_call_id: Option<&str>) -> Result<
         progress::WatchedPrompt {
             parent: parent.clone(),
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "original-prompt".into(),
             tool_call_id: tool_call_id.map(str::to_owned),
         },
@@ -758,7 +758,7 @@ async fn await_watcher_removal(parent: &str) -> Result<()> {
 /// Waits until no watcher is registered for one prompt of the fixture child.
 async fn await_prompt_watcher_removal(parent: &str, prompt_id: &str) -> Result<()> {
     tokio::time::timeout(OBSERVE_TIMEOUT, async {
-        while progress::watcher_registered(parent, "helper", "child", prompt_id) {
+        while progress::watcher_registered(parent, "helper", "child-1", prompt_id) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -781,7 +781,7 @@ async fn watcher_publishes_terminal_for_a_child_settling_after_many_pass_limits(
     let f = Fixture::configured_cadence(
         "helper",
         "observe",
-        "child",
+        "child-1",
         Cadence {
             heartbeat: Some(Duration::from_millis(20)),
             poll: Some(Duration::from_millis(50)),
@@ -801,7 +801,7 @@ async fn watcher_publishes_terminal_for_a_child_settling_after_many_pass_limits(
     // swallowed as Pending forever.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
-        progress::watcher_registered(&parent, "helper", "child", "original-prompt"),
+        progress::watcher_registered(&parent, "helper", "child-1", "original-prompt"),
         "the watcher is still polling, well past one pass budget"
     );
     // The child settles long after bind: the terminal advisory must still
@@ -907,7 +907,7 @@ async fn terminal_retry_republishes_only_a_terminal_snapshot() -> Result<()> {
             pending_interaction: None,
             invocation_id: "prompt-1".into(),
             agent: "helper".into(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             status: SubAgentProgressStatus::Done,
             elapsed_ms: 4_200,
             usage: CompletionTokenUsage::default(),
@@ -924,7 +924,7 @@ async fn terminal_retry_republishes_only_a_terminal_snapshot() -> Result<()> {
         pending_interaction: None,
         invocation_id: "prompt-1".into(),
         agent: "helper".into(),
-        session_id: "child".into(),
+        session_id: "child-1".into(),
         status: SubAgentProgressStatus::Running,
         elapsed_ms: 0,
         usage: CompletionTokenUsage::default(),

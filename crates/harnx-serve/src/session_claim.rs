@@ -38,7 +38,7 @@ pub(crate) struct DeferredSessionClaim {
 /// whitespace, and satisfies the runtime's `SessionRef` session-id
 /// validation (review 4677217455). Admission builds a `SessionRef` whose
 /// constructor refuses IDs under 6 characters or outside `[A-Za-z0-9_-]`,
-/// and `NatsSession::session_ref()` panics on what it refuses — so an ID
+/// and fails the prompt when it does — so an ID
 /// the runtime would not accept can never be deferred, let alone
 /// reserved: it stays behind the guard's 404 before any metadata write,
 /// instead of reserving an ID that stays unusable. The runtime's own

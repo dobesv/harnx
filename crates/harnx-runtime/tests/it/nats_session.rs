@@ -865,8 +865,8 @@ async fn metadata_creation_failure_leaves_the_transcript_empty() -> Result<()> {
     let client = async_nats::connect(server.url()).await?;
     let jetstream = async_nats::jetstream::new(client.clone());
     let session_id = format!("invalid-metadata-{}", Uuid::new_v4());
-    // A cohort request refuses the empty name before any record is built,
-    // so the legacy layout is what reaches the record's own validation.
+    // Either log layout refuses the empty name before any record is built.
+    // The legacy layout checks it on every server version.
     let initializer = harnx_runtime::SessionInitializer::named("", Default::default())
         .with_log_layout(harnx_runtime::session_log_layout::SessionLogLayout::Legacy)?;
     let result = NatsSession::new(
@@ -885,7 +885,7 @@ async fn metadata_creation_failure_leaves_the_transcript_empty() -> Result<()> {
         .err()
         .expect("invalid metadata must reject construction");
     assert!(
-        format!("{error:#}").contains("named session agent must not be empty"),
+        format!("{error:#}").contains("agent name cannot be empty"),
         "{error:#}"
     );
     assert!(NatsSessionLog::new(
