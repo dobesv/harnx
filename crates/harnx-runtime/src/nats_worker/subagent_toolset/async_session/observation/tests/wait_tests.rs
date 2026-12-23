@@ -205,7 +205,7 @@ async fn broker_unavailability_keeps_handle_budget_and_unknown_without_terminal_
     // Load only the authorized scope, then stop the real broker. The scanner's
     // first read now fails; this is not a simulated successful empty history.
     let handle = PromptHandle {
-        session_id: "child".into(),
+        session_id: "child-1".into(),
         prompt_id: "original-prompt".into(),
     };
     let budget = Budget::new(WaitLimit::Seconds(1), BudgetStops::default());
@@ -229,7 +229,7 @@ async fn broker_unavailability_keeps_handle_budget_and_unknown_without_terminal_
     let reason = observer.run(&mut frame).await.unwrap_err();
     frame.stopped(reason);
     let result = frame.finish(&observer.budget);
-    assert_eq!(result["session_id"], "child");
+    assert_eq!(result["session_id"], "child-1");
     assert_eq!(result["prompt_id"], "original-prompt");
     assert_eq!(result["status"], "unknown");
     assert_eq!(result["terminal"], false);
@@ -248,7 +248,7 @@ async fn send_without_wait_returns_dispatch_receipt_without_starting_observation
         f.send_context(),
     )
     .await?;
-    assert_eq!(result["session_id"], "child");
+    assert_eq!(result["session_id"], "child-1");
     assert_eq!(result["prompt_id"], "original-prompt");
     assert_pending(&result, false);
     assert!(result.get("activity").is_none(), "{result}");
@@ -314,7 +314,7 @@ async fn settled_marker_survives_one_budget_drop_but_not_two() -> Result<()> {
     let evidence = |max_bytes| TerminalSummary {
         child: progress::ChildIdentity {
             agent: f.toolset.agent.clone(),
-            session_id: "child".into(),
+            session_id: "child-1".into(),
             prompt_id: "original-prompt".into(),
         },
         status: SessionPromptStatus::Completed,
@@ -324,7 +324,7 @@ async fn settled_marker_survives_one_budget_drop_but_not_two() -> Result<()> {
     };
     let base = json!({
         "status": "completed",
-        "session_id": "child",
+        "session_id": "child-1",
         "prompt_id": "original-prompt",
         "response": "child's final answer",
     });

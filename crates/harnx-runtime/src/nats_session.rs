@@ -730,12 +730,10 @@ impl NatsSession {
     }
 
     /// Get the SessionRef for this session (agent + local session id).
-    pub fn session_ref(&self) -> SessionRef {
-        SessionRef::new(
-            self.config.initializer.agent_name().map(|s| s.to_string()),
-            self.session_id.clone(),
-        )
-        .expect("session_id is valid")
+    /// Fails for a session created by an earlier release under an agent name
+    /// or ID that `SessionRef` refuses; such a session can still be opened.
+    pub fn session_ref(&self) -> Result<SessionRef> {
+        self.config.initializer.session_ref(&self.session_id)
     }
 
     /// [`Self::new`] for a deployment whose session buckets and logs use
@@ -1576,7 +1574,7 @@ impl NatsSession {
             crate::nats_attachments::AttachmentLocation::new(
                 &self.jetstream,
                 self.attachment_replicas,
-                &self.session_ref(),
+                &self.session_ref()?,
             ),
             &mut content,
             None,
@@ -1736,7 +1734,7 @@ impl NatsSession {
             crate::nats_attachments::AttachmentLocation::new(
                 &self.jetstream,
                 self.attachment_replicas,
-                &self.session_ref(),
+                &self.session_ref()?,
             ),
             &mut content,
             source_dir,
@@ -1853,7 +1851,7 @@ impl NatsSession {
             crate::nats_attachments::AttachmentLocation::new(
                 &self.jetstream,
                 self.attachment_replicas,
-                &self.session_ref(),
+                &self.session_ref()?,
             ),
             &mut content,
             source_dir,
@@ -1913,7 +1911,7 @@ impl NatsSession {
             crate::nats_attachments::AttachmentLocation::new(
                 &self.jetstream,
                 self.attachment_replicas,
-                &self.session_ref(),
+                &self.session_ref()?,
             ),
             &mut content,
             source_dir,

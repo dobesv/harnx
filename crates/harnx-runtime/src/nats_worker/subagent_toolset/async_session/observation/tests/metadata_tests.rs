@@ -57,7 +57,7 @@ async fn oversized_diagnostic_identity_cannot_discard_handle_or_observation_meta
     let f = Fixture::new().await?;
     f.dispatch().await?;
     let handle = PromptHandle {
-        session_id: "child".into(),
+        session_id: "child-1".into(),
         prompt_id: "original-prompt".into(),
     };
     let budget = Budget::snapshot(CancellationToken::new());

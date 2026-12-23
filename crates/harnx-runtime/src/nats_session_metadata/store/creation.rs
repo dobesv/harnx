@@ -7,6 +7,7 @@ use crate::session_log_layout::{
     agent_label, cohort_logs_supported, SessionLogLayout, COHORT_LOGS_MIN_SERVER,
 };
 use anyhow::Result;
+use harnx_core::cid_url::SessionRef;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set once the process has warned that its server is too old for cohort
@@ -41,14 +42,12 @@ impl SessionMetadataStore {
     /// broker. A request for the cohort layout becomes the legacy layout,
     /// with one warning per process, when the connected server is too old;
     /// otherwise it is refused when the agent's name can't form a stream name.
+    /// Either layout is refused when the name can't form a `SessionRef`.
     pub(crate) fn creation_initializer(
         &self,
         initializer: &SessionInitializer,
     ) -> Result<SessionInitializer> {
         let requested = initializer.log_layout();
-        if requested == SessionLogLayout::Legacy {
-            return Ok(initializer.clone());
-        }
         let version = self.client.server_info().version;
         let layout = creation_layout(requested, &version, initializer.agent_name())?;
         if layout != requested {
@@ -58,10 +57,10 @@ impl SessionMetadataStore {
     }
 }
 
-/// A new session refused because its agent's name can't form a cohort
-/// stream's label. Typed so that a caller retrying failures that may pass,
-/// such as a broker still starting, can return this one at once: every
-/// attempt is refused the same way.
+/// A new session refused because its agent's name can't form a `SessionRef`
+/// or a cohort stream's label. Typed so that a caller retrying failures that
+/// may pass, such as a broker still starting, can return this one at once:
+/// every attempt is refused the same way.
 #[derive(Debug)]
 pub(crate) struct UnnamableAgent {
     agent: String,
@@ -78,20 +77,22 @@ impl std::fmt::Display for UnnamableAgent {
 impl std::error::Error for UnnamableAgent {}
 
 /// The layout a session asking for `requested` is created with, on a server
-/// reporting `server_version`, for `agent`. An old server never refuses a
-/// name: its sessions are legacy, whose stream name doesn't carry it.
+/// reporting `server_version`, for `agent`. A legacy session's stream name
+/// doesn't carry the agent's, so only `SessionRef` limits the name there.
 fn creation_layout(
     requested: SessionLogLayout,
     server_version: &str,
     agent: Option<&str>,
 ) -> Result<SessionLogLayout> {
-    if requested == SessionLogLayout::Legacy || !cohort_logs_supported(server_version) {
-        return Ok(SessionLogLayout::Legacy);
-    }
-    agent_label(agent).map_err(|reason| UnnamableAgent {
+    let refused = |reason: anyhow::Error| UnnamableAgent {
         agent: agent.unwrap_or_default().to_owned(),
         reason: reason.to_string(),
-    })?;
+    };
+    if requested == SessionLogLayout::Legacy || !cohort_logs_supported(server_version) {
+        SessionRef::validate_agent(agent).map_err(refused)?;
+        return Ok(SessionLogLayout::Legacy);
+    }
+    agent_label(agent).map_err(refused)?;
     Ok(SessionLogLayout::Cohort)
 }
 
@@ -117,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn an_old_server_creates_legacy_sessions_whatever_the_name() {
+    fn an_old_server_creates_legacy_sessions_for_any_usable_name() {
         let cohort = SessionLogLayout::Cohort;
         assert_eq!(
             creation_layout(cohort, "2.14.9", Some("alpha")).unwrap(),
@@ -127,6 +128,9 @@ mod tests {
             creation_layout(cohort, "2.14.9", Some(&long_name())).unwrap(),
             SessionLogLayout::Legacy
         );
+        let error = creation_layout(cohort, "2.14.9", Some("a.b")).unwrap_err();
+        assert!(error.is::<UnnamableAgent>(), "{error}");
+        assert!(error.to_string().contains("'a.b'"), "{error}");
         let error = creation_layout(cohort, "2.15.3", Some(&long_name())).unwrap_err();
         assert!(error.to_string().contains(&long_name()), "{error}");
         assert_eq!(
