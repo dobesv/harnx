@@ -71,11 +71,22 @@ pub(super) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     Ok(content)
 }
 
+/// Creates a named pipe for a test.
+///
+/// rustix leaves `mkfifoat` out on macOS, so this runs the system's `mkfifo`.
+#[cfg(all(test, unix))]
+pub(super) fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo {}: {status}", path.display());
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
-    use rustix::fs::{mkfifoat, Mode, CWD};
 
     #[test]
     fn grep_open_rejects_replaced_files_without_waiting_for_a_writer() {
@@ -89,7 +100,7 @@ mod tests {
         std::os::unix::fs::symlink(&moved, &file).unwrap();
         assert!(read_regular(&file).is_err());
         std::fs::remove_file(&file).unwrap();
-        mkfifoat(CWD, &file, Mode::RUSR | Mode::WUSR).unwrap();
+        make_fifo(&file);
         assert!(read_regular(&file)
             .unwrap_err()
             .to_string()
