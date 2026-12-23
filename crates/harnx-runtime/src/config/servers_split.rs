@@ -24,7 +24,11 @@ impl Config {
             server.package = Some(pkg_name.to_string());
             if let Some(patch) = patch {
                 apply_tool_server_patch(&mut server, &patch.tool_servers).with_context(|| {
-                    format!("Package patch failed for tool server '{}'", server.name)
+                    format!(
+                        "Package patch failed for tool server '{}' in package '{pkg_name}' ('{}')",
+                        server.name,
+                        paths::package_patch_file(pkg_name).display()
+                    )
                 })?;
             }
             config.tool_servers.push(server);
