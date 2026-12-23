@@ -97,7 +97,7 @@ impl SnapshotSource {
             let projected = project_message_with_ids(
                 &group.message,
                 index,
-                Some(&group.generated),
+                &group.generated,
                 group.is_runtime_note,
             );
             drop(group);
@@ -175,7 +175,7 @@ impl SnapshotSource {
             let projected = project_message_with_ids(
                 &group.message,
                 index,
-                Some(&group.generated),
+                &group.generated,
                 group.is_runtime_note,
             );
             let (_, thoughts) = projected.reasoning.context("Missing fixed-cut reasoning")?;
@@ -228,7 +228,7 @@ impl SnapshotSource {
             let projected = project_message_with_ids(
                 &group.message,
                 index,
-                Some(&group.generated),
+                &group.generated,
                 group.is_runtime_note,
             );
             drop(group);
