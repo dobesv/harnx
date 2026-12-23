@@ -31,6 +31,7 @@ use crate::test_support::TestConfigSandbox;
 use crate::{Server, ServerHandle, DEFAULT_DRAIN_TIMEOUT};
 
 mod guard_incarnation;
+mod refused_ids;
 
 const CLUSTER: &str = "claim-test";
 const AGENT: &str = "plain";
@@ -67,6 +68,15 @@ async fn claim_fixture_with_broker(
     aliases: bool,
     broker_config: &str,
 ) -> Result<Option<ClaimFixture>> {
+    start_claim_fixture(aliases, broker_config, Some(RULES)).await
+}
+
+/// The fixture with `rules` as its access rules, or none at all.
+async fn start_claim_fixture(
+    aliases: bool,
+    broker_config: &str,
+    rules: Option<&str>,
+) -> Result<Option<ClaimFixture>> {
     harnx_core::require_nextest();
     let Some(nats) = harnx_test_bins::spawn_configured_nats_server(broker_config).await? else {
         return Ok(None);
@@ -85,14 +95,17 @@ async fn claim_fixture_with_broker(
     let (target, _scoped) = crate::resolve_agent_target(&config, AGENT)
         .await
         .context("resolve claim test agent target")?;
-    let rules = Arc::new(AccessRules::from_yaml(RULES).context("parse claim test access rules")?);
+    let rules = rules
+        .map(|rules| AccessRules::from_yaml(rules).context("parse claim test access rules"))
+        .transpose()?
+        .map(Arc::new);
     let server = Arc::new(
         Server::new_with_access_rules(
             &Arc::new(ConfigLock::new(config)),
             PathBuf::from("web-assets"),
-            Some(rules),
+            rules,
         )
-        .context("build rules-on claim server")?,
+        .context("build claim server")?,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!(
@@ -785,7 +798,7 @@ async fn claim_row_i_kv_write_failure_after_connect_is_503() -> Result<()> {
 
 /// Review 4677217455: an ID the runtime's `SessionRef` refuses — under 6
 /// characters, or longer but outside `[A-Za-z0-9_-]` — can never be
-/// admitted (`NatsSession::session_ref()` panics on what it refuses), so
+/// admitted (`NatsSession::session_ref()` fails on what it refuses), so
 /// it never defers, let alone reserves: it stays behind the guard's 404
 /// before any metadata write, instead of reserving an ID that stays
 /// unusable. When a record with such an ID already exists (for instance,

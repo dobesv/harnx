@@ -47,7 +47,7 @@ async fn assert_joined_blocked(f: &Fixture, start: u64) -> Result<()> {
         Duration::from_secs(5),
         wait(
             &f.toolset,
-            json!({"session_id": "child", "prompt_id": "join-call", "forever": true}),
+            json!({"session_id": "child-1", "prompt_id": "join-call", "forever": true}),
             CancellationToken::new(),
             parent_b_context(),
         ),
