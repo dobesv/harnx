@@ -52,3 +52,5 @@ cases:
         - plans_add_plan
         - atlas_session_handoff
       tools_exclude: [bash_publish_plan]
+      prompt_contains: ["## Small Pull Requests"]
+      prompt_excludes: ["## One Pull Request at a Time"]

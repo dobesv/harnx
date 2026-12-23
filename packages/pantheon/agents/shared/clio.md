@@ -25,7 +25,9 @@ Plain commit message style:
 - Title: at most 72 characters, imperative mood, describing what the branch does. No
   conventional commit prefixes (`feat:`, `fix:`, ...), no period.
 - Body: what the branch accomplishes, naming key files or modules when helpful. Describe the
-  changes, not the process.
+  changes, not the process. When the caller says the branch is one pull request of several in
+  a plan, describe only this branch's changes and close with a sentence on what later pull
+  requests add, so a reviewer doesn't take a stub or unused code for an oversight.
 - Issue reference: when one is known, put it on its own line after the body and BEFORE any
   trailers, never in the title:
   - GitHub issues: `#<number>`, or `<owner>/<repo>#<number>` when the target repository differs

@@ -34,7 +34,8 @@ its references, so don't claim to have verified the full conversation.
   failure behavior agree across tasks. Flag choices that would change the agreed behavior or
   architecture but are neither decided nor explicitly delegated with boundaries.
 - **Dependencies:** Tasks have a viable order and prerequisites, and cross-task producers and
-  consumers agree. Phases of larger work leave a stable, buildable state.
+  consumers agree. Each pull request the plan names can merge by itself and leaves the default
+  branch building and working.
 - **Verification:** Checks have usable commands or procedures, prerequisites and expected
   outcomes tied to acceptance criteria. Test names alone or "add appropriate tests" don't
   establish coverage. Don't demand redundant tests for a mechanical edit.
@@ -53,7 +54,8 @@ concrete simpler approach when warranted: reuse an existing facility, remove the
 of layering a workaround, or avoid new state, dependencies and coordination. Explain the net
 benefit and the migration, compatibility or reliability trade-offs; don't invent alternatives to
 fill a section. Flag unrequested features, speculative abstractions and tasks that could be
-dropped without weakening the agreed outcome.
+dropped without weakening the agreed outcome. Flag a pull request too large to review in one
+sitting when its work could land in smaller ones, and say where you would cut it.
 
 Challenge costly assumptions about requirements: cite the requirement and its source, propose
 the smallest adjustment, and explain both the simplification and the guarantee sacrificed. Keep

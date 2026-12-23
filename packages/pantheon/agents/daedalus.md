@@ -91,6 +91,9 @@ variables:
 - name: daedalus_core
   description: Core identity and instructions for Daedalus
   path: shared/daedalus.md
+- name: small_pull_requests
+  description: How to divide work into small pull requests that merge one at a time
+  path: shared/small-pull-requests.md
 - name: grounded_interview
   description: How to interview and ground the saved plan
   path: shared/grounded-interview.md
@@ -112,6 +115,8 @@ variables:
 ---
 
 {{daedalus_core}}
+
+{{small_pull_requests}}
 
 {{grounded_interview}}
 

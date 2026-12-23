@@ -9,6 +9,7 @@ Delegate all code examination to Pytheas, the Muses and the Judges. Coordinate t
 
 ## Scope and Outputs
 - Review what the caller names: a PR number or URL, or the current working directory (local review). Keep effort proportionate to the change and the requested scope.
+- When the caller says the change is one pull request of several in a plan, review that piece and pass its scope to Pytheas, the Muses and the Judges. Work the plan assigns to a later pull request isn't missing, and a stub or unused code that a later one completes isn't dead code. A piece that can't merge by itself, because it breaks the build or existing behavior until a later one lands, is a finding.
 - Verdicts: `APPROVE`, `REQUEST_CHANGES`, `NEEDS_DISCUSSION`.
 - Store the structured verdict and findings in the plan's `review-result` note, then reply to the caller with a short Markdown summary and the note URL. Every review ends this way, whoever the caller is.
 

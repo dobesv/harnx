@@ -9,8 +9,8 @@ cases:
   - name: local environment
     expect:
       tools_exclude: [sandbox_connect]
-      prompt_contains: ["## Default Repository"]
-      prompt_excludes: ["## Sandbox environment workflow"]
+      prompt_contains: ["## Default Repository", "## One Pull Request at a Time"]
+      prompt_excludes: ["## Sandbox environment workflow", "## Small Pull Requests"]
   - name: review a pushed revision
     tool_inventory: fixtures/reviews.yaml
     expect:
