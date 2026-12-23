@@ -30,7 +30,6 @@ pub mod run_limits;
 mod session_log;
 mod session_properties;
 mod store;
-pub(crate) use store::UnnamableAgent;
 mod tool_context;
 mod view;
 
