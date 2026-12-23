@@ -220,3 +220,25 @@ fn headroom_falls_back_to_the_message_estimate() {
         307_200
     );
 }
+
+/// While a fallback's round runs, the room left is measured to the fallback's
+/// threshold, since it gets the next request.
+#[test]
+fn headroom_uses_the_window_of_the_model_running_the_round() {
+    let mut session = session_with(&["hello"], None);
+    assert_eq!(
+        ContextHeadroom::of_session(&session, 150_000).threshold_tokens,
+        150_000
+    );
+    let mut fallback = Model::new("test", "fallback");
+    fallback.data_mut().max_input_tokens = Some(20_000);
+    session.executing_tool_round = Some(harnx_core::session::ExecutingToolRound {
+        seq: 1,
+        call_ids: vec![],
+        model: fallback,
+    });
+    assert_eq!(
+        ContextHeadroom::of_session(&session, 150_000).threshold_tokens,
+        18_000
+    );
+}

@@ -54,6 +54,16 @@ pub(super) fn check_worth_compacting(
 /// size is judged against.
 fn measure_context(config: &GlobalConfig) -> Result<(usize, (&'static str, usize)), ToolError> {
     let mut input = crate::config::input::from_str(config, "", None);
+    // The config knows the configured model; after a fallback the next
+    // request goes to the model that made this call.
+    let answering = config
+        .read()
+        .session
+        .as_ref()
+        .map(|session| session.answering_model().clone());
+    if let Some(model) = answering {
+        input.agent_mut().set_model(model);
+    }
     // A tool continuation: the session's messages are the request as it stands.
     input.tool_calls = Some(harnx_core::message::MessageContentToolCalls::new(
         Vec::new(),

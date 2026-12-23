@@ -8,6 +8,7 @@
 use super::*;
 use crate::config::session_ops_compaction::SummarySource;
 use harnx_core::event::{AgentEvent, SessionEvent};
+use harnx_core::model::Model;
 
 pub(super) async fn preflight(ctx: &AgentLoopContext, input: &mut Input) -> Result<()> {
     // Taken before anything else so a request fires at most once, even when
@@ -21,7 +22,7 @@ pub(super) async fn preflight(ctx: &AgentLoopContext, input: &mut Input) -> Resu
         // One attempt per preflight: the agent's request replaces the
         // threshold check. If the request is still too large afterwards,
         // overflow recovery handles it as usual.
-        if let Err(error) = compact_on_agent_request(ctx, &request).await {
+        if let Err(error) = compact_on_agent_request(ctx, &request, input.agent().model()).await {
             ctx.check_generation("compaction-failed")?;
             log::warn!(
                 "Agent-requested compaction failed; continuing with uncompacted history: {error:#}"
@@ -30,7 +31,7 @@ pub(super) async fn preflight(ctx: &AgentLoopContext, input: &mut Input) -> Resu
         return ctx.check_generation("after-compaction");
     }
     if request_needs_compaction(&ctx.config, input)? {
-        if let Err(error) = compact_in_turn(ctx).await {
+        if let Err(error) = compact_in_turn(ctx, input.agent().model()).await {
             ctx.check_generation("compaction-failed")?;
             // The estimate has headroom; a failed summarizer doesn't prove the
             // main request won't fit. Provider overflow recovery stays strict.
@@ -126,13 +127,15 @@ pub(crate) fn tool_round_index(
 
 /// Await the ordinary compaction path and emit the same lifecycle as maintenance.
 /// Overflow recovery uses `compact_preserving` for already prepared input.
-pub(super) async fn compact_in_turn(ctx: &AgentLoopContext) -> Result<()> {
-    compact_preserving(ctx, None).await
+/// `model` is the one the next request goes to, which can be a fallback.
+pub(super) async fn compact_in_turn(ctx: &AgentLoopContext, model: &Model) -> Result<()> {
+    compact_preserving(ctx, None, model).await
 }
 
 pub(super) async fn compact_preserving(
     ctx: &AgentLoopContext,
     protected_from: Option<usize>,
+    model: &Model,
 ) -> Result<()> {
     let Some(flight) = CompactionFlight::begin(&ctx.config) else {
         anyhow::ensure!(
@@ -142,7 +145,7 @@ pub(super) async fn compact_preserving(
         return Ok(());
     };
     flight
-        .run(ctx, SummarySource::SUMMARIZER, protected_from)
+        .run(ctx, SummarySource::SUMMARIZER, protected_from, model)
         .await
 }
 
@@ -161,6 +164,7 @@ pub(super) async fn compact_preserving(
 pub(super) async fn compact_on_agent_request(
     ctx: &AgentLoopContext,
     request: &harnx_core::tool::AgentCompactRequest,
+    model: &Model,
 ) -> Result<()> {
     let Some(flight) = CompactionFlight::begin(&ctx.config) else {
         // No failed event here: the running compaction owns the lifecycle, and
@@ -175,7 +179,7 @@ pub(super) async fn compact_on_agent_request(
         ));
     };
     let summary = SummarySource::agent_request(request.mode, &request.tool_call_id);
-    flight.run(ctx, summary, Some(protected_from)).await
+    flight.run(ctx, summary, Some(protected_from), model).await
 }
 
 struct CompactionFlight<'a> {
@@ -212,12 +216,13 @@ impl<'a> CompactionFlight<'a> {
         ctx: &AgentLoopContext,
         summary: SummarySource,
         protected_from: Option<usize>,
+        model: &Model,
     ) -> Result<()> {
         let started = std::time::Instant::now();
         let result = tokio::select! {
             biased;
             _ = harnx_core::abort::wait_abort_signal(&ctx.abort_signal) => Err(anyhow::anyhow!("interrupted by user")),
-            result = Box::pin(Config::compact_session_with(&ctx.config, summary, protected_from)) => result,
+            result = Box::pin(Config::compact_session_with(&ctx.config, summary, protected_from, Some(model))) => result,
         };
         Config::handle_compaction_result(&result, started, self.message_count, None);
         result

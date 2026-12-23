@@ -314,19 +314,22 @@ impl Config {
         config: &GlobalConfig,
         protected_from: Option<usize>,
     ) -> Result<()> {
-        Self::compact_session_with(config, SummarySource::SUMMARIZER, protected_from).await
+        Self::compact_session_with(config, SummarySource::SUMMARIZER, protected_from, None).await
     }
 
     /// The one compaction pipeline. `protected_from` keeps every message from
     /// that index on verbatim (overflow recovery's prepared input, or an agent's
     /// compact round); `summary` picks between the compaction agent and fixed
     /// text. The compaction agent's config still sets the keep budget either way,
-    /// so both sources drop the same messages.
+    /// so both sources drop the same messages. `model` is the one the next
+    /// request goes to, which the kept set must fit; `None` means the
+    /// session's configured model.
     // qual:allow(iosp) — the pipeline reads as snapshot, recheck the session, summarize, apply; the two session-id guards bracket the summarizer await, and moving them into helpers would only relocate the early returns.
     pub(crate) async fn compact_session_with(
         config: &GlobalConfig,
         summary: SummarySource,
         protected_from: Option<usize>,
+        model: Option<&harnx_core::model::Model>,
     ) -> Result<()> {
         Self::ensure_compactable(config)?;
 
@@ -335,7 +338,7 @@ impl Config {
 
         let summarize = matches!(summary, SummarySource::Summarizer { .. });
         let (transcript, keep_plan, covered, session_id) =
-            Self::build_compaction_snapshot(config, &params, protected_from, summarize)?;
+            Self::build_compaction_snapshot(config, &params, protected_from, model, summarize)?;
 
         {
             let guard = config.read();
@@ -410,7 +413,7 @@ impl Config {
         let params = crate::config::compaction::compaction_params(&Self::summarizer_agent(config));
         let guard = config.read();
         let session = guard.session.as_ref().context("No session")?;
-        let model = session.model().clone();
+        let model = session.answering_model().clone();
         let threshold = harnx_core::session::effective_compress_threshold(
             &model,
             session.compress_threshold,
@@ -523,7 +526,7 @@ impl Config {
         protected_from: Option<usize>,
     ) -> Result<CompactionTranscript> {
         let (transcript, keep_plan, covered, session_id) =
-            Self::build_compaction_snapshot(config, params, protected_from, true)?;
+            Self::build_compaction_snapshot(config, params, protected_from, None, true)?;
         let transcript = transcript.context("transcript rendered on request")?;
         Ok((transcript, keep_plan, covered, session_id))
     }
@@ -535,12 +538,13 @@ impl Config {
         config: &GlobalConfig,
         params: &crate::config::compaction::CompactionParams,
         protected_from: Option<usize>,
+        model: Option<&harnx_core::model::Model>,
         render: bool,
     ) -> Result<CompactionSnapshot> {
         let guard = config.read();
         let session = guard.session.as_ref().context("No session")?;
         let session_id = session.id.clone();
-        let model = session.model().clone();
+        let model = model.unwrap_or(session.model()).clone();
         let threshold = harnx_core::session::effective_compress_threshold(
             &model,
             session.compress_threshold,

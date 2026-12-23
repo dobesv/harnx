@@ -193,7 +193,7 @@ async fn run(
     let sink = Arc::new(CollectingSink::default());
     let result = harnx_core::sink::with_agent_event_sink(
         sink.clone(),
-        compact_on_agent_request(&ctx, request),
+        compact_on_agent_request(&ctx, request, &Default::default()),
     )
     .await;
     let lifecycle = sink.compaction_lifecycle();
