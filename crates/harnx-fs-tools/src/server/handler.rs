@@ -69,7 +69,7 @@ impl ServerHandler for FsServer {
                     .with_input_schema::<ListDirectoryParams>()
                     .annotate(read_only.clone())
                     .with_meta(make_tool_meta(tool_templates::LS_CALL)),
-                Tool::new("grep", "Search file contents with regex and optional context lines. Prefer this tool over running bash grep.", Map::new())
+                Tool::new("grep", GREP_DESCRIPTION, Map::new())
                     .with_input_schema::<SearchFilesParams>()
                     .annotate(read_only.clone())
                     .with_meta(make_tool_meta(tool_templates::GREP_CALL)),
@@ -134,6 +134,7 @@ impl FsServer {
                             tool,
                             Value::Object(request.arguments.unwrap_or_default()),
                             ResultStyle::Model,
+                            &context.ct,
                         )
                         .await,
                     ),
@@ -161,8 +162,26 @@ impl FsServer {
 }
 
 impl FsServer {
-    // qual:allow(iosp) — Raw callers need local completion; transport scopes defer it until after attestation.
     pub(crate) async fn invoke_tool_value_presented(
+        &self,
+        tool: &str,
+        args: Value,
+        style: ResultStyle,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ranked = tool == "grep" && args.get("mode").and_then(Value::as_str) == Some("ranked");
+        let call = self.present(tool, args, style);
+        if ranked {
+            return cancel
+                .run_until_cancelled(call)
+                .await
+                .ok_or_else(|| internal_error("ranked search cancelled"))?;
+        }
+        call.await
+    }
+
+    // qual:allow(iosp) — Raw callers need local completion; transport scopes defer it until after attestation.
+    async fn present(
         &self,
         tool: &str,
         args: Value,

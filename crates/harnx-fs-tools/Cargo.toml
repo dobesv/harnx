@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Toolset server that exposes filesystem operations with safety guards (also supports MCP stdio via --mcp-stdio)"
 
 [dependencies]
+aho-corasick = { workspace = true }
 harnx-structure = { path = "../harnx-structure" }
 anyhow = { workspace = true }
 async-nats = { workspace = true }
@@ -22,12 +23,16 @@ harnx-tool-allow = { path = "../harnx-tool-allow" }
 harnx-toolset = { path = "../harnx-toolset" }
 harnx-toolset-server = { path = "../harnx-toolset-server" }
 log = { workspace = true }
+rayon = { workspace = true }
 rmcp = { workspace = true }
 serde = { workspace = true }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 tokio-util = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 futures-util = { workspace = true }

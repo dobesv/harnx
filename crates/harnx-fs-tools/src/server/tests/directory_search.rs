@@ -22,6 +22,7 @@ async fn search_files(temp_dir: &TestDir, spec: SearchSpec<'_>) -> CallToolResul
     FsServer::new(rwx_allowlist([temp_dir.path().to_path_buf()]))
         .search_files_impl(
             SearchFilesParams {
+                mode: None,
                 pattern: "needle".to_string(),
                 path: Some(temp_dir.path().to_string_lossy().to_string()),
                 include: spec.include.map(str::to_string),
@@ -282,6 +283,7 @@ async fn grep_with_context(temp_dir: &TestDir, max_results: usize) -> CallToolRe
     FsServer::new(rwx_allowlist([temp_dir.path().to_path_buf()]))
         .search_files_impl(
             SearchFilesParams {
+                mode: None,
                 pattern: "needle".to_string(),
                 path: Some(temp_dir.path().to_string_lossy().to_string()),
                 include: None,
@@ -505,7 +507,7 @@ fn subdir_fixture() -> TestDir {
     temp_dir
 }
 
-async fn script_value(server: &FsServer, tool: &str, args: Value) -> Value {
+pub(super) async fn script_value(server: &FsServer, tool: &str, args: Value) -> Value {
     server
         .invoke_tool_value(tool, args, ResultStyle::Script)
         .await
@@ -574,6 +576,7 @@ async fn try_grep_file_arg(
     style: ResultStyle,
 ) -> Result<CallToolResult, ErrorData> {
     let params = SearchFilesParams {
+        mode: None,
         pattern: "needle".to_string(),
         path: Some(given.to_string()),
         include: None,
@@ -732,6 +735,7 @@ async fn grep_on_a_special_file_is_an_error() {
     let server = FsServer::new(rwx_allowlist([PathBuf::from("/dev")]));
     for style in [ResultStyle::Model, ResultStyle::Script] {
         let params = SearchFilesParams {
+            mode: None,
             pattern: "needle".to_string(),
             path: Some("/dev/null".to_string()),
             include: None,

@@ -754,27 +754,28 @@ impl FsServer {
         Ok(self.finish_mutation(pending, message, false).await)
     }
 
-    fn compile_search(
-        params: &SearchFilesParams,
-    ) -> Result<(Regex, Option<glob::Pattern>), ErrorData> {
+    fn compile_regex(params: &SearchFilesParams) -> Result<Regex, ErrorData> {
         let pattern = if params.ignore_case.unwrap_or(false) {
             format!("(?i){}", params.pattern)
         } else {
             params.pattern.clone()
         };
 
-        let regex = Regex::new(&pattern).map_err(|err| {
+        Regex::new(&pattern).map_err(|err| {
             ErrorData::invalid_params(format!("invalid regex '{}': {err}", params.pattern), None)
-        })?;
+        })
+    }
 
-        let include_glob = match params.include.as_deref() {
-            Some(pattern) => Some(glob::Pattern::new(pattern).map_err(|err| {
-                ErrorData::invalid_params(format!("invalid include glob '{pattern}': {err}"), None)
-            })?),
-            None => None,
-        };
-
-        Ok((regex, include_glob))
+    fn include_glob(params: &SearchFilesParams) -> Result<Option<glob::Pattern>, ErrorData> {
+        params
+            .include
+            .as_deref()
+            .map(|pattern| {
+                glob::Pattern::new(pattern).map_err(|err| {
+                    invalid_params(format!("invalid include glob '{pattern}': {err}"))
+                })
+            })
+            .transpose()
     }
 
     fn model_search_result(
@@ -879,21 +880,16 @@ impl FsServer {
             None => default_search_path(&self.allowlist)?,
         };
 
-        let target =
-            open_search_target(&search_path, params.path.as_deref().unwrap_or("workspace"))?;
-        let (regex, include_glob) = Self::compile_search(&params)?;
+        if matches!(params.mode, Some(SearchMode::Ranked)) {
+            let include = Self::include_glob(&params)?;
+            return ranked::search(search_path, params, include, self.allowlist.clone(), style)
+                .await;
+        }
 
-        let context_lines = params.context_lines.unwrap_or(0);
         let max_results = params.max_results.unwrap_or(DEFAULT_GREP_LIMIT);
-        let mut results = Vec::new();
-        let single_file = matches!(target, SearchTarget::File(_));
-        let search = GrepSearch {
-            regex: &regex,
-            include_glob: include_glob.as_ref(),
-            context_lines,
-            max_results: max_results + 1,
-        };
-        search.run(&search_path, target, &mut results);
+        // Walk the resolved directory, but retain the caller's path for script rows.
+        let root = search_input::canonical_root(&search_path, &self.allowlist)?;
+        let (mut results, single_file) = Self::regex_rows(&root, &params, max_results)?;
 
         // Decided before the cap: a zero limit still found something. Rows
         // are only collected around a match, so any row means a match.
@@ -929,6 +925,30 @@ impl FsServer {
             max_results,
             limit_reached,
         ))
+    }
+
+    fn regex_rows(
+        search_path: &Path,
+        params: &SearchFilesParams,
+        max_results: usize,
+    ) -> Result<(Vec<SearchLine>, bool), ErrorData> {
+        let target =
+            open_search_target(search_path, params.path.as_deref().unwrap_or("workspace"))?;
+        let regex = Self::compile_regex(params)?;
+        let include_glob = Self::include_glob(params)?;
+
+        let context_lines = params.context_lines.unwrap_or(0);
+        let mut results = Vec::new();
+        let single_file = matches!(target, SearchTarget::File(_));
+        let search = GrepSearch {
+            regex: &regex,
+            include_glob: include_glob.as_ref(),
+            context_lines,
+            max_results: max_results.saturating_add(1),
+        };
+        search.run(search_path, target, &mut results);
+
+        Ok((results, single_file))
     }
 
     pub(crate) async fn find_files_impl(
@@ -1061,7 +1081,7 @@ impl GrepSearch<'_> {
 }
 
 /// What a search target holds once it is open.
-enum SearchTarget {
+pub(super) enum SearchTarget {
     Dir(std::fs::ReadDir),
     File(Vec<u8>),
 }
@@ -1074,7 +1094,10 @@ enum SearchTarget {
 /// "nothing matched" and a model as "No matches found", although nothing was
 /// searched. Anything that is neither a directory nor a regular file is
 /// refused unopened, since reading a FIFO blocks until a writer appears.
-fn open_search_target(search_path: &Path, given: &str) -> Result<SearchTarget, ErrorData> {
+pub(super) fn open_search_target(
+    search_path: &Path,
+    given: &str,
+) -> Result<SearchTarget, ErrorData> {
     let cannot = |err: std::io::Error| internal_error(format!("cannot search '{given}': {err}"));
     let metadata = std::fs::metadata(search_path).map_err(cannot)?;
     if metadata.is_dir() {
@@ -1094,7 +1117,7 @@ fn open_search_target(search_path: &Path, given: &str) -> Result<SearchTarget, E
             format_size(SEARCH_FILE_MAX_BYTES as usize)
         )));
     }
-    let content = std::fs::read(search_path).map_err(cannot)?;
+    let content = search_input::read_regular(search_path).map_err(cannot)?;
     if is_binary_content(&content) {
         return Err(internal_error(format!(
             "'{given}' appears to be a binary file."

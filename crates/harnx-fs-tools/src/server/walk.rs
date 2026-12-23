@@ -134,40 +134,41 @@ pub(crate) fn search_recursive(
             return;
         }
 
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(_) => continue,
-        };
-
-        if file_type.is_dir() {
-            if !SKIP_DIRS.contains(&name.as_str()) {
-                search_subdir(search, base, &path, results);
+        match search_entry(entry, search.include_glob) {
+            Some(SearchEntry::Dir(path)) => search_subdir(search, base, &path, results),
+            Some(SearchEntry::File(path)) => {
+                if let Some(content) = load_walked_file(&path) {
+                    search_file(search, base, &path, &content, results);
+                }
             }
-            continue;
+            None => {}
         }
+    }
+}
 
-        if !file_type.is_file() {
-            continue;
-        }
+pub(super) enum SearchEntry {
+    Dir(PathBuf),
+    File(PathBuf),
+}
 
-        if search.include_glob.is_some_and(|glob| !glob.matches(&name)) {
-            continue;
-        }
-
-        if let Some(content) = load_walked_file(&path) {
-            search_file(search, base, &path, &content, results);
-        }
+/// Both grep modes apply the same exclusions and basename glob, and skip links.
+pub(super) fn search_entry(
+    entry: std::io::Result<std::fs::DirEntry>,
+    include: Option<&glob::Pattern>,
+) -> Option<SearchEntry> {
+    let entry = entry.ok()?;
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    if name.starts_with('.') {
+        return None;
+    }
+    let kind = entry.file_type().ok()?;
+    if kind.is_dir() && !SKIP_DIRS.contains(&name.as_ref()) {
+        Some(SearchEntry::Dir(entry.path()))
+    } else if kind.is_file() && include.is_none_or(|glob| glob.matches(&name)) {
+        Some(SearchEntry::File(entry.path()))
+    } else {
+        None
     }
 }
 
@@ -183,11 +184,7 @@ fn search_subdir(search: &GrepSearch<'_>, base: &Path, dir: &Path, results: &mut
 /// Read a file met while walking a directory. One that is unreadable, over
 /// the size limit or binary is skipped, as `grep -rs` does.
 fn load_walked_file(file: &Path) -> Option<Vec<u8>> {
-    let metadata = std::fs::metadata(file).ok()?;
-    if metadata.len() > SEARCH_FILE_MAX_BYTES {
-        return None;
-    }
-    let content = std::fs::read(file).ok()?;
+    let content = search_input::read_regular(file).ok()?;
     (!is_binary_content(&content)).then_some(content)
 }
 

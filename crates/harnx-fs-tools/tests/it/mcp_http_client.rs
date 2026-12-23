@@ -146,6 +146,52 @@ async fn fs_tools_http_structural_script_results_and_model_selection() {
 }
 
 #[tokio::test]
+async fn fs_tools_http_ranked_grep_preserves_source_rows_and_structured_results() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guide.md");
+    std::fs::write(&path, "# Decisions\nTag[Blue]\n").unwrap();
+    let port = pick_port().await;
+    let _child = spawn_fs_server(port, &["--allow-read", dir.path().to_str().unwrap()], true);
+    let service = connect_client(port).await;
+    let peer = service.peer();
+    // A server that drops the mode will try to compile an invalid regex.
+    let mut args = json!({"path":dir.path(), "pattern":"tag["});
+    let legacy =
+        CallToolRequestParams::new("grep").with_arguments(args.as_object().unwrap().clone());
+    assert_eq!(peer.call_tool(legacy).await.unwrap().is_error, Some(true));
+    args["mode"] = json!("ranked");
+    let mut request =
+        CallToolRequestParams::new("grep").with_arguments(serde_json::from_value(args).unwrap());
+    let model = peer.call_tool(request.clone()).await.unwrap();
+    assert_ne!(model.is_error, Some(true), "{model:?}");
+    assert!(model.structured_content.is_none());
+    let text = &model.content[0].as_text().unwrap().text;
+    assert!(
+        text.lines().any(|line| line == "guide.md:2: Tag[Blue]"),
+        "{text}"
+    );
+    assert!(text.contains("Decisions"), "{text}");
+    assert!(text.to_ascii_lowercase().contains("docs"), "{text}");
+
+    request
+        .meta_mut()
+        .get_or_insert_with(rmcp::model::RequestMetaObject::new)
+        .insert("harnx:structured_result".into(), json!(true));
+    let script = peer.call_tool(request).await.unwrap();
+    let fields = script.structured_content.unwrap();
+    assert_eq!(fields["exit_code"], 0);
+    let row = &fields["matches"][0];
+    assert_eq!(std::path::Path::new(row["path"].as_str().unwrap()), path);
+    assert_eq!(row["line"], 2);
+    assert_eq!(row["text"], "Tag[Blue]");
+    assert_eq!(row["group"], "docs");
+    assert!(row["symbol"].as_str().unwrap().contains("Decisions"));
+    service.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn fs_tools_http_initialize_list_call_unknown() {
     let port = pick_port().await;
     let _child = spawn_fs_server(port, &[], false);

@@ -108,11 +108,21 @@ pub(crate) fn grep_schema() -> Value {
         "properties": {
             "matches": {
                 "type": "array",
-                "items": { "type": "object" },
-                "description": "rows with path, line, text and context (true for a context line)",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": output_field("string", "the file, usable as --path"),
+                        "line": output_field("integer", "the 1-based source line number"),
+                        "text": output_field("string", "the source line"),
+                        "context": output_field("boolean", "true for a context line"),
+                        "group": { "type": "string", "enum": ["code", "docs", "tests"] },
+                        "symbol": output_field("string", "enclosing symbol or heading when available"),
+                    },
+                },
+                "description": "rows with path, line, text and context (true for a context line). Ranked matches add group (code, docs or tests) and symbol (enclosing symbol or heading) when available.",
             },
-            "notes": list_of("string", "what was cut off"),
-            "exit_code": output_field("integer", "0 when something matched, 1 when nothing did"),
+            "notes": list_of("string", "result limits, omitted matches or context"),
+            "exit_code": output_field("integer", "0 when something matched, even at a zero limit, or 1 when nothing did"),
         }
     })
 }

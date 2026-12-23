@@ -69,7 +69,7 @@ fn is_absolute(windows: bool, path: &str) -> bool {
 /// `\`. An absolute `rel` is already complete and an empty prefix adds
 /// nothing. A verbatim prefix is made readable first, since `/` is not a
 /// separator after `\\?\`.
-fn prefixed(prefix: Option<&str>, rel: &str) -> String {
+pub(crate) fn prefixed(prefix: Option<&str>, rel: &str) -> String {
     prefixed_on(cfg!(windows), prefix, rel)
 }
 
@@ -191,7 +191,7 @@ pub(crate) struct GrepCut<'a> {
     pub path_prefix: Option<&'a str>,
 }
 
-fn match_item(path: &str, line: usize, text: &str, is_match: bool) -> Value {
+pub(crate) fn match_item(path: &str, line: usize, text: &str, is_match: bool) -> Value {
     let mut item = json!({ "path": path, "line": line, "text": text });
     if !is_match {
         item["context"] = json!(true);
