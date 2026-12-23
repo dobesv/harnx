@@ -202,6 +202,16 @@ pub fn filtered_listing(
     }
 }
 
+/// Inherited variables whose values [`child_runtime_env`] shows.
+const SHOWN_ENV: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "npm_config_registry",
+    "npm_config_proxy",
+];
+
 /// Summarise the inherited settings that decide whether a wrapped server can
 /// reach the network and find its runtime.
 ///
@@ -210,15 +220,7 @@ pub fn filtered_listing(
 /// makes package managers block silently. URLs are shown without their userinfo,
 /// and variables that hold nothing but a credential by name only.
 fn child_runtime_env() -> String {
-    const SHOWN: [&str; 6] = [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "NODE_EXTRA_CA_CERTS",
-        "npm_config_registry",
-        "npm_config_proxy",
-    ];
-    let mut parts: Vec<String> = SHOWN
+    let mut parts: Vec<String> = SHOWN_ENV
         .iter()
         .filter_map(|name| {
             std::env::var(name)

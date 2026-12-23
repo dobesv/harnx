@@ -1,8 +1,12 @@
-use super::child_runtime_env;
+use super::{child_runtime_env, SHOWN_ENV};
 
-/// Sets the variables in this process, which nextest gives each test alone.
+/// The summary for exactly `vars`, whatever the test run itself inherited.
+/// Changes this process's environment, which nextest gives each test alone.
 fn summary_with(vars: &[(&str, &str)]) -> String {
     harnx_core::require_nextest();
+    for name in SHOWN_ENV {
+        std::env::remove_var(name);
+    }
     for (name, value) in vars {
         std::env::set_var(name, value);
     }
