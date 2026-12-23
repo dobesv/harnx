@@ -8,6 +8,9 @@ use super::*;
 
 use std::time::{Duration, Instant};
 
+use harnx_runtime::session_log_layout::SessionLogLayout;
+use harnx_serve::test_support::assert_no_transcript;
+
 fn resume_entry() -> Value {
     json!({
         "interruptId": "tool-1",
@@ -39,33 +42,24 @@ fn sse_body(messages: Value, extra: Value) -> String {
     body.to_string()
 }
 
-/// No canonical metadata record and no transcript stream for `id`.
+/// No canonical metadata record and no transcript for `id`.
 async fn assert_no_session_state(f: &Fixture, id: &str) -> Result<()> {
     assert!(
         f.store.get_for_agent(id, "allowed").await?.is_none(),
         "no canonical metadata for '{id}'"
     );
-    assert_no_transcript_stream(f, id).await
+    assert_no_transcript(&f.jetstream, &storage_key(id))
+        .await
+        .with_context(|| id.to_string())
 }
 
-async fn assert_no_transcript_stream(f: &Fixture, id: &str) -> Result<()> {
-    let log = NatsSessionLog::for_agent(f.jetstream.clone(), "allowed", id);
-    let name = harnx_runtime::nats_session_log::stream_name_for_session(log.storage_key());
-    assert!(
-        f.jetstream.get_stream(&name).await.is_err(),
-        "no transcript stream for '{id}'"
-    );
-    Ok(())
+fn storage_key(id: &str) -> String {
+    harnx_core::session_identity::session_key(Some("allowed"), id)
 }
 
 async fn transcript_len(f: &Fixture, id: &str) -> Result<usize> {
     let log = NatsSessionLog::for_agent(f.jetstream.clone(), "allowed", id);
     Ok(log.load_events_async().await?.len())
-}
-
-fn stream_name(f: &Fixture, id: &str) -> String {
-    let log = NatsSessionLog::for_agent(f.jetstream.clone(), "allowed", id);
-    harnx_runtime::nats_session_log::stream_name_for_session(log.storage_key())
 }
 
 /// One seeded transcript message for building orphan sessions.
@@ -400,6 +394,50 @@ async fn access_nats_claim_non_creating_requests_on_unseen_ids_create_nothing() 
     Ok(())
 }
 
+/// The absence checks in this file are only as good as their probe: it has
+/// to see a transcript in a session's own stream and one in a cohort stream,
+/// including one that no metadata record names any more.
+#[tokio::test]
+async fn access_nats_claim_transcript_probe_sees_both_layouts() -> Result<()> {
+    let Some(f) = fixture(true).await? else {
+        return Ok(());
+    };
+    // An append with no record behind it gets a stream of the session's own.
+    NatsSessionLog::for_agent(f.jetstream.clone(), "allowed", "legacy-probe")
+        .with_replicas(1)
+        .append_event_async(&seeded_message("legacy entry"))
+        .await?;
+    assert_probe_finds(&f, "legacy-probe", "in stream 'SESSION_").await?;
+
+    let initializer = SessionInitializer::named("allowed", Default::default())
+        .with_log_layout(SessionLogLayout::Cohort)?;
+    f.store
+        .create(&SessionMetadata::new("cohort-probe", initializer))
+        .await?;
+    NatsSessionLog::for_agent(f.jetstream.clone(), "allowed", "cohort-probe")
+        .with_replicas(1)
+        .append_event_async(&seeded_message("cohort entry"))
+        .await?;
+    assert_probe_finds(&f, "cohort-probe", "in stream 'SESSIONS_").await?;
+    f.store
+        .purge_session_prefix(&storage_key("cohort-probe"))
+        .await?;
+    assert!(f
+        .store
+        .get_for_agent("cohort-probe", "allowed")
+        .await?
+        .is_none());
+    assert_probe_finds(&f, "cohort-probe", "in stream 'SESSIONS_").await
+}
+
+async fn assert_probe_finds(f: &Fixture, id: &str, place: &str) -> Result<()> {
+    let error = assert_no_transcript(&f.jetstream, &storage_key(id))
+        .await
+        .expect_err("the probe must find the transcript");
+    assert!(error.to_string().contains(place), "{error:#}");
+    Ok(())
+}
+
 /// R10: a transcript stream without canonical metadata is not claimable,
 /// whether it holds entries or is an empty leftover of a failed orphan-GC
 /// cleanup with media and plans still present.
@@ -438,7 +476,9 @@ async fn access_nats_claim_orphan_transcripts_are_not_claimable() -> Result<()> 
         .append_event_async(&seeded_message("soon purged"))
         .await?;
     f.jetstream
-        .get_stream(&stream_name(&f, "orphan-empty"))
+        .get_stream(harnx_runtime::nats_session_log::stream_name_for_session(
+            &storage_key("orphan-empty"),
+        ))
         .await?
         .purge()
         .filter(harnx_runtime::nats_session_log::subject_for_session(
@@ -693,13 +733,9 @@ async fn access_nats_claim_partial_deletion_keeps_old_owner() -> Result<()> {
 
     // The transcript stream is gone but the canonical record still owns the
     // ID, so bob's prompt stays behind the exact guard 404.
-    assert!(
-        f.jetstream
-            .get_stream(&stream_name(&f, "zombie"))
-            .await
-            .is_err(),
-        "the cascade already deleted the transcript"
-    );
+    assert_no_transcript(&f.jetstream, &storage_key("zombie"))
+        .await
+        .context("the cascade already deleted the transcript")?;
     assert_prompt_hidden(&f, "zombie", "bob", json!({"text": "my zombie now"})).await?;
     let record = f
         .store

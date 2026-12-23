@@ -1,6 +1,6 @@
 use harnx_runtime::config::{Config, WorkingMode};
 mod log_layout;
-pub use log_layout::{create_legacy_session, recorded_log_location};
+pub use log_layout::{assert_no_transcript, create_legacy_session, recorded_log_location};
 use std::{
     fs,
     path::{Path, PathBuf},
