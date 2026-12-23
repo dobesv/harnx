@@ -118,47 +118,16 @@ impl Config {
             "HARNX_TEST_RESERVATION_TIMEOUT_MS",
             RESERVATION_TIMEOUT,
         );
-        tokio::time::timeout(
-            reservation_timeout,
-            self.reserve_new_session_id_inner(cluster, &initializer, prepared.as_ref()),
-        )
-        .await
-        .context("Timed out reserving a new NATS session ID")?
-    }
-
-    async fn reserve_new_session_id_inner(
-        &self,
-        cluster: &str,
-        initializer: &crate::SessionInitializer,
-        prepared: Option<&(NatsServerConfig, async_nats::Client)>,
-    ) -> Result<String> {
-        const LOCAL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
-        const LOCAL_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-        // Inside the reservation budget: only the test stall seam runs before
-        // the KV round trips, so a stalled reservation proves the budget
-        // enforces after readiness.
-        crate::utils::test_env_sleep_ms("HARNX_TEST_RESERVATION_STALL_MS").await;
-        if cluster != LOCAL_CLUSTER_KEY {
-            return self
-                .reserve_new_session_id_once(cluster, initializer, prepared)
-                .await;
+        let deadline = tokio::time::Instant::now() + reservation_timeout;
+        let attempt = || self.reserve_new_session_id_once(cluster, &initializer, prepared.as_ref());
+        // Keep the bounded hand-off retry for the KV operation. The ready
+        // client reconnects across owner loss without repeating startup.
+        if cluster == LOCAL_CLUSTER_KEY {
+            return reservation_retry::reserve_until(deadline, attempt).await;
         }
-
-        // Keep the existing bounded handoff retry for the KV operation. The
-        // ready client reconnects across owner loss without repeating startup.
-        loop {
-            let attempt = self.reserve_new_session_id_once(cluster, initializer, prepared);
-            match tokio::time::timeout(LOCAL_OPERATION_TIMEOUT, attempt).await {
-                Ok(Ok(session_id)) => return Ok(session_id),
-                // Refused the same way on every attempt, so retrying would
-                // only hide the reason behind the reservation timeout.
-                Ok(Err(error)) if error.is::<crate::nats_session_metadata::UnnamableAgent>() => {
-                    return Err(error)
-                }
-                _ => {}
-            }
-            tokio::time::sleep(LOCAL_RETRY_DELAY).await;
-        }
+        tokio::time::timeout_at(deadline, attempt())
+            .await
+            .context(reservation_retry::TIMED_OUT)?
     }
 
     async fn reserve_new_session_id_once(
@@ -167,6 +136,10 @@ impl Config {
         initializer: &crate::SessionInitializer,
         prepared: Option<&(NatsServerConfig, async_nats::Client)>,
     ) -> Result<String> {
+        // Inside the reservation budget: only the test stall seam runs before
+        // the KV round trips, so a stalled reservation proves the budget
+        // enforces after readiness.
+        crate::utils::test_env_sleep_ms("HARNX_TEST_RESERVATION_STALL_MS").await;
         if let Some((server, client)) = prepared {
             return self
                 .reserve_new_session_id_on_server(server, client.clone(), initializer)

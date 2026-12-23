@@ -6,7 +6,7 @@ use super::{MetadataRecord, SessionInitializer, SessionMetadata, SessionMetadata
 use crate::session_log_layout::{
     agent_label, cohort_logs_supported, SessionLogLayout, COHORT_LOGS_MIN_SERVER,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use harnx_core::cid_url::SessionRef;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,25 +57,6 @@ impl SessionMetadataStore {
     }
 }
 
-/// A new session refused because its agent's name can't form a `SessionRef`
-/// or a cohort stream's label. Typed so that a caller retrying failures that
-/// may pass, such as a broker still starting, can return this one at once:
-/// every attempt is refused the same way.
-#[derive(Debug)]
-pub(crate) struct UnnamableAgent {
-    agent: String,
-    reason: String,
-}
-
-impl std::fmt::Display for UnnamableAgent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { agent, reason } = self;
-        write!(f, "cannot create a session for agent '{agent}': {reason}")
-    }
-}
-
-impl std::error::Error for UnnamableAgent {}
-
 /// The layout a session asking for `requested` is created with, on a server
 /// reporting `server_version`, for `agent`. A legacy session's stream name
 /// doesn't carry the agent's, so only `SessionRef` limits the name there.
@@ -84,9 +65,9 @@ fn creation_layout(
     server_version: &str,
     agent: Option<&str>,
 ) -> Result<SessionLogLayout> {
-    let refused = |reason: anyhow::Error| UnnamableAgent {
-        agent: agent.unwrap_or_default().to_owned(),
-        reason: reason.to_string(),
+    let refused = |reason: anyhow::Error| {
+        let agent = agent.unwrap_or_default();
+        anyhow!("cannot create a session for agent '{agent}': {reason}")
     };
     if requested == SessionLogLayout::Legacy || !cohort_logs_supported(server_version) {
         SessionRef::validate_agent(agent).map_err(refused)?;
@@ -129,8 +110,8 @@ mod tests {
             SessionLogLayout::Legacy
         );
         let error = creation_layout(cohort, "2.14.9", Some("a.b")).unwrap_err();
-        assert!(error.is::<UnnamableAgent>(), "{error}");
-        assert!(error.to_string().contains("'a.b'"), "{error}");
+        let refusal = "cannot create a session for agent 'a.b': ";
+        assert!(error.to_string().starts_with(refusal), "{error}");
         let error = creation_layout(cohort, "2.15.3", Some(&long_name())).unwrap_err();
         assert!(error.to_string().contains(&long_name()), "{error}");
         assert_eq!(
