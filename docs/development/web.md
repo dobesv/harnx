@@ -68,6 +68,9 @@ Run status flows through the AG-UI run stream:
   signals worker loss or task failure.
 - **turn_interrupted / hitl_pending_approval**: reconstructed from the durable
   log and sent as AG-UI `CUSTOM` events during promptless attach (`ag_ui.rs:1640`).
+- **notice**: a live `CUSTOM` event `{ level: 'warning' | 'error', message }` for
+  `NoticeEvent::Warning` and `NoticeEvent::Error`. It isn't durable and never means
+  that the run failed. `NoticeList` shows notices until the next prompt is sent.
 
 The Web UI NO LONGER polls JSON-RPC `session/get` for status. Sub-agent rows
 derive `running`/`done`/`failed`/`cancelled`/`awaiting_approval` from AG-UI events

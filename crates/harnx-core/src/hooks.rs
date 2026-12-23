@@ -50,7 +50,7 @@ impl HookEventKind {
 }
 
 /// Error policy for event hooks. Defaults to `allow`: a failing run's effects
-/// are dropped, a warning is logged and later hooks still run.
+/// are dropped, the user sees a warning and later hooks still run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventHookOnError {

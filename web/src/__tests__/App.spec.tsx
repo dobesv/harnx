@@ -1175,11 +1175,13 @@ describe('status announcements', () => {
 describe('MyComposer', () => {
   let composerRuntime: any;
   let setErrorText: any;
+  let clearNotices: any;
   let markSessionNotFresh: any;
 
   beforeEach(() => {
     vi.clearAllMocks();
     setErrorText = vi.fn();
+    clearNotices = vi.fn();
     markSessionNotFresh = vi.fn();
     vi.mocked(useCancellation).mockReturnValue(cancellationControl('idle'));
 
@@ -1206,7 +1208,7 @@ describe('MyComposer', () => {
   const renderComposer = (isFreshSession: boolean) => {
     return render(
       <ChatProvider agentName="foo" sessionId="bar" isFreshSession={isFreshSession} onOpenSubAgent={vi.fn()}>
-        <PendingContext.Provider value={{ ...defaultPendingContext, setErrorText }}>
+        <PendingContext.Provider value={{ ...defaultPendingContext, setErrorText, clearNotices }}>
           <MyComposer 
             agentName="foo" 
             sessionId="bar" 
@@ -1227,6 +1229,7 @@ describe('MyComposer', () => {
     const form = document.querySelector('form');
     fireEvent.submit(form!);
 
+    expect(clearNotices).toHaveBeenCalled();
     expect(composerRuntime.send).toHaveBeenCalled();
     expect(markSessionNotFresh).toHaveBeenCalledWith('bar');
     expect(sendPrompt).not.toHaveBeenCalled();

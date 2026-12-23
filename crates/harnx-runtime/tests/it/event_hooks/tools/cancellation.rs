@@ -114,7 +114,7 @@ async fn event_hook_turn_abort_cancels_pending_tool_context_with_deny_policy() {
         let error = abort_during_tool_context(entries).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            format!("hook '{expected_name}': hook '{expected_name}' interrupted")
+            format!("hook '{expected_name}': interrupted")
         );
     }
 }
@@ -199,7 +199,7 @@ async fn event_hook_pre_aborted_turn_skips_context_and_scripts_for_both_policies
                 }
                 EventHookOnError::Deny => assert_eq!(
                     result.unwrap_err().to_string(),
-                    "hook 'helper': hook 'helper' interrupted"
+                    "hook 'helper': interrupted"
                 ),
             }
         }

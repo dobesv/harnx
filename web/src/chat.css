@@ -601,6 +601,20 @@ body {
   font-weight: 500;
 }
 
+.aui-warning {
+  padding: 0.6rem 1rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--status-action);
+  border-radius: 4px;
+  margin-bottom: 0.5rem;
+  color: var(--text-h);
+}
+
+.aui-notices {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .aui-composer-pending {
   padding: 1rem;
   background: var(--muted);
