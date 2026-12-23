@@ -22,6 +22,12 @@ what you need:
 | `harnx-pkg`             | Package manager for harnx agent configurations                                  | [Package System](docs/packages.md)               |
 | `harnx-bash-tools`      | Native toolset server exposing bash/subprocess execution with safety guards     | [Bash Toolset Server](docs/bash-mcp-server.md)   |
 | `harnx-fs-tools`        | Toolset server exposing filesystem operations with safety guards                 | [README](crates/harnx-fs-tools/README.md)       |
+| `harnx-grep-tools`      | Toolset server for GitHub code search through grep.app                          | [README](crates/harnx-grep-tools/README.md)      |
+| `harnx-fetch-tools`     | Native toolset server for URL fetching and content extraction                   | [README](crates/harnx-fetch-tools/README.md)     |
+| `harnx-exa-tools`       | Toolset server for Exa web search and content fetching                          | [README](crates/harnx-exa-tools/README.md)       |
+| `harnx-attachment-tools` | Toolset server that reads and creates NATS-backed attachments via `cid:` URLs   | [README](crates/harnx-attachment-tools/README.md) |
+| `harnx-mcp-bridge`      | Bridges a stdio MCP server to NATS as a harnx tool server                       | [README](crates/harnx-mcp-bridge/README.md)      |
+| `harnx-mcp-remote`      | Connects to a remote HTTP MCP server, over NATS or as a stdio proxy             | [README](crates/harnx-mcp-remote/README.md)      |
 | `harnx-openapi-tools`   | Native toolset server exposing Swagger 2.0 / OpenAPI 3.0 operations as tools    | [README](crates/harnx-openapi-tools/README.md)   |
 | `harnx-plans-tools`     | Native toolset server exposing NATS-backed plan/task/note management             | [README](crates/harnx-plans-tools/README.md)     |
 | `harnx-time-tools`       | Native toolset server exposing time and timezone utilities                      | [README](crates/harnx-time-tools/README.md) |
@@ -33,7 +39,6 @@ what you need:
 | `harnx-k8s-sandbox-tools` | Native NATS gateway routing bash and filesystem tools into Kubernetes Agent Sandboxes | [Guide](docs/kubernetes-sandbox-tools.md)       |
 | `harnx-proxy-auth`      | TLS-intercepting auth proxy that injects credentials for bash middleware       | [README](crates/harnx-proxy-auth/README.md)      |
 | `harnx-credentials-keygen` | Generate a key file for encrypted tool credentials                           | [Tool Credentials](docs/tool-credentials.md#key-files) |
-| `harnx-mcp-server`      | MCP server exposing harnx tools and agents-as-tools over stdio or Streamable HTTP | [README](crates/harnx-mcp-server/README.md)      |
 | `harnx-a2a-server`      | A2A server exposing harnx agents over JSON-RPC and SSE                          | [README](crates/harnx-a2a-server/README.md)      |
 | `harnx-review`          | Tool server for GitHub diff and plan review, with a browser UI (`review-web`)    | [Deploying harnx-review](docs/deployment/review.md) |
 | `harnx-github-pr-tools` | Native tool server that watches GitHub pull requests and messages the session on new feedback | [Guide](docs/github-pr-tools.md) |
@@ -42,9 +47,19 @@ Install whichever you need. Most users want `harnx` plus `harnx-worker`:
 `harnx` runs agent turns by handing them to a worker over NATS, and it spawns
 `harnx-worker` to do that. It looks for the worker at `HARNX_WORKER_BIN` first,
 then next to itself, then on `PATH`. Headless server deployments can skip the
-TUI deps by picking `harnx-serve` — it needs `harnx-worker` too. MCP server
-binaries (`harnx-mcp-*`) are needed only when configured as external servers
-or when exporting harnx capabilities to external MCP clients.
+TUI deps by picking `harnx-serve` — it needs `harnx-worker` too.
+`harnx-mcp-bridge` and `harnx-mcp-remote` are needed only when you connect
+external MCP servers.
+
+Release archives don't include [`harnx-mcp-server`](crates/harnx-mcp-server/README.md),
+which exports harnx tools and agents to external MCP clients, or
+[`harnx-acp-server`](crates/harnx-acp-server/README.md), which serves agents to
+ACP clients such as Zed. Build them from source:
+
+```sh
+cargo install --git https://github.com/dobesv/harnx harnx-mcp-server
+cargo install --git https://github.com/dobesv/harnx harnx-acp-server
+```
 
 ### Install using asdf
 
