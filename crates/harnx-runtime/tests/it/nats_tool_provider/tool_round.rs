@@ -15,6 +15,8 @@ use harnx_toolset_server::invocation_journal::InvocationJournal;
 mod coalesce;
 #[path = "tool_round/compaction.rs"]
 mod compaction;
+#[path = "tool_round/failed_round.rs"]
+mod failed_round;
 #[path = "tool_round/no_middleware.rs"]
 mod no_middleware;
 #[path = "tool_round/selection.rs"]
