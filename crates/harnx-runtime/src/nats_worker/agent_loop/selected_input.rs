@@ -1,9 +1,9 @@
 use harnx_core::{message::Message, session::Session};
 
 pub(super) fn restore_selected_user_messages(session: &mut Session, selected: &[Message]) {
-    // A prompt arriving during summarization can precede Compress without being
-    // in its snapshot or re-logged suffix. Restore only selected admissions, not
-    // arbitrary archive rows, before tool rounds append their own context.
+    // Older writers could archive prompts that arrived during summarization.
+    // Restore selected admissions from those logs before tool rounds append
+    // their own context. Leave other archived rows alone.
     let mut insert_at = session.messages.len();
     // Walk backwards so missing prompts precede later selected prompts that
     // survived the marker, rather than reversing concurrent submission order.

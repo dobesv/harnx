@@ -1,6 +1,7 @@
 //! NATS session log backend for the async worker.
 
 use super::tool_result_budget;
+use crate::config::session::CompactionFence;
 use crate::nats_lease::NatsSessionLease;
 use crate::nats_metrics;
 use anyhow::{Context, Result};
@@ -315,9 +316,49 @@ pub struct NatsSessionLogBackend {
     metadata_store: Option<crate::nats_session_metadata::SessionMetadataStore>,
 }
 
+fn append_compaction_marker_blocking(
+    backend: &NatsSessionLogBackend,
+    entry: &harnx_core::session::SessionLogEntry,
+    fence: &CompactionFence,
+    lease: Option<&Arc<NatsSessionLease>>,
+) -> Result<u64> {
+    let backend = backend.clone();
+    let entry = entry.clone();
+    let lease = lease.cloned();
+    let fence = fence.clone();
+    block_on_io(async move {
+        // Compaction modifies an existing transcript. Checking its suffix
+        // or confirming a marker must never recreate a removed stream.
+        let log = crate::nats_session_log::NatsSessionLog::new(
+            backend.jetstream.clone(),
+            backend.session_id.clone(),
+        );
+        if fence.checked_through != fence.expected_tail {
+            fence.validate_suffix(&log.load_events_after_async(fence.checked_through).await?)?;
+        }
+        let _turn = wait_append_turn_for(backend.session_id(), &entry).await;
+        if let Some(lease) = &lease {
+            backend.ensure_lease_held(lease, &entry)?;
+        }
+        let seq =
+            crate::nats_session_log::append_compaction_marker(&log, &entry, fence.expected_tail)
+                .await?;
+        backend.observe_append(seq);
+        Ok(seq)
+    })
+}
+
 impl crate::config::session::SessionAppendSink for NatsSessionLogBackend {
     fn append(&self, entry: &harnx_core::session::SessionLogEntry) -> Result<u64> {
         self.append_event_blocking(entry)
+    }
+
+    fn append_compaction_marker(
+        &self,
+        entry: &harnx_core::session::SessionLogEntry,
+        fence: &CompactionFence,
+    ) -> Result<u64> {
+        append_compaction_marker_blocking(self, entry, fence, None)
     }
 
     fn failure_is_fatal(&self) -> bool {
@@ -464,6 +505,14 @@ impl crate::config::session::SessionAppendSink for FencedSessionLogSink {
         let fenced = self.fenced_entry(entry);
         self.backend
             .append_event_blocking_with_lease(&fenced, Some(&self.lease))
+    }
+
+    fn append_compaction_marker(
+        &self,
+        entry: &harnx_core::session::SessionLogEntry,
+        fence: &CompactionFence,
+    ) -> Result<u64> {
+        append_compaction_marker_blocking(&self.backend, entry, fence, Some(&self.lease))
     }
 
     fn failure_is_fatal(&self) -> bool {

@@ -1,7 +1,9 @@
 //! Runtime persistence adapter for in-memory session state.
 
 mod append_status;
+mod compaction;
 pub(crate) use append_status::AppendStatus;
+pub use compaction::CompactionFence;
 
 use super::{Config, GlobalConfig};
 use crate::nats_session_metadata::{
@@ -19,6 +21,16 @@ use std::sync::Arc;
 pub trait SessionAppendSink: Send + Sync + Any {
     /// Append an entry and return its one-based durable sequence number.
     fn append(&self, entry: &SessionLogEntry) -> Result<u64>;
+
+    /// Append a compaction marker at the tail captured with its snapshot.
+    /// Sinks with independent writers must reject a stale tail atomically.
+    fn append_compaction_marker(
+        &self,
+        entry: &SessionLogEntry,
+        _fence: &CompactionFence,
+    ) -> Result<u64> {
+        self.append(entry)
+    }
 
     /// Durable middleware support is available only from a lease-owning NATS sink.
     fn interaction_session(

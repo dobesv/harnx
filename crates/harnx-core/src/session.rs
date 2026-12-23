@@ -574,6 +574,10 @@ pub struct Session {
     pub title_refresh_pending: bool,
     #[serde(skip)]
     pub log_entry_count: usize,
+    /// Last durable row covered by a full replay or a successful compaction.
+    /// A later append can advance log_entry_count past rows this worker missed.
+    #[serde(skip)]
+    pub compaction_checked_through: usize,
     /// The tool round being executed now: the durable sequence of its
     /// `ToolCalls` entry and the ids of the calls it dispatched. A message's
     /// `log_seq` doesn't hold that sequence, so a tool that needs to know

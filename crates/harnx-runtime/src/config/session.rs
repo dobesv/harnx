@@ -21,7 +21,7 @@ pub(crate) use super::session_persistence::attach_memory_log;
 pub use super::session_persistence::{
     active_session_sink_with_storage_key, append_event, capture_title_target,
     install_session_sink_if_missing, persist_active_session_override, persist_session_overrides,
-    record_title, record_title_captured, record_title_durably, session_overrides,
+    record_title, record_title_captured, record_title_durably, session_overrides, CompactionFence,
     SessionAppendSink, TitleRecord, TitleWriteTarget,
 };
 use super::session_persistence::{
@@ -224,13 +224,15 @@ pub(crate) struct AppendedCompaction {
     /// Indices of kept messages in the original message list, in kept order.
     kept_indices: Vec<usize>,
     message_count: usize,
-    /// The log seq each kept message takes: the log length before its first entry.
-    entry_seqs: Vec<usize>,
+    /// The log position of each kept message's first entry. Fenced
+    /// compaction records acknowledged positions to match NATS replay.
+    entry_seqs: Vec<Option<usize>>,
     log_entry_count: usize,
     all_appended: bool,
     /// Whether the `Compress` marker is in the log, or there's no log at
     /// all. Replay counts markers, so only then does the epoch advance.
     marker_durable: bool,
+    checked_through: Option<usize>,
 }
 
 impl CompactionLog {
@@ -260,20 +262,53 @@ impl CompactionLog {
     /// transcript from the fresh entries without any stored indices.
     pub(crate) fn append(self) -> AppendedCompaction {
         let mut log_entry_count = self.log_entry_count;
-        let marker_appended = self.append_one(
-            &SessionLogEntry::Compress {
-                prompt: self.summary.clone(),
-            },
-            &mut log_entry_count,
-        );
+        let marker_appended = self.append_one(&self.marker(), &mut log_entry_count);
+        self.append_kept(log_entry_count, marker_appended, None)
+    }
+
+    pub(crate) fn append_at_snapshot(self, fence: &CompactionFence) -> Result<AppendedCompaction> {
+        let Some(sink) = &self.sink else {
+            return Ok(self.append());
+        };
+        // Re-log only after the marker is confirmed. A rejected marker leaves
+        // the original window active, where re-logging would duplicate entries.
+        let seq = sink.append_compaction_marker(&self.marker(), fence)?;
+        Ok(self.append_kept(seq as usize, true, Some(seq as usize)))
+    }
+
+    fn marker(&self) -> SessionLogEntry {
+        SessionLogEntry::Compress {
+            prompt: self.summary.clone(),
+        }
+    }
+
+    fn append_kept(
+        self,
+        mut log_entry_count: usize,
+        marker_appended: bool,
+        mut checked_through: Option<usize>,
+    ) -> AppendedCompaction {
         let marker_durable = marker_appended || self.sink.is_none();
         let mut all_appended = marker_appended;
         let mut entry_seqs = Vec::with_capacity(self.entries.len());
+        let use_durable_sequences = checked_through.is_some();
         for entries in &self.entries {
-            entry_seqs.push(log_entry_count);
-            for entry in entries {
-                all_appended &= self.append_one(entry, &mut log_entry_count);
+            let mut entry_seq = (!use_durable_sequences).then_some(log_entry_count);
+            for (index, entry) in entries.iter().enumerate() {
+                let appended = self.append_one(entry, &mut log_entry_count);
+                all_appended &= appended;
+                if use_durable_sequences && index == 0 {
+                    entry_seq = appended.then_some(log_entry_count);
+                }
+                // Only our contiguous appends extend the checked prefix.
+                // A gap can contain a user row this session has yet to load.
+                if appended
+                    && checked_through.is_some_and(|seq| seq.saturating_add(1) == log_entry_count)
+                {
+                    checked_through = Some(log_entry_count);
+                }
             }
+            entry_seqs.push(entry_seq);
         }
         AppendedCompaction {
             summary: self.summary,
@@ -283,6 +318,7 @@ impl CompactionLog {
             log_entry_count,
             all_appended,
             marker_durable,
+            checked_through,
         }
     }
 
@@ -329,9 +365,12 @@ impl AppendedCompaction {
             session.compaction_count += 1;
             session.compactions_since_prompt += 1;
         }
+        if let Some(seq) = self.checked_through {
+            session.compaction_checked_through = seq;
+        }
         session.context_tokens = None;
         for (message, seq) in session.messages.iter_mut().zip(self.entry_seqs) {
-            message.log_seq = Some(seq);
+            message.log_seq = seq;
         }
         session.log_entry_count = session.log_entry_count.max(self.log_entry_count);
         if !self.all_appended {
@@ -2390,10 +2429,11 @@ replacements:
             summary: "summary".into(),
             kept_indices: vec![0, 2],
             message_count: 3,
-            entry_seqs: vec![20, 21],
+            entry_seqs: vec![Some(20), Some(21)],
             log_entry_count: 22,
             all_appended: true,
             marker_durable: true,
+            checked_through: Some(22),
         }
         .apply(&mut session);
         let active: Vec<_> = session
@@ -2415,6 +2455,7 @@ replacements:
             .map(|m| m.content.to_text())
             .collect();
         assert_eq!(archived, vec!["dropped"]);
+        assert_eq!(session.compaction_checked_through, 22);
     }
 
     /// Accepts every entry except the `Compress` marker.
