@@ -15,6 +15,7 @@
 //! - `mcp`: Enables rmcp `CallToolRequestParams` propagation helpers.
 //! - `testing`: In-memory span exporter for test assertions.
 
+mod log_events;
 pub mod propagate;
 
 use std::env;
@@ -512,6 +513,7 @@ pub fn init_telemetry(service_name: &str) -> Result<TelemetryGuard> {
 
 fn init_telemetry_inner(service_name: &str, options: &TelemetryOptions) -> Result<TelemetryGuard> {
     if !export_configured() {
+        log_events::hide_spans_from_info_log();
         return Ok(TelemetryGuard { provider: None });
     }
 
@@ -519,6 +521,7 @@ fn init_telemetry_inner(service_name: &str, options: &TelemetryOptions) -> Resul
     // falling back to a default transport; the warning is logged where the
     // protocol is resolved.
     let Some(exporter) = resolve_trace_exporter()? else {
+        log_events::hide_spans_from_info_log();
         return Ok(TelemetryGuard { provider: None });
     };
     let provider = trace_provider(exporter, service_name);
