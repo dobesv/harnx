@@ -15,6 +15,8 @@ async fn open_observed(fixture: &ClaimFixture, initializer: SessionInitializer) 
             name: "local".to_string(),
             url: fixture._server.url().to_string(),
             token: None,
+            user: None,
+            password: None,
             replicas: Some(1),
             tls: None,
             tls_cert: None,

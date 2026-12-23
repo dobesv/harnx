@@ -90,6 +90,8 @@ The **filename** (without `.yaml`) is used as the cluster key (e.g., `agent@loca
 ```yaml
 url: "nats://localhost:4222" # NATS server URL
 token: "${NATS_TOKEN}"       # Optional auth token
+# user: "harnx"              # Optional NATS user, for a broker that names its users
+# password: "${NATS_PASSWORD}" # Goes with user
 user_id: "cluster-owner"     # Optional default owner for new sessions on this cluster
 tls: true                    # Enable TLS
 tls_cert: "/path/to/cert"    # Optional client cert

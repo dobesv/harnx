@@ -4,8 +4,7 @@ use anyhow::{bail, Context, Result};
 use async_nats::jetstream;
 use harnx_core::agent_config::AgentRole;
 use harnx_nats_common::connect::{
-    parse_bool_env, NatsEndpoint, HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV, HARNX_NATS_TLS_CA_ENV,
-    HARNX_NATS_TLS_CERT_ENV, HARNX_NATS_TLS_ENV, HARNX_NATS_TLS_KEY_ENV,
+    redacted_url, NatsEndpoint, HARNX_NATS_PASSWORD_ENV, HARNX_NATS_USER_ENV,
 };
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, path::Path};
@@ -55,6 +54,12 @@ pub struct NatsServerConfig {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// The NATS user to log in as, together with `password`. Not a harnx
+    /// identity: that is `user_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
     /// Default identity for sessions created on this cluster, below explicit or inherited identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -105,6 +110,8 @@ fn managed_local_config(server: LocalBrokerStatus) -> NatsServerConfig {
         name: LOCAL_CLUSTER_KEY.to_string(),
         url: server.url,
         token: Some(server.token),
+        user: None,
+        password: None,
         replicas: None,
         tls: None,
         tls_cert: None,
@@ -121,57 +128,62 @@ fn managed_local_config(server: LocalBrokerStatus) -> NatsServerConfig {
 /// of dynamic config. A complete environment handoff takes precedence; without
 /// one, details come from the auto-managed shared broker.
 pub async fn resolve_local_nats_server_config() -> Result<NatsServerConfig> {
-    let (url, token, replicas, tls, tls_cert, tls_key, tls_ca, ignore_discovered_servers) = match (
-        std::env::var(HARNX_NATS_URL_ENV).ok(),
-        std::env::var(HARNX_NATS_TOKEN_ENV).ok(),
-    ) {
-        (Some(url), Some(token)) => {
-            // Only a complete handoff can mean "this is a real cluster an
-            // operator configured"; the auto-managed broker below is always a
-            // single embedded, TLS-less process, so it never reads any of this.
-            //
-            // Shares `NatsEndpoint::from_env`'s parsing so an operator's typo
-            // (e.g. "3x") fails loudly here too instead of silently resolving
-            // to a single-replica bucket.
-            let replicas = harnx_nats_common::connect::parse_replicas_env()?;
-            // Same env var names as `NatsEndpoint::from_env`: a worker
-            // resolving its own discovery client and the child tool/hook
-            // servers it spawns must agree on TLS, or a worker on a TLS
-            // cluster spawns children that can't reach the broker.
-            let tls = parse_bool_env(HARNX_NATS_TLS_ENV);
-            let tls_cert = std::env::var(HARNX_NATS_TLS_CERT_ENV).ok();
-            let tls_key = std::env::var(HARNX_NATS_TLS_KEY_ENV).ok();
-            let tls_ca = std::env::var(HARNX_NATS_TLS_CA_ENV).ok();
-            let ignore_discovered_servers =
-                parse_bool_env(HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV);
-            (
-                url,
-                token,
-                replicas,
-                tls,
-                tls_cert,
-                tls_key,
-                tls_ca,
-                ignore_discovered_servers,
-            )
-        }
-        (None, None) => return resolve_managed_local_nats_server_config().await,
-        _ => bail!("{HARNX_NATS_URL_ENV} and {HARNX_NATS_TOKEN_ENV} must be set together"),
-    };
+    match nats_server_from_env()? {
+        Some(server) => Ok(server),
+        None => resolve_managed_local_nats_server_config().await,
+    }
+}
 
-    Ok(NatsServerConfig {
+/// The broker this process was handed in `HARNX_NATS_*`, or `None` when it was
+/// handed none. Only a complete handoff can mean "this is a real cluster an
+/// operator configured", so a URL with no login, or a login with no URL, is an
+/// error. An operator whose broker needs no login says so with a token the
+/// broker ignores.
+///
+/// Reads the variables through `NatsEndpoint::from_env`: a worker resolving its
+/// own discovery client and the child tool and hook servers it spawns must
+/// agree on the login, TLS and replicas, or the children can't reach the
+/// broker, and an operator's typo has to fail loudly in both.
+pub(crate) fn nats_server_from_env() -> Result<Option<NatsServerConfig>> {
+    if std::env::var(HARNX_NATS_URL_ENV).is_err() {
+        if let Some(name) = login_variable_set() {
+            bail!("{name} is set without {HARNX_NATS_URL_ENV}");
+        }
+        return Ok(None);
+    }
+    let endpoint = NatsEndpoint::from_env()?;
+    if !endpoint.has_login() {
+        bail!(
+            "{HARNX_NATS_URL_ENV} is set without a login: set {HARNX_NATS_TOKEN_ENV} (any value, \
+             if the broker needs none), or {HARNX_NATS_USER_ENV} and {HARNX_NATS_PASSWORD_ENV}"
+        );
+    }
+    Ok(Some(NatsServerConfig {
         user_id: None,
         name: LOCAL_CLUSTER_KEY.to_string(),
-        url,
-        token: Some(token),
-        replicas,
-        tls,
-        tls_cert,
-        tls_key,
-        tls_ca,
-        ignore_discovered_servers,
+        url: endpoint.url,
+        token: endpoint.token,
+        user: endpoint.user,
+        password: endpoint.password,
+        replicas: endpoint.replicas,
+        tls: endpoint.tls,
+        tls_cert: endpoint.tls_cert,
+        tls_key: endpoint.tls_key,
+        tls_ca: endpoint.tls_ca,
+        ignore_discovered_servers: endpoint.ignore_discovered_servers,
         agents: vec![],
-    })
+    }))
+}
+
+/// The first login variable in this process's environment.
+fn login_variable_set() -> Option<&'static str> {
+    [
+        HARNX_NATS_TOKEN_ENV,
+        HARNX_NATS_USER_ENV,
+        HARNX_NATS_PASSWORD_ENV,
+    ]
+    .into_iter()
+    .find(|name| std::env::var_os(name).is_some())
 }
 
 impl Config {
@@ -390,7 +402,8 @@ impl Config {
             .with_context(|| {
                 format!(
                     "Failed to connect to NATS cluster '{}' at '{}'",
-                    cluster_key, server.url
+                    cluster_key,
+                    redacted_url(&server.url)
                 )
             })?;
             Ok((server, client))
@@ -416,8 +429,7 @@ impl Config {
         match self.nats_routing {
             NatsRouting::FrontendLocal => true,
             NatsRouting::Default => {
-                std::env::var(HARNX_NATS_URL_ENV).is_err()
-                    && std::env::var(HARNX_NATS_TOKEN_ENV).is_err()
+                std::env::var(HARNX_NATS_URL_ENV).is_err() && login_variable_set().is_none()
             }
             NatsRouting::Cluster(_) => false,
         }
@@ -429,10 +441,12 @@ impl Config {
     }
 
     pub async fn connect_nats_server(server: &NatsServerConfig) -> Result<async_nats::Client> {
-        NatsEndpoint::from(server)
-            .connect()
-            .await
-            .with_context(|| format!("Failed to connect to NATS cluster at '{}'", server.url))
+        NatsEndpoint::from(server).connect().await.with_context(|| {
+            format!(
+                "Failed to connect to NATS cluster at '{}'",
+                redacted_url(&server.url)
+            )
+        })
     }
 
     pub async fn nats_kv_bucket(
@@ -477,6 +491,8 @@ impl From<&NatsServerConfig> for NatsEndpoint {
             name: server.name.clone(),
             url: server.url.clone(),
             token: server.token.clone(),
+            user: server.user.clone(),
+            password: server.password.clone(),
             replicas: server.replicas,
             tls: server.tls,
             tls_cert: server.tls_cert.clone(),
@@ -491,10 +507,12 @@ impl From<&NatsServerConfig> for NatsEndpoint {
 /// when the file loads, by key.
 fn env_expanded_fields_mut(
     server: &mut NatsServerConfig,
-) -> [(&'static str, Option<&mut String>); 6] {
+) -> [(&'static str, Option<&mut String>); 8] {
     [
         ("url", Some(&mut server.url)),
         ("token", server.token.as_mut()),
+        ("user", server.user.as_mut()),
+        ("password", server.password.as_mut()),
         ("user_id", server.user_id.as_mut()),
         ("tls_cert", server.tls_cert.as_mut()),
         ("tls_key", server.tls_key.as_mut()),
@@ -526,6 +544,7 @@ fn unset_env_vars(value: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::config::test_support::{env_lock, env_lock_async, EnvGuard};
+    use harnx_nats_common::connect::HARNX_NATS_TLS_ENV;
 
     /// Assert a resolved server matches the expected dynamic-local identity
     /// (reserved name, url, token) and routes through the authenticated path.
@@ -883,6 +902,44 @@ mod tests {
         );
     }
 
+    /// On a broker that names its users, a user is the whole login: a worker
+    /// must not also need a token that nothing checks.
+    #[tokio::test]
+    async fn local_cluster_env_handoff_takes_a_user_instead_of_a_token() {
+        harnx_core::require_nextest();
+        let _lock = env_lock_async().await;
+        let _url = EnvGuard::new(HARNX_NATS_URL_ENV, "nats://127.0.0.1:4555");
+        let _no_token = EnvGuard::remove(HARNX_NATS_TOKEN_ENV);
+        {
+            let _user = EnvGuard::new(HARNX_NATS_USER_ENV, "app");
+            let _password = EnvGuard::new(HARNX_NATS_PASSWORD_ENV, "hunter2");
+            let server = resolve_local_nats_server_config().await.unwrap();
+            assert_eq!(server.user.as_deref(), Some("app"));
+            assert_eq!(server.password.as_deref(), Some("hunter2"));
+            assert_eq!(server.token, None);
+        }
+
+        let error = resolve_local_nats_server_config().await.unwrap_err();
+        assert_error_mentions(
+            &format!("{error:#}"),
+            &[HARNX_NATS_TOKEN_ENV, HARNX_NATS_USER_ENV],
+        );
+
+        let in_url = "nats://app:hunter2@127.0.0.1:4555";
+        let _url = EnvGuard::new(HARNX_NATS_URL_ENV, in_url);
+        let server = resolve_local_nats_server_config().await.unwrap();
+        assert_eq!(server.url, in_url);
+
+        let _no_url = EnvGuard::remove(HARNX_NATS_URL_ENV);
+        let _user = EnvGuard::new(HARNX_NATS_USER_ENV, "app");
+        assert!(!Config::default().uses_managed_local());
+        let error = resolve_local_nats_server_config().await.unwrap_err();
+        assert_error_mentions(
+            &format!("{error:#}"),
+            &[HARNX_NATS_USER_ENV, HARNX_NATS_URL_ENV],
+        );
+    }
+
     #[tokio::test]
     async fn local_cluster_dynamic_resolution_wins_over_reserved_yaml_entry() {
         harnx_core::require_nextest();
@@ -918,6 +975,8 @@ mod tests {
     fn expand_nats_server_envs_expands_secret_fields() {
         let _lock = env_lock();
         let _token = EnvGuard::new("NATS_TOKEN", std::path::Path::new("secret-token"));
+        let _user = EnvGuard::new("NATS_USER", std::path::Path::new("app"));
+        let _password = EnvGuard::new("NATS_PASSWORD", std::path::Path::new("hunter2"));
         let _cert = EnvGuard::new("NATS_CERT", std::path::Path::new("/tmp/client-cert.pem"));
         let _key = EnvGuard::new("NATS_KEY", std::path::Path::new("/tmp/client-key.pem"));
         let _ca = EnvGuard::new("NATS_CA", std::path::Path::new("/tmp/ca.pem"));
@@ -927,6 +986,8 @@ mod tests {
             name: "local".into(),
             url: "nats://${NATS_TOKEN}@localhost:4222".into(),
             token: Some("${NATS_TOKEN}".into()),
+            user: Some("${NATS_USER}".into()),
+            password: Some("${NATS_PASSWORD}".into()),
             replicas: None,
             tls: Some(true),
             tls_cert: Some("${NATS_CERT}".into()),
@@ -939,6 +1000,8 @@ mod tests {
 
         assert_eq!(server.url, "nats://secret-token@localhost:4222");
         assert_eq!(server.token.as_deref(), Some("secret-token"));
+        assert_eq!(server.user.as_deref(), Some("app"));
+        assert_eq!(server.password.as_deref(), Some("hunter2"));
         assert_eq!(server.tls_cert.as_deref(), Some("/tmp/client-cert.pem"));
         assert_eq!(server.tls_key.as_deref(), Some("/tmp/client-key.pem"));
         assert_eq!(server.tls_ca.as_deref(), Some("/tmp/ca.pem"));
@@ -1047,6 +1110,8 @@ tls: false
             name: "mtls".into(),
             url: "tls://localhost:4222".into(),
             token: None,
+            user: None,
+            password: None,
             replicas: None,
             tls: Some(true),
             tls_cert: Some("/tmp/client-cert.pem".into()),

@@ -1093,6 +1093,8 @@ mod tests {
             name: cluster.to_string(),
             url: server_url.to_string(),
             token: None,
+            user: None,
+            password: None,
             replicas: None,
             tls: None,
             tls_cert: None,

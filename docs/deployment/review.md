@@ -132,6 +132,7 @@ it its own NATS principal (see [Identifying the harnx-review user](#identifying-
 | --- | --- | --- |
 | `HARNX_NATS_URL` | Yes | NATS server URL (`nats://`, `tls://`, `ws://`, or `wss://`). |
 | `HARNX_NATS_TOKEN` | No | Broker auth token. NATS token auth has one principal per broker, so it can't select the restricted harnx-review user; use it only where every client shares one identity. |
+| `HARNX_NATS_USER`, `HARNX_NATS_PASSWORD` | No | User name and password of the harnx-review user; provide both together. |
 | `HARNX_NATS_TLS` | No | `true` forces TLS (`tls://` and `wss://` already imply it). |
 | `HARNX_NATS_TLS_CA` | No | Path to CA certificate PEM for NATS TLS. |
 | `HARNX_NATS_TLS_CERT`, `HARNX_NATS_TLS_KEY` | No | Client cert/key PEM paths for NATS mTLS; provide both together. With `verify_and_map` on the broker, the certificate selects the harnx-review user. |
@@ -180,10 +181,11 @@ auth config.
 #### Identifying the harnx-review user
 
 The [permissions](#nats-permissions) below are attached to a named NATS user, so the broker
-has to know which user a connection belongs to. harnx-review authenticates with either a
-token (`HARNX_NATS_TOKEN`) or a TLS client certificate (`HARNX_NATS_TLS_CERT` and
-`HARNX_NATS_TLS_KEY`). It doesn't read NATS `.creds` files or a separate user/password
-setting.
+has to know which user a connection belongs to. harnx-review authenticates with a
+token (`HARNX_NATS_TOKEN`), a user and password (`HARNX_NATS_USER` and
+`HARNX_NATS_PASSWORD`) or a TLS client certificate (`HARNX_NATS_TLS_CERT` and
+`HARNX_NATS_TLS_KEY`). It doesn't read NATS `.creds` files. A user and password
+selects the harnx-review user as a certificate does, with no certificates to issue.
 
 - **Restricted user (recommended for shared deployments):** issue harnx-review its own client
   certificate and map it to a user on the broker with

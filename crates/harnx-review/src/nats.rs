@@ -4,8 +4,9 @@
 //! harnx NATS client.
 
 use harnx_nats_common::connect::{
-    NatsEndpoint, HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV, HARNX_NATS_REPLICAS_ENV,
-    HARNX_NATS_TLS_CA_ENV, HARNX_NATS_TLS_CERT_ENV, HARNX_NATS_TLS_ENV, HARNX_NATS_TLS_KEY_ENV,
+    NatsEndpoint, HARNX_NATS_IGNORE_DISCOVERED_SERVERS_ENV, HARNX_NATS_PASSWORD_ENV,
+    HARNX_NATS_REPLICAS_ENV, HARNX_NATS_TLS_CA_ENV, HARNX_NATS_TLS_CERT_ENV, HARNX_NATS_TLS_ENV,
+    HARNX_NATS_TLS_KEY_ENV, HARNX_NATS_USER_ENV,
 };
 use std::ffi::OsString;
 
@@ -13,6 +14,8 @@ use std::ffi::OsString;
 const NATS_ENV: &[&str] = &[
     "HARNX_NATS_URL",
     "HARNX_NATS_TOKEN",
+    HARNX_NATS_USER_ENV,
+    HARNX_NATS_PASSWORD_ENV,
     HARNX_NATS_TLS_ENV,
     HARNX_NATS_TLS_CERT_ENV,
     HARNX_NATS_TLS_KEY_ENV,
@@ -52,7 +55,7 @@ pub async fn connect(endpoint: &NatsEndpoint) -> anyhow::Result<async_nats::Clie
 /// is fixed text naming the variables to check, never the URL, the token or the underlying cause.
 pub fn connect_error() -> anyhow::Error {
     anyhow::anyhow!(
-        "could not connect to NATS from HARNX_NATS_URL; check HARNX_NATS_URL, HARNX_NATS_TOKEN and HARNX_NATS_TLS_* and that the server is reachable"
+        "could not connect to NATS from HARNX_NATS_URL; check HARNX_NATS_URL, HARNX_NATS_TOKEN, HARNX_NATS_USER, HARNX_NATS_PASSWORD and HARNX_NATS_TLS_* and that the server is reachable"
     )
 }
 

@@ -6,6 +6,7 @@ use harnx_core::abort::create_abort_signal;
 use harnx_core::event::{AgentEvent, AgentEventSink, NoticeEvent};
 use harnx_core::instance::ServerScope;
 use harnx_core::tool::{ToolCall, ToolError, ToolProvider};
+use harnx_nats_common::connect::NatsEndpoint;
 use harnx_runtime::config::{Config, ToolServerConfig, HARNX_NATS_TOKEN_ENV, HARNX_NATS_URL_ENV};
 use harnx_runtime::nats_tool_provider::{NatsInFlightCalls, NatsToolProvider};
 use harnx_runtime::nats_worker::{ToolServerStartConfig, ToolServerSupervisor};
@@ -320,6 +321,42 @@ async fn time_over_nats_pilot_e2e_eval_cancel_and_crash() -> Result<()> {
     assert_nats_eval_batch(&instance_id).await?;
     assert_cancel_control(&provider, &client, &instance_id).await?;
     assert_crash_failure(&provider, pid, &client, &instance_id).await
+}
+
+/// A worker's tool servers log in as the worker's own user: the broker lets
+/// `app` register a tool and refuses an anonymous connection everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_server_over_nats_logs_in_as_the_workers_user() -> Result<()> {
+    harnx_core::require_nextest();
+    let Some(server) = common::spawn_configured_nats_server(
+        "no_auth_user: anonymous\n\
+         authorization { users: [\n\
+         { user: anonymous, password: unused,\n\
+           permissions: { publish: { deny: \">\" }, subscribe: { deny: \">\" } } },\n\
+         { user: app, password: \"hunter2\" }\n\
+         ] }\n",
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let endpoint = NatsEndpoint {
+        url: server.url().to_owned(),
+        user: Some("app".into()),
+        password: Some("hunter2".into()),
+        ..Default::default()
+    };
+    let client = endpoint.connect().await?;
+    let instance_id = ServerScope::new();
+    let start = ToolServerStartConfig::for_endpoint(client.clone(), instance_id.clone(), &endpoint);
+    let servers = [time_server_config(
+        time_server_binary()?.to_string_lossy().into_owned(),
+    )];
+    let supervisor =
+        ToolServerSupervisor::start_local_with_timeout(start, &servers, Duration::from_secs(15))
+            .await?;
+    assert_pilot_registration(&supervisor, &client, &instance_id).await?;
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -464,7 +464,8 @@ The machine API is gone. A config that still has a `machines` key fails at start
 `the machine API was removed; remove machines from the auth config`.
 
 NATS settings don't go in this file. Hosted mode reads `HARNX_NATS_URL`,
-`HARNX_NATS_TOKEN`, `HARNX_NATS_TLS`, `HARNX_NATS_TLS_CA`, `HARNX_NATS_TLS_CERT`,
+`HARNX_NATS_TOKEN`, `HARNX_NATS_USER`, `HARNX_NATS_PASSWORD`, `HARNX_NATS_TLS`,
+`HARNX_NATS_TLS_CA`, `HARNX_NATS_TLS_CERT`,
 `HARNX_NATS_TLS_KEY`, `HARNX_NATS_IGNORE_DISCOVERED_SERVERS` and `HARNX_NATS_REPLICAS`
 through `harnx_nats_common::connect::NatsEndpoint::from_env()`, like local mode and the other
 harnx NATS clients. Any of the removed keys (`nats_url`, `nats_credentials_file`, `nats_tls`,

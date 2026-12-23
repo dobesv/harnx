@@ -48,6 +48,7 @@ pub(crate) use self::compaction::is_turn_prompt;
 pub use self::env_split::load_env_file;
 pub use self::event_hooks::{ResolvedEventHook, ResolvedEventHooks};
 pub use self::macros_split::macro_execute;
+pub(crate) use self::nats_split::nats_server_from_env;
 pub use self::nats_split::{
     nats_routing_from_env, resolve_local_nats_server_config, NatsRouting, NatsServerConfig,
 };

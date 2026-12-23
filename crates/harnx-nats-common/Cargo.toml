@@ -10,6 +10,7 @@ futures-util = { workspace = true }
 bytes = { workspace = true }
 async-nats = { workspace = true }
 log = { workspace = true }
+percent-encoding = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-pemfile = { workspace = true }
 serde = { workspace = true }

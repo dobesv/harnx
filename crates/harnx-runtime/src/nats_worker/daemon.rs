@@ -982,6 +982,8 @@ mod tests {
                     name: "local".to_string(),
                     url,
                     token: None,
+                    user: None,
+                    password: None,
                     replicas: Some(1),
                     tls: None,
                     tls_cert: None,

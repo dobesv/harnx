@@ -29,6 +29,8 @@ pub(crate) fn test_config(url: &str) -> GlobalConfig {
             name: CLUSTER.to_string(),
             url: url.to_string(),
             token: Some(TOKEN.to_string()),
+            user: None,
+            password: None,
             replicas: None,
             tls: Some(false),
             tls_cert: None,

@@ -5,5 +5,6 @@
 mod connect_options;
 mod lazy_connection;
 mod nats_leader_reads;
+mod nats_login;
 mod nats_websocket;
 mod registry_ttl;

@@ -59,9 +59,39 @@ tls_cert: "/etc/harnx/client-cert.pem"
 tls_key: "/etc/harnx/client-key.pem"
 tls_ca: "/etc/harnx/nats-ca.pem" # Optional: private CA for the broker; works with a client cert
 ```
-Restart `harnx-serve` after replacing the TLS files in place: serve keeps one NATS client per cluster and builds its TLS config once. A changed `url` or token takes effect at the next connect, but the old connection stays open until serve restarts.
+Restart `harnx-serve` after replacing the TLS files in place: serve keeps one NATS client per cluster and builds its TLS config once. A changed `url`, token, user or password takes effect at the next connect, but the old connection stays open until serve restarts.
 
 *Note: Environment variable expansion `${ENV_VAR}` is supported in all fields.*
+
+### Broker login
+
+A cluster config logs in with a token, or with a user and password:
+
+```yaml
+url: "nats://nats.example.com:4222"
+user: "harnx_worker"
+password: "${NATS_PASSWORD}"
+```
+
+`user` is the NATS user, which decides what the broker lets the connection do.
+It has nothing to do with `user_id`, the owner of new sessions. Set `user` and
+`password` together: one without the other is an error.
+
+Credentials in the URL work too: `nats://user:password@host` is a user and
+password, and `nats://token@host` is a token. Percent-encode characters that
+mean something in a URL, such as `@`, `/`, `:` and `%`; harnx refuses a URL it
+can't read them from. The separate settings need no encoding, so prefer them
+for generated passwords.
+
+A setting wins over the URL: `user` and `password`, as a pair, over a user and
+password in the URL, and `token` over a token in the URL. A config with both a
+token and a user sends both, and the broker checks the one it is set up for.
+
+Workers and tool servers take the same settings from `HARNX_NATS_USER`,
+`HARNX_NATS_PASSWORD`, `HARNX_NATS_TOKEN` and `HARNX_NATS_URL`, with the same
+rules. Harnx leaves the credentials out when it prints a broker's URL. The
+certificate in `tls_cert` and `tls_key` is a login as well, on a broker that
+maps certificates to users.
 
 ### Session User Identity
 
