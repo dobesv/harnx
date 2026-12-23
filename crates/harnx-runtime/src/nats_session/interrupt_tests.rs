@@ -160,7 +160,7 @@ async fn nats_session_interrupt_uses_the_storage_key_and_reports_outcome() {
         return;
     };
     let (session, log) =
-        crate::nats_session::test_support::session_with_log(&server, "agent-a", "s1").await;
+        crate::nats_session::test_support::session_with_log(&server, "agent-a", "session-1").await;
     log.append_event_async(&user("go")).await.unwrap();
     assert!(matches!(
         session.interrupt("test").await.unwrap(),
