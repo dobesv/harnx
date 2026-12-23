@@ -335,3 +335,64 @@ async fn isolated_session_config() -> Option<(
         store_dir,
     ))
 }
+
+/// Reserve on the `__local__` cluster, against a test broker that `prepare`
+/// has set up to refuse, and answer the refusal. The local cluster is the one
+/// whose failed attempts are repeated.
+async fn refused_local_reservation<Fut>(
+    replicas: &str,
+    prepare: impl FnOnce(async_nats::jetstream::Context) -> Fut,
+) -> Option<String>
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    use crate::test_environment::{env_lock_async, EnvGuard};
+
+    harnx_core::require_nextest();
+    let (url, _nats, _store_dir) = crate::nats_worker::tests::spawn_test_nats().await?;
+    prepare(async_nats::jetstream::new(
+        async_nats::connect(&url).await.unwrap(),
+    ))
+    .await;
+    let _lock = env_lock_async().await;
+    let _url = EnvGuard::new(HARNX_NATS_URL_ENV, &url);
+    let _token = EnvGuard::new(HARNX_NATS_TOKEN_ENV, "unchecked");
+    let _replicas = EnvGuard::new("HARNX_NATS_REPLICAS", replicas);
+    let config = Arc::new(crate::config::ConfigLock::new(Config {
+        model: harnx_client::Model::new("test", "test-model"),
+        ..Config::default()
+    }));
+    let error = Config::reserve_new_session_id(&config).await.unwrap_err();
+    Some(format!("{error:#}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_local_reservation_reports_a_refused_record_instead_of_timing_out() {
+    let refusal = refused_local_reservation("1", |jetstream| async move {
+        jetstream
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: crate::nats_session_metadata::SESSION_METADATA_BUCKET.to_string(),
+                history: 1,
+                max_value_size: 16,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+    let Some(refusal) = refusal else { return };
+    assert!(
+        refusal.contains("message size exceeds maximum allowed"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("Timed out"), "{refusal}");
+}
+
+/// The bucket is then missing as well, which says nothing about why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_local_reservation_reports_why_the_bucket_was_not_created() {
+    let refusal = refused_local_reservation("3", |_| async {}).await;
+    let Some(refusal) = refusal else { return };
+    assert!(refusal.contains("replicas > 1"), "{refusal}");
+    assert!(!refusal.contains("Timed out"), "{refusal}");
+}

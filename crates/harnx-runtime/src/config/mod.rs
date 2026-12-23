@@ -19,6 +19,7 @@ mod paths_split;
 mod persistence_split;
 mod rag_split;
 pub mod remote_session_ops;
+mod reservation_retry;
 mod run_limits_resolver;
 pub mod script_tools;
 mod servers_split;
