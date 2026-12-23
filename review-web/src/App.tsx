@@ -1096,9 +1096,13 @@ export function App() {
     (error: unknown, mode: 'read' | 'file' | 'mutation' = 'mutation'): FormErrorState => {
       if (isApiError(error)) {
         if (error.status === 401) {
+          // Local mode has no session to renew: GitHub rejected the server's own token, so the
+          // token card shows the server's message instead of asking for a sign-in.
           handleUnauthorized(
             error.code,
-            'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
+            config?.auth_required === false
+              ? error.message
+              : 'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
           );
         } else if (error.status === 403 && error.code === 'csrf_rejected') {
           void handleCsrfRejected();
@@ -1122,7 +1126,7 @@ export function App() {
         message: error instanceof Error ? error.message : 'Request failed.',
       };
     },
-    [handleUnauthorized, handleCsrfRejected, handleForbidden, applyRateLimitCooldown],
+    [config, handleUnauthorized, handleCsrfRejected, handleForbidden, applyRateLimitCooldown],
   );
 
   const loadComparison = useCallback(

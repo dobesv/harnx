@@ -8,7 +8,7 @@
 
 use crate::{
     fixtures::{git, request},
-    nats_auth::fixture::{body, call, protect},
+    nats_auth::fixture::{body, call, failure::Failure, protect},
     nats_reviews::fixture::{Replica, ReviewFixture},
 };
 use async_trait::async_trait;
@@ -116,6 +116,67 @@ async fn warm_file_requests_still_fail_when_user_or_backend_access_is_withdrawn(
     f.auth.state.user_revoked.store(true, Ordering::SeqCst);
     let (status, _) = file_response(&f, &f.a, &comparison, "edit.txt").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// The browser scrubs unsaved drafts on `repository_access_denied`, so a backend credential
+// GitHub keeps rejecting must not look like the user losing access.
+#[tokio::test]
+async fn a_backend_credential_rejected_twice_asks_for_sign_in_instead_of_denying_access() {
+    let f = ReviewFixture::new().await;
+    let (comparison, saved, _) = f.saved_comment("protected saved comment").await;
+    let state = &f.auth.state;
+    for path in [
+        "/repositories/",
+        "/repos/owner/repo",
+        "/commits/",
+        "/graphql",
+    ] {
+        *state.failure.current.lock().unwrap() = Some(Failure {
+            path,
+            status: StatusCode::UNAUTHORIZED,
+            ..Failure::forbidden(true, &[], "Bad credentials")
+        });
+        state.failure.calls.store(0, Ordering::SeqCst);
+        let response = f
+            .request(&f.a, Method::GET, &f.path(), f.alice.read(), None)
+            .await;
+        let status = response.status();
+        let error: Value = response.json().await.unwrap();
+        assert_error(
+            status,
+            &error,
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        );
+        assert!(!error.to_string().contains("Bad credentials"));
+        assert_eq!(
+            state.failure.calls.load(Ordering::SeqCst),
+            2,
+            "{path}: one retry"
+        );
+    }
+    let (status, error) = file_response(&f, &f.a, &comparison, "edit.txt").await;
+    assert_error(
+        status,
+        &error,
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    );
+
+    // The user's own token was never rejected: their session survives and works again as soon
+    // as the backend credential does.
+    *state.failure.current.lock().unwrap() = None;
+    assert_eq!(f.read(&f.a, &f.alice).await, saved);
+
+    // A 403 for the same backend credential is still a confirmed denial.
+    state.service_denied.store(true, Ordering::SeqCst);
+    let (status, error) = file_response(&f, &f.a, &comparison, "edit.txt").await;
+    assert_error(
+        status,
+        &error,
+        StatusCode::FORBIDDEN,
+        "repository_access_denied",
+    );
 }
 
 #[tokio::test]

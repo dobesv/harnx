@@ -32,7 +32,8 @@ impl Github {
     /// Run `operation` with a credential for `repo`. A supplied credential (for example
     /// `Credential::supplied`) is used once and never falls back to the backend. A backend
     /// 401 evicts that installation's token and retries the entire operation once, so a
-    /// multi-request operation can't span credentials; a second 401 is `Error::Forbidden`.
+    /// multi-request operation can't span credentials; a second 401 is returned as is,
+    /// because a rejected credential says nothing about access to the repository.
     /// A plain 404 with a cached repository → installation binding re-resolves the
     /// installation and retries once. On success, an installation looked up by id for a
     /// verified repository is bound (`confirm_credential`).
@@ -59,10 +60,7 @@ impl Github {
                     return result;
                 }
             };
-            if error.is_unauthorized() {
-                if refreshed {
-                    return Err(Error::Forbidden.into());
-                }
+            if error.is_unauthorized() && !refreshed {
                 refreshed = true;
                 self.evict_token(&credential).await;
             } else if let Some(installation) = credential

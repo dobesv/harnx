@@ -111,14 +111,17 @@ async fn a_confirmed_binding_skips_lookup_and_mint_and_401_still_evicts_and_retr
     assert_eq!(mock.count(LOOKUP) + mock.count(BY_ID), 1, "binding kept");
     assert_eq!(mock.count(&mint_path(7)), 2);
 
-    // A second 401 after the refresh is a denial, not another retry.
+    // A second 401 after the refresh ends the retries and is still a credential failure.
+    attempts.store(0, Ordering::SeqCst);
     let error = github
-        .with_credential(None, RepoContext::ById(ID), |_| async {
-            Err::<(), _>(Error::Unauthorized)
+        .with_credential(None, RepoContext::ById(ID), |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(Error::Unauthorized) }
         })
         .await
         .unwrap_err();
-    assert_eq!(error, Error::Forbidden);
+    assert_eq!(error, Error::Unauthorized);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

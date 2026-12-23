@@ -696,6 +696,119 @@ describe('App CSRF rejection recovery and draft privacy', () => {
     expect(screen.queryByDisplayValue('Direct denial draft')).not.toBeInTheDocument();
   });
 
+  it.each([
+    { mode: 'hosted', authRequired: true },
+    { mode: 'local', authRequired: false },
+  ])(
+    'keeps drafts when GitHub rejects the $mode backend credential and scrubs them on confirmed denial',
+    async ({ authRequired }) => {
+      let failure: { status: number; error: string; message: string } | null = null;
+      const saveAttempts: string[] = [];
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = (init?.method ?? 'GET').toUpperCase();
+
+          if (url.endsWith('/review/api/config')) {
+            return jsonResponse({
+              public_base: 'http://localhost/review/',
+              api_base: 'http://localhost/review/api/',
+              auth_required: authRequired,
+            });
+          }
+          // The browser session stays valid throughout: only the backend credential fails.
+          if (url.endsWith('/review/api/auth/session')) {
+            return jsonResponse({
+              actor: { github_user_id: 7, login: 'alice' },
+              csrf_token: 'csrf-123',
+              expires_at: '2026-12-18T00:00:00Z',
+            });
+          }
+          if (url.includes('/review/api/compare')) {
+            return jsonResponse(makeComparison(makeReview(1)));
+          }
+          if (url.endsWith('/review/api/file') && method === 'POST') {
+            return jsonResponse({
+              file: makeFile(),
+              old_content: 'line 1\n',
+              new_content: 'line 2\n',
+              patch: '@@ -1 +1 @@\n-line 1\n+line 2\n',
+              placeholder: null,
+            } satisfies FileContent);
+          }
+          if (url.includes('/viewed') && method === 'GET') {
+            return jsonResponse({
+              revision: 1,
+              viewed: { generation, github_user_id: 7, files: {} },
+            } satisfies ViewedVersion);
+          }
+          if (url.includes('/comments') && method === 'POST' && failure) {
+            saveAttempts.push((JSON.parse(String(init?.body)) as { body: string }).body);
+            const { status, error, message } = failure;
+            return jsonResponse({ error, message }, status);
+          }
+          return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+        }),
+      );
+
+      const user = userEvent.setup();
+      render(<App />);
+
+      await user.click(await screen.findByRole('button', { name: /Comment on file/i }));
+      await user.type(screen.getByLabelText(/File comment on edit\.txt/i), 'Unsaved work');
+
+      failure = {
+        status: 401,
+        error: 'authentication_required',
+        message: 'GitHub authorization expired or revoked',
+      };
+      await user.click(screen.getByRole('button', { name: /Save comment/i }));
+
+      if (authRequired) {
+        expect(
+          await screen.findByRole('heading', { name: /GitHub sign-in required/i }),
+        ).toBeInTheDocument();
+        // Signing in opens a new tab, so this page and its drafts stay alive.
+        for (const link of screen.getAllByRole('link', { name: /Sign in with GitHub/i })) {
+          expect(link).toHaveAttribute('target', '_blank');
+        }
+      } else {
+        expect(
+          await screen.findByRole('heading', { name: /GitHub token check failed/i }),
+        ).toBeInTheDocument();
+        expect(screen.getByText(/GitHub authorization expired or revoked/)).toBeInTheDocument();
+        expect(screen.queryByText(/Sign in again/i)).not.toBeInTheDocument();
+      }
+      expect(screen.queryByRole('heading', { name: /Access denied/i })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(/File comment on edit\.txt/i)).not.toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole('button', { name: authRequired ? /Resume session/i : /^Retry$/ }),
+      );
+      expect(await screen.findByLabelText(/File comment on edit\.txt/i)).toHaveValue(
+        'Unsaved work',
+      );
+
+      failure = {
+        status: 403,
+        error: 'repository_access_denied',
+        message: 'repository Contents read access required',
+      };
+      await user.click(screen.getByRole('button', { name: /Save comment/i }));
+      expect(await screen.findByRole('heading', { name: /Access denied/i })).toBeInTheDocument();
+      expect(saveAttempts).toEqual(['Unsaved work', 'Unsaved work']);
+
+      // Access is restored later: the scrubbed draft must not come back.
+      await user.click(screen.getByRole('button', { name: /^Retry$/ }));
+      expect(
+        await screen.findByRole('button', { name: /Comment on file/i }),
+      ).toBeInTheDocument();
+      expect(screen.queryByDisplayValue('Unsaved work')).not.toBeInTheDocument();
+    },
+  );
+
   it('fences concurrent 403 csrf_rejected file loads to a single session refresh and reloads with new CSRF token', async () => {
     let activeCsrf = 'csrf-old-123';
     let sessionChecks = 0;
