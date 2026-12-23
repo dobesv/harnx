@@ -284,6 +284,10 @@ textarea {
   border-radius: 0 5px 5px 0;
 }
 
+.rv-seg-btn:only-child {
+  border-radius: 5px;
+}
+
 .rv-seg-btn.is-active {
   background: var(--rv-accent-bg);
   color: var(--rv-accent);
@@ -952,6 +956,50 @@ a.rv-file-item {
 .rv-pierre-host {
   width: 100%;
   overflow-x: auto;
+}
+
+/* Scrolls the diff above it. Sticking to the bottom of the viewport keeps it in reach while any
+   part of a tall file is on screen; see DiffScroller. */
+.rv-diff-scrollbar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  height: 17px;
+  overflow-x: scroll;
+  overflow-y: hidden;
+  background: var(--rv-surface-muted);
+  border-top: 1px solid var(--rv-border);
+}
+
+.rv-diff-scrollbar:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--rv-accent);
+}
+
+.rv-diff-scrollbar-range {
+  height: 1px;
+}
+
+/* Styling the bar also keeps it shown where the system hides scroll bars until used. */
+.rv-diff-scrollbar::-webkit-scrollbar {
+  height: 15px;
+}
+
+.rv-diff-scrollbar::-webkit-scrollbar-thumb {
+  min-width: 48px;
+  border: 3px solid transparent;
+  border-radius: 8px;
+  background: var(--rv-text-muted) content-box;
+}
+
+.rv-diff-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: var(--rv-text);
+}
+
+/* Only where the rules above don't apply: `scrollbar-color` would replace them. */
+@supports not selector(::-webkit-scrollbar) {
+  .rv-diff-scrollbar {
+    scrollbar-color: var(--rv-text-muted) var(--rv-surface-muted);
+  }
 }
 
 .rv-inline-annotation {
