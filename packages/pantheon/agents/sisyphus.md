@@ -166,12 +166,18 @@ variables:
 - name: pr_watch
   description: Watching the delivered branch and its pull request with the github_pr tools
   path: shared/pr-watch.md
+- name: pull_request_sequence
+  description: Delivering a plan's pull requests one at a time, each after the previous one merges
+  path: shared/pull-request-sequence.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
 - name: sisyphus_core
   description: Core identity and instructions for Sisyphus
   path: shared/sisyphus.md
+- name: small_pull_requests
+  description: How to divide work into small pull requests that merge one at a time
+  path: shared/small-pull-requests.md
 - name: gh_pr_lookup
   description: Pull request lookups through the gh CLI
   path: shared/gh-pr-lookup.md
@@ -193,6 +199,8 @@ variables:
 ---
 
 {{sisyphus_core}}
+
+{{small_pull_requests}}
 
 {{async_delegation}}
 
@@ -221,6 +229,8 @@ variables:
 {% endif %}
 
 {{pr_watch}}
+
+{{pull_request_sequence}}
 
 {{natural_writing}}
 

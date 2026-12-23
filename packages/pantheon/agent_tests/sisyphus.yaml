@@ -38,6 +38,7 @@ cases:
         - github_pr_list_pull_request_watches
         - plans_add_plan
       tools_exclude: [bash_publish_plan, reviews_link]
+      prompt_contains: ["## Small Pull Requests", "## One Pull Request at a Time"]
       prompt_excludes: ["`reviews_link`", "`github_pr_list_pull_request_artifacts`"]
   - name: select permitted tools from the full GitHub PR server
     tool_inventory: fixtures/github-pr.yaml

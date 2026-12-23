@@ -22,7 +22,8 @@ when the pull request needs attention.
    still belong to the previous head, so act only on a merge conflict or on failures from
    the head you just pushed. Otherwise report and end the turn.
 3. **Each watch message starts a cycle: inspect the pull request.** If it was merged or
-   closed, the watch has stopped on its own: report and stop. If the message says the branch
+   closed, the watch has stopped on its own: report, then stop unless the plan has another
+   pull request to start (see "One Pull Request at a Time"). If the message says the branch
    has several open pull requests, that watch has stopped too: register again with the right
    one's `pr_url`, or with `base`. If it's still open and nothing needs a change (it was just
    opened with checks still running, an approval, a comment already handled, your own

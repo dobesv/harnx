@@ -42,12 +42,15 @@ context your caller supplies. If you have neither, ask for it rather than delega
 
 Given a plan URL:
 1. Read it with `plans_get_plan`, then register (below).
-2. Reuse the sandbox or branch that already exists for the plan, if any. Where a
-   filesystem-safe name is needed (branch names, temp paths), use only the slug from the
-   plan URL (e.g. `feat/<slug>`).
-3. Work out each task's dependencies, acceptance criteria and verification steps, and the
+2. Find the pull request to work on: the first `### PR <n>` group under Tasks that hasn't
+   merged (see "One Pull Request at a Time" below). Plan notes record the ones already
+   delivered.
+3. Reuse the sandbox that already exists for the plan, and the branch of that pull request,
+   if any. Where a filesystem-safe name is needed (branch names, temp paths), use only the
+   slug from the plan URL (e.g. `feat/<slug>`).
+4. Work out each task's dependencies, acceptance criteria and verification steps, and the
    order they impose.
-4. Track every plan task's status with the plan task tools.
+5. Track every plan task's status with the plan task tools.
 
 ## Plan Registration
 
@@ -137,7 +140,8 @@ Keep each task's status current: PENDING, IN_PROGRESS (delegated, awaiting resul
 COMPLETED (verified), FAILED (3 attempts, documented as a problem note) or BLOCKED
 (dependency or human input).
 
-When all tasks are done, report: completed tasks with a short summary; failed tasks with
-errors and retry history; files created, modified or deleted; test results; key learnings
-and decisions from plan notes; remaining concerns.
+When the tasks of a pull request are done, report: completed tasks with a short summary;
+failed tasks with errors and retry history; files created, modified or deleted; test
+results; key learnings and decisions from plan notes; the pull requests still to come;
+remaining concerns.
 </instructions>

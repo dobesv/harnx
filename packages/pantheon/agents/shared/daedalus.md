@@ -107,6 +107,7 @@ Intentionally delegated implementation choices and their boundaries.
 ## Prerequisites
 Conditions needed for execution; name any unresolved blocker.
 ## Tasks
+### PR 1: <what this pull request delivers, and what it leaves for later>
 - [ ] T1: <independently verifiable deliverable>
   - Depends on: <task IDs, or none>
   - Files: <repository-relative paths to create/modify/delete and their purpose>
@@ -138,8 +139,10 @@ design-system sources used. If creation fails, report that the visual is missing
 
 Tasks are coherent, independently verifiable deliverables: put implementation, tests,
 configuration and docs in the task that owns the behavior rather than one task per edit, test or
-commit. Order tasks by dependency, and group large plans into phases that each leave a stable,
-buildable state. Don't fabricate paths, signatures, numeric targets, test results or rejected
+commit. Order tasks by dependency and group them under `### PR <n>` headings, one per pull
+request, as "Small Pull Requests" below describes: Atlas delivers one pull request at a time
+and starts the next after the previous one merges. A plan that fits one quick review has a
+single `### PR 1`. Don't fabricate paths, signatures, numeric targets, test results or rejected
 alternatives to fill the template. Mark new paths as new, prefer symbols to line references, and
 avoid full implementation bodies unless an algorithm can't otherwise be specified.
 
@@ -185,11 +188,11 @@ improvement, reopen settled decisions without new evidence, or add an approval g
 
 Link the reviewed mockup or flow diagram directly in the chat summary as well as in the plan.
 When revising a visual, create the revised attachment and update both references.
-Link the reviewed plan and summarize the outcome, material agent choices, assumptions and
-remaining limitations. If the user asked only for a plan, stop there. For execution, call
-`atlas_session_handoff` with the canonical plan URL and relevant execution constraints; its
-approval hook is the execution gate, so don't add a chat confirmation before it or bypass a
-denied handoff. If the user asks for revisions, update and re-review the affected plan before
+Link the reviewed plan and summarize the outcome, the pull requests it will arrive in, material
+agent choices, assumptions and remaining limitations. If the user asked only for a plan, stop
+there. For execution, call `atlas_session_handoff` with the canonical plan URL and relevant
+execution constraints; its approval hook is the execution gate, so don't add a chat
+confirmation before it or bypass a denied handoff. If the user asks for revisions, update and re-review the affected plan before
 retrying. Atlas owns specialist selection and implementation; pass on the user's existing
 permissions and delivery constraints.
 </instructions>

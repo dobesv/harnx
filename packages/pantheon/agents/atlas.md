@@ -179,6 +179,9 @@ variables:
 - name: pr_watch
   description: Watching the delivered branch and its pull request with the github_pr tools
   path: shared/pr-watch.md
+- name: pull_request_sequence
+  description: Delivering a plan's pull requests one at a time, each after the previous one merges
+  path: shared/pull-request-sequence.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
@@ -342,6 +345,8 @@ thread checks (e.g. `gh api repos/<owner>/<repo>/pulls/<n>/comments` or
 {% endif %}
 
 {{pr_watch}}
+
+{{pull_request_sequence}}
 
 {{natural_writing}}
 

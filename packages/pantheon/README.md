@@ -32,6 +32,12 @@ Once you confirm the spec or waive review, you can choose either path.
   reviewed plan. If you also ask for execution, Daedalus requests approval to hand it to **Atlas**.
 - Ask **Sisyphus** to plan and implement the feature directly.
 
+Daedalus and Sisyphus plan work that is larger than one quick review as a sequence of small
+pull requests, each able to merge by itself. Atlas and Sisyphus deliver one at a time: they
+push a branch, give you the link and stop. When that pull request merges, the branch watch
+wakes the session and it starts the next one from the updated default branch. Ask for a
+single pull request, or for stacked branches, when you want those.
+
 To iterate from a checkout, run these commands from the repository root with the
 workspace binaries on `PATH` and a configured model provider. Harnx starts its
 local worker and broker when no remote NATS server is selected.
