@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// NEEDLE with `before` and `after` quotes around it.
+fn quoted_needle(before: usize, after: usize) -> String {
+    format!("{}NEEDLE{}", "\"".repeat(before), "\"".repeat(after))
+}
+
 #[test]
 fn a_pattern_that_backtracks_without_bound_fails_on_its_line() {
     // The lookahead puts the loop on the backtracking engine, which tries
@@ -62,7 +67,7 @@ fn a_pattern_compiling_past_the_size_limit_is_rejected() {
 fn a_match_too_wide_for_the_budget_is_narrowed_to_fit() {
     // Quotes double when the text block escapes them (and again in the
     // script copy), so the default 500-character window can't fit 1 KiB.
-    let line = format!("{}NEEDLE{}", "\"".repeat(1_000), "\"".repeat(1_000));
+    let line = quoted_needle(1_000, 1_000);
     let entries = session(&format!("before\n{line}\nafter"));
     for run in [PLAIN, SCRIPT] {
         let response = run
@@ -83,6 +88,61 @@ fn a_match_too_wide_for_the_budget_is_narrowed_to_fit() {
             assert_eq!(page["rows"][0]["kind"], "match");
         }
     }
+}
+
+/// Raise the budget one byte at a time over a match with `before` and `after`
+/// quotes around it, whose row is `marker_free` on one side from `width`
+/// characters on. That row is smaller than slightly narrower ones, so it must
+/// be used as soon as it fits; and a larger budget never shows less.
+fn assert_marker_free_width_is_used(
+    (before, after): (usize, usize),
+    marker_free: fn(&str) -> bool,
+    width: usize,
+) {
+    let entries = session(&quoted_needle(before, after));
+    for run in [PLAIN, SCRIPT] {
+        let mut quotes_before = 0;
+        let mut check = |budget: usize| {
+            let response = run
+                .call(
+                    &entries,
+                    json!({"call_id": "c1", "view": "body", "grep": "NEEDLE", "max_output_bytes": budget}),
+                )
+                .unwrap();
+            let shown = rows(&response);
+            let quotes = shown.matches('"').count();
+            assert!(
+                quotes >= quotes_before,
+                "budget {budget} shows {quotes} quotes, a smaller one showed {quotes_before}"
+            );
+            quotes_before = quotes;
+            (shown, output_len(&response))
+        };
+        assert!(!marker_free(&check(1_024).0));
+        let (budget, (shown, size)) = (1_025..8_192)
+            .map(|budget| (budget, check(budget)))
+            .find(|(_, (shown, _))| marker_free(shown))
+            .expect("a row that reaches the end of the line");
+        assert_eq!(size, budget, "{shown}");
+        assert_eq!(shown.matches('"').count(), width - "NEEDLE".len());
+        for budget in budget + 1..budget + 64 {
+            assert!(marker_free(&check(budget).0), "budget {budget}");
+        }
+    }
+}
+
+#[test]
+fn a_narrowed_match_takes_the_width_that_reaches_the_lines_start() {
+    // A quarter of the window leads up to the match: 110 of 440.
+    let marker_free = |shown: &str| !shown.starts_with("1: [...");
+    assert_marker_free_width_is_used((110, 1_000), marker_free, 440);
+}
+
+#[test]
+fn a_narrowed_match_takes_the_width_that_reaches_the_lines_end() {
+    // 109 characters lead up to the match, and 330 are left from it on.
+    let marker_free = |shown: &str| !shown.ends_with(" chars]");
+    assert_marker_free_width_is_used((1_000, 324), marker_free, 439);
 }
 
 #[test]
@@ -358,7 +418,7 @@ fn leading_context_is_dropped_to_keep_the_match_and_what_follows() {
 fn a_narrowed_match_without_its_leading_context_is_flagged() {
     // As in the narrowing test, but the line before the match is context:
     // only the narrowed match row fits, so that context is left out.
-    let line = format!("{}NEEDLE{}", "\"".repeat(1_000), "\"".repeat(1_000));
+    let line = quoted_needle(1_000, 1_000);
     let entries = session(&format!("before\n{line}"));
     for run in [PLAIN, SCRIPT] {
         let response = run
