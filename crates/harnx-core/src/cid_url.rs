@@ -52,10 +52,14 @@ impl SessionRef {
     /// Create a new SessionRef.
     pub fn new(agent: Option<String>, session_id: String) -> Result<Self> {
         validate_session_id(session_id.as_bytes())?;
-        if let Some(ref a) = agent {
-            validate_agent_name(a.as_bytes())?;
-        }
+        Self::validate_agent(agent.as_deref())?;
         Ok(Self { agent, session_id })
+    }
+
+    /// Check an agent name the way [`Self::new`] does, for callers that have
+    /// no session ID yet. `None` is a temp/inline session and always valid.
+    pub fn validate_agent(agent: Option<&str>) -> Result<()> {
+        agent.map_or(Ok(()), |name| validate_agent_name(name.as_bytes()))
     }
 
     /// Get the storage key (64-char hex) for this session.

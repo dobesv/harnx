@@ -111,7 +111,7 @@ async fn approval_committed_after_snapshot_suppresses_repair_on_refresh() -> Res
     f.dispatch().await?;
     let budget = Budget::new(WaitLimit::Seconds(120), BudgetStops::default());
     let handle = PromptHandle {
-        session_id: "child".into(),
+        session_id: "child-1".into(),
         prompt_id: "original-prompt".into(),
     };
     let scope = match Scope::resolve(&f.toolset, &handle, &f.wait_context(), &budget).await {

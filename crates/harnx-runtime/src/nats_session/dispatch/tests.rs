@@ -366,7 +366,7 @@ async fn approval_visibility_is_not_an_activation_or_terminal_transition() -> Re
 #[tokio::test]
 async fn mismatched_parent_and_prompt_binding_fail_closed() -> Result<()> {
     let f = Fixture::new().await?;
-    let session = f.session("scope", "original").await?;
+    let session = f.session("scope-1", "original").await?;
     let prompt = session.append_dispatch_content(text("original")).await?;
     let wrong_parent = session
         .clone()
@@ -497,13 +497,13 @@ async fn assert_unchanged_joined_limits(
 #[tokio::test]
 async fn busy_send_joins_active_invocation_once_with_unchanged_limits() -> Result<()> {
     let f = Fixture::new().await?;
-    let session = f.session("join", "original").await?;
+    let session = f.session("join-1", "original").await?;
     let original = session
         .append_dispatch_content(text("original work"))
         .await?;
     let frozen = f.freeze_limits(&session, &original).await?;
     let parent = foreign_parent().await?;
-    let joiner = joining_caller(&f, "join", "join-call", &parent).await?;
+    let joiner = joining_caller(&f, "join-1", "join-call", &parent).await?;
     let joined = joiner
         .append_dispatch_content(text("joined steering"))
         .await?;
