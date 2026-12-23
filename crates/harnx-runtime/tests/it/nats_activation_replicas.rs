@@ -5,8 +5,11 @@ use async_nats::jetstream::{self, consumer::pull, stream};
 use common::spawn_nats_server;
 use futures_util::StreamExt;
 use harnx_core::require_nextest;
-use harnx_runtime::nats_worker::{publish_session_activate, SessionActivate};
+use harnx_runtime::nats_worker::{
+    publish_session_activate, run_worker_daemon, SessionActivate, WorkerDaemonConfig,
+};
 use std::time::Duration;
+use tokio_util::task::AbortOnDropHandle;
 
 fn stream_name(cluster: &str) -> String {
     format!("WORK_NOTIFY_{cluster}")
@@ -268,5 +271,47 @@ async fn activation_stream_replicas_are_raised_and_never_lowered() -> Result<()>
         "a lower count must not lower the stream"
     );
     assert_eq!(info.state.messages, 2, "both activations are queued");
+    Ok(())
+}
+
+/// Workers may be the first to run with a new count, before anything publishes
+/// an activation, so a starting worker has to raise the stream itself. It must
+/// then get its consumer, which the server refuses to create right after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starting_worker_raises_the_activation_stream_to_its_configured_replicas() -> Result<()> {
+    require_nextest();
+    let Some(servers) = harnx_test_bins::spawn_nats_cluster().await? else {
+        return Ok(());
+    };
+    let jetstream = jetstream::new(async_nats::connect(servers[0].url()).await?);
+    let cluster = "local";
+    let before = create_single_replica_stream(&jetstream, cluster).await?;
+
+    let config = crate::worker::local_nats_runtime_config(servers[0].url());
+    config.write().nats_servers[0].replicas = Some(servers.len());
+    let readiness = harnx_healthz::Readiness::default();
+    let mut worker = AbortOnDropHandle::new(tokio::spawn(run_worker_daemon(
+        config,
+        WorkerDaemonConfig::managing(cluster, "raising-worker"),
+        None,
+        Some(readiness.clone()),
+    )));
+    tokio::select! {
+        ready = crate::worker::wait_until(crate::worker::CI_SAFE_TIMEOUT, move || {
+            readiness.is_ready()
+        }) => ready.context("the worker never became ready")?,
+        stopped = &mut worker => anyhow::bail!("worker stopped: {stopped:?}"),
+    }
+
+    let info = live_stream_info(&jetstream, cluster).await?;
+    assert_eq!(
+        info.config,
+        stream::Config {
+            num_replicas: servers.len(),
+            ..before
+        },
+        "a ready worker must have raised the replica count and nothing else"
+    );
+    assert_eq!(info.state.consumer_count, 1, "the worker has its consumer");
     Ok(())
 }
