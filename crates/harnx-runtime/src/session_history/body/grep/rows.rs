@@ -203,6 +203,20 @@ pub(super) fn clip(line: &str, row: GrepRow, width: usize) -> String {
     clipped
 }
 
+/// The widths at which a match row's window, as [`clip`] cuts it, reaches
+/// the line's start, its end, and both. The row loses an elision marker
+/// there, so it can be smaller than a slightly narrower one; between these
+/// widths it only grows.
+pub(super) fn marker_free_widths(line: &str, row: GrepRow) -> [usize; 3] {
+    let length = line.chars().count();
+    let to_start = row.match_start * MATCH_LEAD_DIVISOR;
+    // The smallest width whose part from the match on (all but the lead)
+    // covers the rest of the line.
+    let rest = length - row.match_start;
+    let to_end = rest.saturating_sub(1) * MATCH_LEAD_DIVISOR / (MATCH_LEAD_DIVISOR - 1) + 1;
+    [to_start, to_end, length]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +282,32 @@ mod tests {
         assert!(error.starts_with("grep stopped at body line 2:"), "{error}");
         let (rows, matches) = search_timed("a\nb\nc", 1, 6).unwrap();
         assert_eq!((rows.len(), matches), (3, 1));
+    }
+
+    /// Between the reported widths a wider row is never smaller, for matches
+    /// at every position of lines short and long enough to need markers with
+    /// one, two and three digits.
+    #[test]
+    fn a_match_row_shrinks_only_at_its_marker_free_widths() {
+        for length in [1, 2, 7, 40, 130] {
+            let line = "x".repeat(length);
+            for match_start in 0..=length {
+                let row = GrepRow {
+                    n: 1,
+                    kind: LineKind::Match,
+                    block: 0,
+                    match_start,
+                };
+                let steps = marker_free_widths(&line, row);
+                for width in 2..=length + 1 {
+                    let (narrower, wider) = (clip(&line, row, width - 1), clip(&line, row, width));
+                    assert!(
+                        wider.len() >= narrower.len() || steps.contains(&width),
+                        "{length} characters, match at {match_start}: width {width} shrinks \
+                         {narrower:?} to {wider:?}, not among {steps:?}"
+                    );
+                }
+            }
+        }
     }
 }
