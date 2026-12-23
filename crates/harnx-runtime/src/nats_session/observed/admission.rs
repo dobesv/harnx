@@ -1,5 +1,6 @@
 use super::ObservedPrompt;
 use crate::nats_session::{requested_seq_status_metadata, NatsSession, RequestedSeqStatus};
+use crate::nats_session_log::ObserverIdentityLost;
 use crate::observer_replay::{advanced, log_advance_fallback, EntryKind, ReplayPlan};
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -110,6 +111,7 @@ impl NatsSession {
             .metadata_store
             .get(&self.storage_key)
             .await?
+            .ok_or(ObserverIdentityLost::SessionMissing)
             .context("session metadata missing")?
             .metadata;
         let mut observer = crate::nats_event_sink::SessionObserver::attach(
@@ -123,10 +125,7 @@ impl NatsSession {
             expected.validate().await?;
             let old = expected.identity();
             let new = observer.cut().identity();
-            anyhow::ensure!(
-                old.admits(new),
-                "Observer incarnation changed during admission"
-            );
+            anyhow::ensure!(old.admits(new), ObserverIdentityLost::SessionChanged);
         }
         let mut admitting = self.clone();
         admitting.observer_admission =

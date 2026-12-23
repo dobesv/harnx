@@ -69,6 +69,13 @@ async fn attach_for_run_resubscribes_before_releasing_first_subscription() {
         let Some(SessionCommand::Subscribe { reply }) = rx.recv().await else {
             panic!("the refreshed subscription must come before releasing the first");
         };
+        // Releasing the first subscription only queues a task. Let it run, so
+        // a release that came before this subscribe reaches the mailbox.
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the first subscription must stay held until the second exists"
+        );
         let _ = reply.send(refreshed_subscription());
         let Some(SessionCommand::Unsubscribe) = rx.recv().await else {
             panic!("the first subscription must be released after the handoff");
@@ -102,6 +109,52 @@ async fn attach_for_run_resubscribes_before_releasing_first_subscription() {
         .await
         .expect("dropping the returned guard releases the refreshed subscription");
     assert!(matches!(released, Some(SessionCommand::Unsubscribe)));
+}
+
+/// Run a resume against a live actor that answers its decision with `answer`
+/// and keeps its mailbox open.
+async fn resume_with_decision_answer(
+    session: &str,
+    answer: impl FnOnce(tokio::sync::oneshot::Sender<Result<bool, String>>) + Send + 'static,
+) -> AgUiError {
+    let sandbox = TestConfigSandbox::new();
+    sandbox.write_agent("plain", "You are plain.");
+    let key = SessionKey::local("plain", session);
+    let (handle, mut rx) = fake_handle(1);
+    let (config, registry) = registry_with(&key, handle);
+    let actor = tokio::spawn(async move {
+        let Some(SessionCommand::Subscribe { reply }) = rx.recv().await else {
+            panic!("resume must attach before routing decisions");
+        };
+        let _ = reply.send(subscription(None));
+        let Some(SessionCommand::HitlApprovalDecision { reply, .. }) = rx.recv().await else {
+            panic!("resume must route the decision to the attached actor");
+        };
+        answer(reply);
+        rx
+    });
+    let outcome = run_body(&config, &registry, session, &resume_body("tool-1")).await;
+    drop(actor.await.unwrap());
+    outcome.expect_err("an undelivered decision must fail the run")
+}
+
+/// The task routing a decision can die without the actor stopping. No answer
+/// is the same retryable 503 whether or not the mailbox is still open.
+#[tokio::test]
+async fn ag_ui_resume_reports_unavailable_when_live_actor_drops_decision_reply() {
+    let error = resume_with_decision_answer("ag-ui-resume-dropped", drop).await;
+    assert_eq!(error, actor_calls::actor_unavailable());
+    assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// A live actor that answers with a failure did reply; that stays a 500.
+#[tokio::test]
+async fn ag_ui_resume_reports_internal_error_when_live_actor_fails_decision() {
+    let error = resume_with_decision_answer("ag-ui-resume-failed", |reply| {
+        let _ = reply.send(Err("decision failed".into()));
+    })
+    .await;
+    assert_eq!(error, AgUiError::Internal("decision failed".into()));
 }
 
 /// An actor that retires between taking the decision and the resubscribe is

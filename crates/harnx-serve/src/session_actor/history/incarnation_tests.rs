@@ -86,6 +86,11 @@ async fn fixture_with(layout: Option<SessionLogLayout>) -> Fixture {
     }
 }
 
+/// The bucket key holding a session's metadata record.
+fn record_key(key: &SessionKey) -> String {
+    format!("sessions/{}/meta", key.storage_key())
+}
+
 fn assert_retired(f: &Fixture) {
     assert!(f.actor.identity_lost);
     assert!(f.actor.observer.is_none());
@@ -183,10 +188,7 @@ async fn nats_transient_read_failure_preserves_cached_state_and_actor() {
     // error text saying "Not Found" must not trigger identity classification.
     f.store
         .kv_store()
-        .put(
-            format!("sessions/{}/meta", f.actor.key.storage_key()),
-            "Not Found".into(),
-        )
+        .put(record_key(&f.actor.key), "Not Found".into())
         .await
         .unwrap();
     f.actor.refresh_history_snapshot().await;
@@ -227,10 +229,7 @@ async fn nats_subscribe_on_recreated_identity_rejects_stale_attachment() {
 async fn make_identity_unconfirmable(f: &Fixture) {
     f.store
         .kv_store()
-        .put(
-            format!("sessions/{}/meta", f.actor.key.storage_key()),
-            "Not Found".into(),
-        )
+        .put(record_key(&f.actor.key), "Not Found".into())
         .await
         .unwrap();
 }
@@ -340,6 +339,66 @@ async fn nats_session_get_route_answers_only_the_authorized_incarnation() {
     assert_eq!(status, http::StatusCode::OK, "{body}");
     let (status, body) = route_get(&f.config, &registry, key, Some(other)).await;
     assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+/// Warnings logged by this test's process.
+struct Warnings(std::sync::Mutex<Vec<String>>);
+static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+
+impl log::Log for Warnings {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// A guarded attach whose first load fails can't confirm the incarnation, so
+/// the client gets the 503 for that. The cause is in the server's log, and
+/// the same actor attaches once the read works again.
+#[tokio::test]
+async fn nats_failed_first_load_of_guarded_attach_is_logged_and_retryable() {
+    let f = fixture().await;
+    log::set_logger(&WARNINGS).expect("nextest isolates logger per test");
+    log::set_max_level(log::LevelFilter::Warn);
+    let key = f.actor.key.clone();
+    let record_key = record_key(&key);
+    let record = f.store.kv_store().get(&record_key).await.unwrap().unwrap();
+    let authorized = f.actor.attached_incarnation();
+    let registry = SessionRegistry::new(f.config.clone());
+    let attach = || crate::ag_ui::actor_calls::subscribe_current(&registry, &key, authorized);
+
+    make_identity_unconfirmable(&f).await;
+    let Err(error) = attach().await else {
+        panic!("an unconfirmed incarnation must not attach");
+    };
+    assert_eq!(
+        error,
+        crate::ag_ui::AgUiError::Unavailable(crate::ag_ui_rpc::INCARNATION_CHANGED.into())
+    );
+    let warnings = std::mem::take(&mut *WARNINGS.0.lock().unwrap());
+    let cause = f.store.get(&key.storage_key()).await.unwrap_err();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("plain/reused")
+                && warning.contains(&format!("{cause:#}"))),
+        "no warning names the session and the cause: {warnings:?}"
+    );
+
+    f.store.kv_store().put(&record_key, record).await.unwrap();
+    let (_, subscription) = attach().await.unwrap();
+    assert_eq!(
+        subscription
+            .observer
+            .as_deref()
+            .map(LocalObserver::incarnation),
+        authorized
+    );
 }
 
 #[tokio::test]

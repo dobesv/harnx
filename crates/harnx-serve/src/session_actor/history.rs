@@ -122,6 +122,14 @@ impl SessionActor {
                 // A request mismatch must not replace a warm actor's warnings.
                 if authorized.is_none() || error.is::<ObserverIdentityLost>() {
                     self.handle_history_refresh_error(error);
+                } else {
+                    // The dropped reply tells the client only that its
+                    // incarnation is unconfirmed, so record the cause here.
+                    log::warn!(
+                        "session {}/{}: cannot confirm the authorized incarnation: {error:#}",
+                        self.key.agent(),
+                        self.key.session
+                    );
                 }
                 return stale;
             }
