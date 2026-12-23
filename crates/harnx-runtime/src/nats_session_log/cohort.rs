@@ -54,9 +54,11 @@ pub(crate) use prefixes::{list_cohort_prefixes, prefix_tail};
 #[cfg(test)]
 pub(crate) use prefixes::{CohortPrefixes, PrefixTail};
 pub(crate) use purge::purge_cohort_log;
+pub(super) use read::{
+    decoded, entries_after, entry, latest, wait_for_entry, walk, Latest, Walked,
+};
 #[cfg(test)]
 pub(super) use read::{entries, latest_through};
-pub(super) use read::{entries_after, entry, latest, wait_for_entry, walk, Latest, Walked};
 
 pub(super) struct CohortEntry {
     pub number: u64,
