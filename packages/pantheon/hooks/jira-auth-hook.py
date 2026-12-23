@@ -287,6 +287,27 @@ def resolve_temp_root():
     return Path(DEFAULT_TEMP_ROOT)
 
 
+def decode_keyring_value(value):
+    """Undo the encoding go-keyring applies to what it stores in a keychain.
+
+    acli writes its token through go-keyring, which on macOS stores a prefix
+    followed by the base64 (older releases: hex) form of the secret, and
+    `security` prints that stored form. Any other value is returned unchanged.
+    """
+    for prefix, decode in (
+        ("go-keyring-base64:", lambda text: base64.b64decode(text, validate=True)),
+        ("go-keyring-encoded:", bytes.fromhex),
+    ):
+        if value.startswith(prefix):
+            try:
+                return decode(value[len(prefix) :]).decode("utf-8")
+            except ValueError:
+                # The decoder's error can quote bytes of the secret, and
+                # initialization errors get logged with their causes.
+                raise RuntimeError(f"cannot decode {prefix!r} keyring value") from None
+    return value
+
+
 def lookup_token(current_profile):
     custom = os.environ.get(TOKEN_CMD_ENV)
     token_cmd = custom or default_token_cmd().format(
@@ -314,10 +335,10 @@ def lookup_token(current_profile):
             f"token command failed: {token_cmd!r}: {exc}; stderr={stderr.strip()!r}"
         ) from exc
 
-    token = completed.stdout.strip()
+    token = decode_keyring_value(completed.stdout.strip())
     if not token:
         raise RuntimeError(
-            f"token command produced empty stdout: {token_cmd!r}; "
+            f"token command produced an empty token: {token_cmd!r}; "
             f"stderr={completed.stderr.strip()!r}"
         )
     log(f"token lookup ok ({len(token)} chars)")
