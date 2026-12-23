@@ -13,6 +13,12 @@ already gone (see [Tool parameter schemas](providers.md#tool-parameter-schemas))
 arguments before `next`. To assert middleware-injected env or args, read `ToolResults`
 or process output instead.
 
+When a round fails, `persist_failed_tool_results` closes it with one result per
+call. A call whose `ToolCallCompleted` entry is already durable keeps its
+recorded result, because its side effects happened; the rest get the round's
+error. A recorded handoff gets the error too: the failure ends the turn before
+control transfers, and a result that selects a handoff makes recovery dispatch it.
+
 ### Model tool admission and round snapshots
 
 See [Agent tools](../agents/tools.md#tools) for user-facing `use_tools` and `bash_tools` behavior. At runtime, enforcement splits admission, snapshot capture, and inner/operator paths:
