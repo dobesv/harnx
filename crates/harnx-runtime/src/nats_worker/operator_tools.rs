@@ -325,8 +325,14 @@ fn command_selectors(
     };
     // A call runs the session's middleware chain, whose helper tools can live
     // on servers no selector above names. They join only the startup claims:
-    // admission still decides what the operator may call.
-    if tools_enabled && request.command.executes_tools() {
+    // admission still decides what the operator may call. A script's own `bash`
+    // call always reaches the chain, but a direct call is refused before it when
+    // nothing is admitted.
+    let runs_middleware = match &request.command {
+        crate::operator_tools::OperatorToolCommand::Call { .. } => !admission_selectors.is_empty(),
+        command => command.executes_tools(),
+    };
+    if tools_enabled && runs_middleware {
         claim_selectors.extend(config.read().middleware_tool_selectors());
     }
     (claim_selectors, admission_selectors)
@@ -526,6 +532,10 @@ impl OperatorExecution<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "operator_tools/selector_tests.rs"]
+mod selector_tests;
 
 #[cfg(test)]
 #[path = "operator_tools/admission_tests.rs"]
