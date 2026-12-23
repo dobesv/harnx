@@ -596,12 +596,45 @@ function FileDiffCard({
   rateLimitActive = false,
 }: FileDiffCardProps) {
   const [lineSelectionError, setLineSelectionError] = useState<string | null>(null);
+  const cardNodeRef = useRef<HTMLElement | null>(null);
+  const headerNodeRef = useRef<HTMLElement | null>(null);
   const cardRef = useCallback(
     (node: HTMLElement | null) => {
+      cardNodeRef.current = node;
       registerCardNode(fileKeyValue, node);
     },
     [registerCardNode, fileKeyValue],
   );
+
+  // The pinned header offers actions whose result is at the top of the card, out of the reader's
+  // sight: collapsing removes the lines above them, and the file comment editor opens there.
+  // The request is state set in the same event as the action, so the first effect to see it knows
+  // whether the action took effect. It is settled then either way, so a later change, such as a
+  // collapse on another device, never scrolls.
+  const [revealRequest, setRevealRequest] = useState<{ after: 'collapse' | 'comment' } | null>(
+    null,
+  );
+  const revealCardIfPinned = (after: 'collapse' | 'comment') => {
+    const card = cardNodeRef.current;
+    const header = headerNodeRef.current;
+    if (
+      card &&
+      header &&
+      header.getBoundingClientRect().top - card.getBoundingClientRect().top > card.clientTop + 1
+    ) {
+      setRevealRequest({ after });
+    }
+  };
+  const settledRevealRequestRef = useRef(revealRequest);
+  useLayoutEffect(() => {
+    if (!revealRequest || settledRevealRequestRef.current === revealRequest) {
+      return;
+    }
+    settledRevealRequestRef.current = revealRequest;
+    if (revealRequest.after === 'collapse' ? collapsed : fileComposerOpen) {
+      cardNodeRef.current?.scrollIntoView({ behavior: 'instant', block: 'start' });
+    }
+  }, [revealRequest, collapsed, fileComposerOpen]);
 
   const { fileDiff, diffError } = useMemo(
     () => buildFileDiffMetadata(file, content),
@@ -737,11 +770,11 @@ function FileDiffCard({
   return (
     <section
       ref={cardRef}
-      className={collapsed ? 'rv-file-card is-collapsed' : 'rv-file-card'}
+      className={collapsed ? 'rv-file-card rv-diff-card is-collapsed' : 'rv-file-card rv-diff-card'}
       aria-label={`Diff for ${path}`}
       data-file-path={path}
     >
-      <header className="rv-file-header">
+      <header ref={headerNodeRef} className="rv-file-header">
         <div className="rv-file-header-left">
           <button
             type="button"
@@ -750,6 +783,9 @@ function FileDiffCard({
             aria-label={collapsed ? `Expand ${path}` : `Collapse ${path}`}
             onClick={() => {
               setLineSelectionError(null);
+              if (!collapsed) {
+                revealCardIfPinned('collapse');
+              }
               onToggleCollapse();
             }}
           >
@@ -784,6 +820,7 @@ function FileDiffCard({
               className="rv-btn rv-btn-secondary rv-btn-sm"
               onClick={() => {
                 setLineSelectionError(null);
+                revealCardIfPinned('comment');
                 onOpenFileComposer();
               }}
             >
@@ -797,7 +834,12 @@ function FileDiffCard({
                 type="checkbox"
                 checked={viewed}
                 disabled={viewedBusy || rateLimitActive}
-                onChange={(event) => onToggleViewed(event.target.checked)}
+                onChange={(event) => {
+                  if (event.target.checked) {
+                    revealCardIfPinned('collapse');
+                  }
+                  onToggleViewed(event.target.checked);
+                }}
               />
               <span>Viewed</span>
             </label>

@@ -22,6 +22,8 @@
   --rv-warn-border: rgba(154, 103, 0, 0.35);
   --rv-font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --rv-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* Kept at the page header's real height by HeaderBar; it wraps to more rows when narrow. */
+  --rv-header-height: 57px;
   --rv-focus-ring: 0 0 0 2px var(--rv-surface), 0 0 0 4px var(--rv-accent);
   color-scheme: light dark;
 }
@@ -510,8 +512,8 @@ textarea {
 
 .rv-sidebar {
   position: sticky;
-  top: 57px;
-  max-height: calc(100svh - 57px);
+  top: var(--rv-header-height);
+  max-height: calc(100svh - var(--rv-header-height));
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--rv-border);
@@ -837,6 +839,24 @@ a.rv-file-item {
   padding: 8px 12px;
   background: var(--rv-surface-muted);
   border-bottom: 1px solid var(--rv-border);
+}
+
+/* `overflow: hidden` would make the card the header's scroll container, so the header could
+   never stick to the viewport. `clip` still trims the diff to the rounded corners. */
+.rv-diff-card {
+  overflow: clip;
+  scroll-margin-top: calc(var(--rv-header-height) + 16px);
+}
+
+.rv-diff-card > .rv-file-header {
+  position: sticky;
+  top: var(--rv-header-height);
+  z-index: 10;
+}
+
+/* Keeps the diff's own z-indexes from painting over the sticky header. */
+.rv-diff-card > .rv-file-body {
+  isolation: isolate;
 }
 
 .rv-file-card.is-collapsed .rv-file-header,
