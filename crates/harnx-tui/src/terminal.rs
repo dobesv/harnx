@@ -350,11 +350,23 @@ impl Tui {
     }
 
     pub(super) fn setup_terminal() -> Result<Terminal<CrosstermBackend<HyperlinkWriter<Stdout>>>> {
-        let stdout = enter_terminal_modes()?;
-        Ok(Terminal::new(CrosstermBackend::new(HyperlinkWriter::new(
-            stdout,
-            hyperlink_emission_ok(),
-        )))?)
+        set_up_or_roll_back(
+            enable_raw_mode,
+            || {
+                let mut stdout = io::stdout();
+                enter_terminal_modes(
+                    &mut stdout,
+                    // The probe writes its own DSR query to stdout inside crossterm.
+                    |_| capture_pre_alternate_cursor(),
+                    supports_keyboard_enhancement,
+                )?;
+                Ok(Terminal::new(CrosstermBackend::new(HyperlinkWriter::new(
+                    stdout,
+                    hyperlink_emission_ok(),
+                )))?)
+            },
+            cleanup_terminal_state,
+        )
     }
 
     pub(super) fn restore_terminal(
@@ -366,23 +378,35 @@ impl Tui {
     }
 }
 
-/// Enter raw mode, probe kitty keyboard-enhancement support, capture the
-/// pre-TUI cursor, then switch to the alternate screen with mouse capture
-/// and bracketed paste, returning the configured stdout.
-fn enter_terminal_modes() -> Result<Stdout> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    // Querying keyboard enhancement before entering the alternate screen also
-    // means its failure surfaces before the switch, instead of stranding the
-    // terminal inside the alternate screen (#1879's setup path).
-    enter_alternate_screen_modes(
-        &mut stdout,
-        // The probe writes its own DSR query to stdout inside crossterm.
-        |_| capture_pre_alternate_cursor(),
-        supports_keyboard_enhancement()?,
-    )?;
-    stdout.flush()?;
-    Ok(stdout)
+/// Enable raw mode, then run the rest of the setup. A failure after raw mode
+/// is on runs `roll_back` before returning, because the caller gets no
+/// `Terminal` to restore and would otherwise leave the shell in raw mode or on
+/// the alternate screen.
+fn set_up_or_roll_back<T>(
+    enable_raw: impl FnOnce() -> io::Result<()>,
+    set_up: impl FnOnce() -> Result<T>,
+    roll_back: impl FnOnce(),
+) -> Result<T> {
+    enable_raw()?;
+    set_up().inspect_err(|_| roll_back())
+}
+
+/// Probe kitty keyboard-enhancement support, capture the pre-TUI cursor, then
+/// switch to the alternate screen with mouse capture and bracketed paste. Raw
+/// mode must already be enabled.
+///
+/// Enhanced keyboard reporting is optional, so a failed probe counts as "not
+/// supported": some terminals never answer the query and crossterm then
+/// returns a timeout error.
+fn enter_terminal_modes<W: Write>(
+    writer: &mut W,
+    capture: impl FnOnce(&mut W),
+    probe_keyboard_enhancement: impl FnOnce() -> io::Result<bool>,
+) -> Result<()> {
+    let keyboard_enhancement = probe_keyboard_enhancement().unwrap_or(false);
+    enter_alternate_screen_modes(writer, capture, keyboard_enhancement)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Re-enter terminal modes after the external editor exits (raw mode must be
@@ -390,12 +414,11 @@ fn enter_terminal_modes() -> Result<Stdout> {
 /// teardown lands below the editor's output rather than at the stale pre-TUI
 /// position (#2913). Best-effort, like the hook that calls it.
 pub(super) fn reenter_terminal_modes(stdout: &mut Stdout) {
-    let _ = enter_alternate_screen_modes(
+    let _ = enter_terminal_modes(
         stdout,
         |_| capture_pre_alternate_cursor(),
-        supports_keyboard_enhancement().unwrap_or(false),
+        supports_keyboard_enhancement,
     );
-    let _ = stdout.flush();
 }
 
 /// Switch to the alternate screen with mouse capture and bracketed paste.
@@ -856,6 +879,74 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(out, expected);
+    }
+
+    // ---- terminal setup: probe fallback and rollback ----
+
+    #[cfg(not(windows))]
+    #[test]
+    fn enter_modes_continues_without_keyboard_flags_when_probe_fails() {
+        let mut out = Vec::new();
+        enter_terminal_modes(
+            &mut out,
+            |_| {},
+            || Err(io::Error::other("keyboard enhancement probe timed out")),
+        )
+        .expect("an unanswered optional probe must not abort startup");
+        let expected: Vec<u8> = b"\x1b[?1049h"
+            .iter()
+            .chain(MOUSE_CAPTURE)
+            .chain(b"\x1b[?2004h")
+            .copied()
+            .collect();
+        assert_eq!(out, expected);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn enter_modes_reports_terminal_write_failure() {
+        // A zero-length buffer rejects every write.
+        let mut full: &mut [u8] = &mut [];
+        let result = enter_terminal_modes(&mut full, |_| {}, || Ok(false));
+        assert!(
+            result.is_err(),
+            "a genuine setup failure must stay an error"
+        );
+    }
+
+    #[test]
+    fn setup_failure_after_raw_mode_rolls_back_and_keeps_the_error() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let result: Result<()> = set_up_or_roll_back(
+            || {
+                steps.borrow_mut().push("raw");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("set up");
+                anyhow::bail!("terminal write failed")
+            },
+            || steps.borrow_mut().push("roll back"),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "terminal write failed");
+        assert_eq!(steps.into_inner(), ["raw", "set up", "roll back"]);
+    }
+
+    #[test]
+    fn setup_does_not_roll_back_when_it_succeeds_or_raw_mode_never_started() {
+        let ready = set_up_or_roll_back(
+            || Ok(()),
+            || Ok(7),
+            || panic!("a successful setup must keep its terminal modes"),
+        );
+        assert_eq!(ready.unwrap(), 7);
+
+        let raw_failed: Result<()> = set_up_or_roll_back(
+            || Err(io::Error::other("no raw mode")),
+            || panic!("setup must stop when raw mode is unavailable"),
+            || panic!("nothing was changed, so there is nothing to roll back"),
+        );
+        assert_eq!(raw_failed.unwrap_err().to_string(), "no raw mode");
     }
 
     /// Dropping the guard while a panic is unwinding must not call
