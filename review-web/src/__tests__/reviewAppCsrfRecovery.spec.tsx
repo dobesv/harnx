@@ -969,4 +969,150 @@ describe('App CSRF rejection recovery and draft privacy', () => {
     });
     expect(screen.queryByDisplayValue('Alice draft across 401')).not.toBeInTheDocument();
   });
+
+  describe('sign-out after another tab replaces the session', () => {
+    const alice = { github_user_id: 7, login: 'alice' };
+
+    function stubSignOutServer() {
+      const server = {
+        session: { actor: alice, csrf_token: 'csrf-old' } as {
+          actor: typeof alice;
+          csrf_token: string;
+        } | null,
+        sessionStatus: 200,
+        rejectEveryLogout: false,
+        logoutTokens: [] as (string | null)[],
+      };
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (url.endsWith('/review/api/config')) {
+            return jsonResponse({
+              public_base: 'http://localhost/review/',
+              api_base: 'http://localhost/review/api/',
+              auth_required: true,
+            });
+          }
+          if (url.endsWith('/review/api/auth/session')) {
+            if (server.sessionStatus !== 200) {
+              return jsonResponse(
+                { error: 'unavailable', message: 'Session store unavailable' },
+                server.sessionStatus,
+              );
+            }
+            return server.session
+              ? jsonResponse({ ...server.session, expires_at: '2026-12-18T00:00:00Z' })
+              : jsonResponse({ error: 'authentication_required', message: 'Sign in' }, 401);
+          }
+          if (url.endsWith('/review/auth/logout') && method === 'POST') {
+            const token = new Headers(init?.headers).get('X-CSRF-Token');
+            server.logoutTokens.push(token);
+            if (server.rejectEveryLogout || token !== server.session?.csrf_token) {
+              return jsonResponse(
+                { error: 'csrf_rejected', message: 'CSRF token mismatch' },
+                403,
+              );
+            }
+            server.session = null;
+            return new Response(null, { status: 204 });
+          }
+          return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+        }),
+      );
+      return server;
+    }
+
+    async function renderSignedIn() {
+      window.history.replaceState({}, '', '/review/');
+      const user = userEvent.setup();
+      render(<App />);
+      await screen.findByText('@alice');
+      return user;
+    }
+
+    const signedOutHeading = () =>
+      screen.findByRole('heading', { name: /GitHub sign-in required/i });
+    const incompleteHeading = () =>
+      screen.findByRole('heading', { name: /Sign-out incomplete/i });
+    const clickRetry = (user: ReturnType<typeof userEvent.setup>) =>
+      user.click(screen.getAllByRole('button', { name: 'Retry sign out' })[0]);
+
+    it('retries once with the rotated token and revokes the session', async () => {
+      const server = stubSignOutServer();
+      const user = await renderSignedIn();
+      server.session = { actor: alice, csrf_token: 'csrf-new' };
+
+      await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+      await signedOutHeading();
+      expect(server.logoutTokens).toEqual(['csrf-old', 'csrf-new']);
+      expect(server.session).toBeNull();
+    });
+
+    it('stops after one retry, shows the failure, and keeps the refreshed token', async () => {
+      const server = stubSignOutServer();
+      const user = await renderSignedIn();
+      server.session = { actor: alice, csrf_token: 'csrf-new' };
+      server.rejectEveryLogout = true;
+
+      await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+      await incompleteHeading();
+      expect(screen.getAllByText(/CSRF token mismatch/i).length).toBeGreaterThan(0);
+      expect(server.logoutTokens).toEqual(['csrf-old', 'csrf-new']);
+
+      server.rejectEveryLogout = false;
+      await clickRetry(user);
+      await signedOutHeading();
+      expect(server.logoutTokens).toEqual(['csrf-old', 'csrf-new', 'csrf-new']);
+    });
+
+    it('reports a failed session refresh and recovers on manual retry', async () => {
+      const server = stubSignOutServer();
+      const user = await renderSignedIn();
+      server.session = { actor: alice, csrf_token: 'csrf-new' };
+      server.sessionStatus = 500;
+
+      await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+      await incompleteHeading();
+      expect(screen.getAllByText(/Session store unavailable/i).length).toBeGreaterThan(0);
+      expect(server.logoutTokens).toEqual(['csrf-old']);
+
+      server.sessionStatus = 200;
+      await clickRetry(user);
+      await signedOutHeading();
+      expect(server.session).toBeNull();
+    });
+
+    it('treats a session already ended by another tab as signed out', async () => {
+      const server = stubSignOutServer();
+      const user = await renderSignedIn();
+      server.session = null;
+
+      await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+      await signedOutHeading();
+      expect(server.logoutTokens).toEqual(['csrf-old']);
+    });
+
+    it('does not sign out a different account without an explicit retry', async () => {
+      const server = stubSignOutServer();
+      const user = await renderSignedIn();
+      server.session = { actor: { github_user_id: 99, login: 'bob' }, csrf_token: 'csrf-bob' };
+
+      await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+      await incompleteHeading();
+      expect(screen.getAllByText(/now signed in as @bob/i).length).toBeGreaterThan(0);
+      expect(server.logoutTokens).toEqual(['csrf-old']);
+      expect(server.session).not.toBeNull();
+
+      await clickRetry(user);
+      await signedOutHeading();
+      expect(server.logoutTokens).toEqual(['csrf-old', 'csrf-bob']);
+    });
+  });
 });
