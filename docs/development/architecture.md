@@ -30,34 +30,123 @@ hashes for semantically-identical payloads with different key ordering.
 
 ## Repository Layout
 
-```
-├── Cargo.toml                  # [workspace] manifest — shared dep versions live here
-├── crates/
-│   ├── harnx/                  # Main CLI crate (entry point, CLI parsing, session/runtime glue)
-│   │   ├── Cargo.toml
-│   │   ├── models.yaml         # Model catalog (providers, pricing, capabilities)
-│   │   └── tests/              # Integration tests
-│   ├── harnx-tui/              # Interactive TUI (ratatui) — src/markdown_render.rs, src/render.rs, src/tests.rs
-│   ├── harnx-render/           # CLI terminal rendering (markdown + ANSI), bundled syntax/theme assets
-│   ├── harnx-plans-tools/        # Toolset server: NATS-backed plan and todo management (standalone crate)
-│   ├── harnx-attachment-tools/   # Toolset server: NATS-backed attachment and media management (standalone crate)
-│   ├── harnx-blob-store/        # NATS-backed blob storage for attachments and plans (standalone crate)
-│   ├── harnx-script/             # In-process BashKit script backend for the `bash` tool; no runtime/NATS dependency (standalone crate)
-│   ├── harnx-jaq-patch/          # Hardened jaq evaluator for operator patches; no harnx-* dependencies (standalone crate)
-│   ├── harnx-mcp-server/        # MCP server: exports harnx tools and agents-as-tools over stdio or Streamable HTTP (standalone crate)
-│   ├── harnx-a2a-server/        # A2A server: exports harnx agents over JSON-RPC and SSE (standalone crate)
-│   └── harnx-test-bins/        # Internal dev/test binaries (publish = false)
-├── example_config/             # Example user configuration
-├── docs/                       # User-facing documentation
-├── scripts/                    # Shell completions and shell-integration scripts
-├── Argcfile.sh                 # Developer helper commands (argc-based; install moved to xtask)
-├── xtask/                      # Rust task runner (`cargo xtask install`, `affected`, `quality`) for local automation
-├── rustqual.toml               # Settings for the code quality gate (`cargo xtask quality`)
-├── .changeset/                 # Changeset files for release notes
-├── knope.toml                  # Release automation config
-├── renovate.json               # Dependency update bot config
-└── .github/workflows/          # CI (ci.yaml) and release (release.yaml) workflows
-```
+Crates live under `crates/`, listed here by role.
+
+### Frontends
+
+| Crate | Contents |
+| --- | --- |
+| `harnx` | Main CLI binary: CLI parsing, one-shot runs, session and admin commands |
+| `harnx-tui` | Interactive terminal UI (ratatui) |
+| `harnx-serve` | HTTP server: Web UI, AG-UI, JSON-RPC, embeddings and rerank APIs |
+| `harnx-a2a-server` | Exposes agents over A2A (JSON-RPC and SSE) |
+| `harnx-acp-server` | Exposes agents over ACP on stdio |
+| `harnx-mcp-server` | Exports tools and agents-as-tools over MCP (stdio or Streamable HTTP) |
+| `harnx-session` | Per-session state shared by server frontends |
+
+### Agent execution
+
+| Crate | Contents |
+| --- | --- |
+| `harnx-worker` | NATS worker daemon that executes agent turns |
+| `harnx-runtime` | Config, sessions, agents, dot-commands and agent loop orchestration |
+| `harnx-engine` | LLM and tool-call loop, emitting agent events |
+| `harnx-client` | LLM provider clients |
+| `harnx-core` | Shared domain types, event model and pure utilities |
+| `harnx-rag` | Retrieval-augmented generation engine |
+| `harnx-fetch` | Web fetching and document loading library |
+| `harnx-script` | In-process script backend with a virtual filesystem |
+
+### Tool server framework
+
+| Crate | Contents |
+| --- | --- |
+| `harnx-toolset` | Toolset contract and wire types |
+| `harnx-toolset-server` | Hosts a toolset over NATS or MCP |
+| `harnx-session-delivery` | Delivers prompts into existing sessions on behalf of tool servers |
+| `harnx-jaq-patch` | Hardened jaq evaluator for operator JSON patches |
+
+### Tool servers
+
+| Crate | Contents |
+| --- | --- |
+| `harnx-bash-tools` | Sandboxed shell command execution |
+| `harnx-fs-tools` | Filesystem operations |
+| `harnx-grep-tools` | GitHub code search through grep.app |
+| `harnx-fetch-tools` | URL fetching and content extraction |
+| `harnx-exa-tools` | Exa web search and content fetching |
+| `harnx-time-tools` | Time and timezone utilities |
+| `harnx-plans-tools` | NATS-backed plan, task and note management |
+| `harnx-attachment-tools` | Reads and creates NATS-backed attachments |
+| `harnx-openapi-tools` | Exposes Swagger / OpenAPI operations as tools |
+| `harnx-claude-hook-tools` | Runs Claude-protocol hooks from middleware |
+| `harnx-github-pr-tools` | Watches GitHub pull requests for a session |
+| `harnx-review` | GitHub diff and plan review service with a browser UI |
+| `harnx-k8s-sandbox-tools` | Routes bash and fs tools into Kubernetes Agent Sandboxes |
+| `harnx-mcp-bridge` | Bridges a stdio MCP server to NATS |
+| `harnx-mcp-remote` | Connects to a remote HTTP MCP server |
+
+### Sandboxing and credentials
+
+| Crate | Contents |
+| --- | --- |
+| `harnx-sandbox-common` | Sandbox configuration and defaults; `harnx-sandbox-exec` binary |
+| `harnx-sandbox-run` | Runs a command in the sandbox with hook support |
+| `harnx-tool-allow` | Filesystem allowlist resolution and validation |
+| `harnx-credentials` | Encrypted tool credentials over NATS; `harnx-credentials-keygen` |
+| `harnx-proxy-auth` | TLS-intercepting proxy that injects credentials |
+| `harnx-aws-creds` | AWS container credential provider for sandboxed tools |
+| `harnx-k8s-creds` | Kubernetes token service for sandboxed tools |
+| `harnx-http-auth` | OAuth service-account, TLS and credential handling for HTTP |
+
+### Storage and integrations
+
+| Crate | Contents |
+| --- | --- |
+| `harnx-nats-common` | NATS connection, KV and RPC plumbing |
+| `harnx-blob-store` | NATS-backed storage for attachments and plans |
+| `harnx-git-history` | Git-backed file history and rollback for tool servers |
+| `harnx-github` | GitHub REST client and App / PAT credentials |
+| `harnx-structure` | Tree-sitter indexing and source navigation for text tools |
+
+### Terminal and observability
+
+| Crate | Contents |
+| --- | --- |
+| `harnx-render` | Markdown and ANSI terminal rendering, bundled syntax and theme assets |
+| `ratatui-widget-scrolling` | Scrolling log widget for ratatui |
+| `harnx-spinner` | Terminal spinner and abortable-run helpers |
+| `harnx-telemetry` | OpenTelemetry tracing setup |
+| `harnx-metrics` | Prometheus metrics setup and names |
+| `harnx-healthz` | Opt-in readiness endpoint |
+
+### Packaging and testing
+
+| Crate | Contents |
+| --- | --- |
+| `harnx-pkg` | Package manager for agent configurations |
+| `harnx-test-bins` | Internal test binaries and support (not published) |
+
+### Other top-level paths
+
+| Path | Contents |
+| --- | --- |
+| `Cargo.toml` | Workspace manifest; shared dependency versions live here |
+| `crates/harnx/models.yaml` | Model catalog (providers, pricing, capabilities) |
+| `xtask/` | Rust task runner (`cargo xtask install`, `test`, `affected`, `quality`) |
+| `web/` | Web UI served by `harnx-serve` |
+| `review-web/` | Browser UI for `harnx-review` |
+| `packages/` | Agent packages (`coding`, `pantheon`) installable with `harnx-pkg` |
+| `example_config/` | Example user configuration |
+| `docs/` | User and contributor documentation |
+| `scripts/` | Shell completions, shell integration and maintenance scripts |
+| `docker/` | Dockerfiles for the published images |
+| `demos/` | VHS tapes for the README recordings |
+| `rustqual.toml` | Settings for the code quality gate (`cargo xtask quality`) |
+| `.changeset/` | Changeset files for release notes |
+| `knope.toml` | Release automation config |
+| `renovate.json` | Dependency update bot config |
+| `.github/workflows/` | CI (`ci.yaml`) and release (`release.yaml`) workflows |
 
 ## Key Patterns
 
