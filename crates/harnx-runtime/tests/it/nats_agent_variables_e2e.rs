@@ -11,6 +11,7 @@ use crate::common;
 
 use anyhow::{Context, Result};
 use common::{spawn_nats_server, NatsServerHandle};
+use futures_util::StreamExt;
 use harnx_core::{
     abort::create_abort_signal, event::NullSink, require_nextest, session::SessionLogEntry,
 };
@@ -725,6 +726,28 @@ async fn worker_reports_unloadable_agent_instead_of_falling_back() -> Result<()>
     Ok(())
 }
 
+/// Watch the broker requests that read `session_key`'s lease. Holding and
+/// renewing a lease only writes to it, so once the lease is acquired every
+/// request seen here is a client checking for a holder.
+async fn subscribe_to_lease_reads(
+    jetstream: &async_nats::jetstream::Context,
+    session_key: &str,
+) -> Result<async_nats::Subscriber> {
+    let config = NatsLeaseConfig::default();
+    let client = jetstream.client();
+    let reads = client
+        .subscribe(format!(
+            "$JS.API.DIRECT.GET.KV_{bucket}.$KV.{bucket}.{key}",
+            bucket = config.bucket,
+            key = config.key_for_session(session_key),
+        ))
+        .await?;
+    // The client under test uses its own connection, so the broker must know
+    // about this subscription before that client starts.
+    client.flush().await?;
+    Ok(reads)
+}
+
 /// A worker that dies mid-turn writes nothing at all. The client's lease
 /// watchdog must notice the holder is gone and end the turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -742,12 +765,12 @@ async fn client_ends_turn_when_worker_vanishes_without_writing() -> Result<()> {
     // Stand in for a worker that claims the session and then dies: hold the
     // lease, never answer, then let it go without writing a barrier.
     let session_id = "agent-orphaned-turn";
+    let session_key =
+        harnx_core::session_identity::session_key(Some(FILE_VARIABLE_AGENT), session_id);
+    let jetstream = env.jetstream().await?;
     let lease = NatsSessionLease::acquire(NatsLeaseAcquireParams {
-        jetstream: env.jetstream().await?,
-        session_id: &harnx_core::session_identity::session_key(
-            Some(FILE_VARIABLE_AGENT),
-            session_id,
-        ),
+        jetstream: jetstream.clone(),
+        session_id: &session_key,
         worker_id: "worker-that-dies".to_string(),
         generation: 1,
         config: NatsLeaseConfig::default(),
@@ -755,6 +778,7 @@ async fn client_ends_turn_when_worker_vanishes_without_writing() -> Result<()> {
     })
     .await?
     .context("test must be able to hold the session lease")?;
+    let mut lease_reads = subscribe_to_lease_reads(&jetstream, &session_key).await?;
 
     let turn = tokio::spawn({
         let server_url = env.server.url().to_string();
@@ -785,9 +809,15 @@ async fn client_ends_turn_when_worker_vanishes_without_writing() -> Result<()> {
         }
     });
 
-    // Let the client observe the lease before it disappears; the watchdog only
-    // trips on a holder it has actually seen, and it polls every two seconds.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The watchdog only trips on a holder it has actually seen. It waits for
+    // each lease read to finish before it schedules the next, so a second read
+    // proves the first one completed while the lease was still held.
+    for read in ["first", "second"] {
+        tokio::time::timeout(TURN_TIMEOUT, lease_reads.next())
+            .await
+            .with_context(|| format!("client never made its {read} lease read"))?
+            .context("lease read subscription closed")?;
+    }
     lease.release().await?;
 
     let result = tokio::time::timeout(TURN_TIMEOUT, turn)
