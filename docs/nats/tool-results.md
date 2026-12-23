@@ -58,7 +58,9 @@ passed the tool server's JSON check (#2555). Before appending,
 `NatsSessionLogBackend::bounded_entry` measures the serialized entry against the broker
 ceiling and degrades the biggest outputs first into the same recoverable size error, with
 the original retained as a `cid:media:` attachment
-(`crates/harnx-runtime/src/nats_worker/tool_result_budget.rs`). The bound covers every
+(`crates/harnx-runtime/src/nats_worker/tool_result_budget.rs`). The model can read that
+attachment, so it leaves out `user_surfaces`, display `markdown`, and top-level user-only
+`content` blocks with the images extracted from them; the log entry keeps the surfaces for frontends. The bound covers every
 worker append path, including orphan repair, so a session already stuck with a journaled
 oversized reply recovers on its next message. If attachment retention fails, the worker
 degrades without retention and warns rather than fail the append — failing there would
