@@ -325,6 +325,26 @@ async fn model_round_payload_carries_output_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_loop_guard_tells_model_round_failures_apart_by_their_output() {
+    let (bash, _slot, _ctx) = model_harness(FakeProvider::new(), Vec::new());
+    let abort = create_abort_signal();
+    let mut guard = harnx_core::loop_guard::ToolRepeatGuard::default();
+    let call = ToolCall::new(BASH_TOOL_NAME.into(), json!({}), None, None);
+    let mut counts = Vec::new();
+    // Different scripts stand in for one whose output changed between runs.
+    for script in ["echo a; exit 1", "echo b; exit 1", "echo b; exit 1"] {
+        let error = recoverable(run(&bash, script, &abort).await, "exit 1");
+        let output = harnx_core::partial_result::output_with_partial_result(
+            json!({"is_error": true, "error": format!("{error:#}")}),
+            partial_result_of(&error),
+        );
+        let note = guard.record(&call, &output, chrono::Utc::now());
+        counts.push(note.map(|note| note.count));
+    }
+    assert_eq!(counts, [None, None, Some(2)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn model_round_failure_keeps_output_in_the_partial_result_once() {
     let (bash, _slot, _ctx) = model_harness(FakeProvider::new(), Vec::new());
     let abort = create_abort_signal();

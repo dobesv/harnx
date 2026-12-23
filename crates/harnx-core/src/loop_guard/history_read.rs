@@ -141,7 +141,8 @@ pub(super) struct StoredContent {
     /// The fingerprint and size the result guard keyed the content by.
     pub(super) content: (Fingerprint, usize),
     /// The fingerprint of the output the tool returned, as the call guard
-    /// saw it. A pointer's content is the raw output, so the two match.
+    /// saw it. A pointer's content is the raw output, so the two match, except
+    /// for a failure whose recorded partial result the call guard left out.
     pub(super) raw: Fingerprint,
     /// The size of that output, which is what the live run left out of the
     /// conversation when it stored the marker instead.

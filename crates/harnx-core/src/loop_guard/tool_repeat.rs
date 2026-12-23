@@ -1,7 +1,7 @@
 //! Counts identical tool calls with identical results and decides when to
 //! warn, refuse, or end the turn.
 
-use super::digest::{fingerprint, CallKey, Fingerprint};
+use super::digest::{call_result_fingerprint, CallKey, Fingerprint};
 use super::result_repeat::{ResultRepeatGuard, ResultVerdict};
 use super::{RepetitionTerminal, HISTORY_TOOL};
 use crate::tool::ToolCall;
@@ -252,7 +252,7 @@ impl ToolRepeatGuard {
         output: &Value,
         now: DateTime<Utc>,
     ) -> Option<RepeatNote> {
-        self.record_print(call, fingerprint(output), now)
+        self.record_print(call, call_result_fingerprint(output), now)
     }
 
     fn record_print(
@@ -539,6 +539,58 @@ mod tests {
                 run(&mut guard, &other, &json!("x"), 20 + i).0,
                 ToolRepeatVerdict::Run
             );
+        }
+    }
+
+    #[test]
+    fn a_failure_repeats_whatever_partial_result_the_call_recorded() {
+        let mut guard = ToolRepeatGuard::default();
+        let prompt = call("agent_prompt", json!({"message": "go"}));
+        let failed = |child: &str| {
+            json!({
+                "is_error": true,
+                "error": "tool call timed out",
+                "partial_result": {"session_id": child},
+            })
+        };
+
+        assert_eq!(run(&mut guard, &prompt, &failed("child-1"), 0).1, None);
+        assert_eq!(
+            run(&mut guard, &prompt, &failed("child-2"), 1).1,
+            Some(RepeatNote { count: 2 })
+        );
+    }
+
+    #[test]
+    fn a_failed_script_repeats_only_when_its_output_does() {
+        let mut guard = ToolRepeatGuard::default();
+        let script = call("bash", json!({"script": "make test"}));
+        let failed = |report: &str| {
+            json!({
+                "is_error": true,
+                "error": "bash script failed with exit code 1",
+                "partial_result": {
+                    "status": "error",
+                    "exit_code": 1,
+                    "content": [{"type": "text", "text": report}],
+                },
+            })
+        };
+
+        assert_eq!(run(&mut guard, &script, &failed("3 failed"), 0).1, None);
+        assert_eq!(run(&mut guard, &script, &failed("2 failed"), 1).1, None);
+        assert_eq!(
+            run(&mut guard, &script, &failed("2 failed"), 2).1,
+            Some(RepeatNote { count: 2 })
+        );
+    }
+
+    #[test]
+    fn a_successful_result_is_compared_whole() {
+        let mut guard = ToolRepeatGuard::default();
+        for step in 0..3 {
+            let output = json!({"status": "running", "partial_result": {"step": step}});
+            assert_eq!(run(&mut guard, &read(), &output, step).1, None);
         }
     }
 

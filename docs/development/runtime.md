@@ -81,6 +81,14 @@ escalates:
   arguments with the keys in different orders, so hashing the raw argument
   text misses its loops; comparing results leaves polls whose output changes
   alone.
+- A failed call's result is compared without the
+  [partial result](tool-servers.md#partial-results) its tool recorded
+  (`comparable` in `digest.rs`). That value names what the attempt
+  started, such as a child session or a job, so it differs on every attempt
+  and would hide a call that keeps failing the same way. The exception is a
+  partial result with an `exit_code`, which failed `bash` scripts and script
+  tools return: it holds the script's own output, and the error may give only
+  the exit code, so it still counts as part of the result.
 - The 2nd to 4th identical call within 10 minutes runs and gets a `[harnx]`
   note in its result. The 5th is refused with an error saying when it may run
   again. A refusal ends the turn with a `RepetitionStop` instead when the
