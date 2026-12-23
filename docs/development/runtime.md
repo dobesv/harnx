@@ -87,6 +87,14 @@ escalates:
   arguments with the keys in different orders, so hashing the raw argument
   text misses its loops; comparing results leaves polls whose output changes
   alone.
+- A failed call's result is compared without the
+  [partial result](tool-servers.md#partial-results) its tool recorded
+  (`comparable` in `digest.rs`); every other field still counts. That value names what the attempt
+  started, such as a child session or a job, so it differs on every attempt
+  and would hide a call that keeps failing the same way. The exception is a
+  partial result with an `exit_code`, which failed `bash` scripts and script
+  tools return: it holds the script's own output, and the error may give only
+  the exit code, so it still counts as part of the result.
 - The 2nd to 4th identical call within 10 minutes runs and gets a `[harnx]`
   note in its result. The 5th is refused with an error saying when it may run
   again. A refusal ends the turn with a `RepetitionStop` instead when the
@@ -224,7 +232,9 @@ switches it and the list below.
   `execute_tool_round_with_persistence`), so the transcript holds the pointers
   and withheld markers it follows.
 - A stored pointer carries `sha256` and `bytes` so the replay knows which
-  content the tool returned. A withheld history marker carries `sha256` and
+  content the tool returned, plus `call_sha256` when the call guard compared
+  the output by a different digest (a failure with a recorded partial result).
+  A withheld history marker carries `sha256` and
   `bytes` for the normalized history content plus `raw_sha256` and `raw_bytes`
   for the raw output the call guard saw (`history_read::stored_content`). Keep
   these fields when changing either marker's shape.
@@ -296,7 +306,8 @@ switches it and the list below.
   `CompactRequest` and `CompactResult` restart only the count of identical
   calls. A stored pointer or withheld marker counts as an execution of its call
   with the digests it names (`record_stored_pointer` via
-  `history_read::stored_content`: pointers pass the same digest to both guards,
+  `history_read::stored_content`: pointers pass `sha256` to both guards, or
+  `call_sha256` to the call guard when they carry one,
   while withheld markers pass `raw_sha256` to the call guard and
   `sha256`/`bytes` to the result guard; a withheld marker is decoded only on a
   history-read call, since on any other tool those fields came from the

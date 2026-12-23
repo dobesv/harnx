@@ -1,7 +1,7 @@
 //! Counts identical tool calls with identical results and decides when to
 //! warn, refuse, or end the turn.
 
-use super::digest::{fingerprint, CallKey, Fingerprint};
+use super::digest::{call_result_fingerprint, CallKey, Fingerprint};
 use super::result_repeat::{ResultRepeatGuard, ResultVerdict};
 use super::{RepetitionTerminal, HISTORY_TOOL};
 use crate::tool::ToolCall;
@@ -252,7 +252,7 @@ impl ToolRepeatGuard {
         output: &Value,
         now: DateTime<Utc>,
     ) -> Option<RepeatNote> {
-        self.record_print(call, fingerprint(output), now)
+        self.record_print(call, call_result_fingerprint(output), now)
     }
 
     fn record_print(
@@ -539,6 +539,112 @@ mod tests {
                 run(&mut guard, &other, &json!("x"), 20 + i).0,
                 ToolRepeatVerdict::Run
             );
+        }
+    }
+
+    #[test]
+    fn a_failure_repeats_whatever_partial_result_the_call_recorded() {
+        let mut guard = ToolRepeatGuard::default();
+        let prompt = call("agent_prompt", json!({"message": "go"}));
+        let failed = |child: &str| {
+            json!({
+                "is_error": true,
+                "error": "tool call timed out",
+                "partial_result": {"session_id": child},
+            })
+        };
+
+        assert_eq!(run(&mut guard, &prompt, &failed("child-1"), 0).1, None);
+        assert_eq!(
+            run(&mut guard, &prompt, &failed("child-2"), 1).1,
+            Some(RepeatNote { count: 2 })
+        );
+    }
+
+    #[test]
+    fn a_failure_stored_as_a_pointer_replays_as_the_same_repeat() {
+        let prompt = call("agent_prompt", json!({"message": "go"}));
+        let failed = |child: &str| {
+            json!({
+                "is_error": true,
+                "error": "x".repeat(crate::loop_guard::RESULT_REPEAT_MIN_BYTES),
+                "partial_result": {"session_id": child},
+            })
+        };
+        // A guard about to be sent `child-1`'s failure for the third time,
+        // each time after a compaction, so it is stored as a pointer.
+        let before_pointer = || {
+            let mut guard = ToolRepeatGuard::default();
+            guard.configure(GuardModes {
+                pointers: true,
+                ..GuardModes::default()
+            });
+            for at in 0..2 {
+                guard.record(&prompt, &failed("child-1"), t(at));
+                guard.record_result(&prompt, &failed("child-1"));
+                guard.compacted();
+            }
+            guard
+        };
+        let mut live = before_pointer();
+        assert_eq!(live.record(&prompt, &failed("child-1"), t(2)), None);
+        let ResultVerdict::Pointer(earlier) = live.record_result(&prompt, &failed("child-1"))
+        else {
+            panic!("expected a pointer");
+        };
+        let stored = earlier.pointer_output(&failed("child-1"), None);
+
+        let mut replay = before_pointer();
+        let (note, verdict) = replay
+            .record_stored_pointer(&prompt, &stored, t(2))
+            .expect("a pointer names its content");
+        assert_eq!(note, None);
+        assert!(matches!(verdict, ResultVerdict::Pointer(_)));
+        for guard in [&mut live, &mut replay] {
+            assert_eq!(
+                guard.record(&prompt, &failed("child-2"), t(3)),
+                Some(RepeatNote { count: 2 })
+            );
+        }
+
+        // A pointer stored without the call guard's digest still replays.
+        let mut old = stored.clone();
+        old.as_object_mut().unwrap().remove("call_sha256");
+        assert!(before_pointer()
+            .record_stored_pointer(&prompt, &old, t(2))
+            .is_some());
+    }
+
+    #[test]
+    fn a_failed_script_repeats_only_when_its_output_does() {
+        let mut guard = ToolRepeatGuard::default();
+        let script = call("bash", json!({"script": "make test"}));
+        let failed = |report: &str| {
+            json!({
+                "is_error": true,
+                "error": "bash script failed with exit code 1",
+                "partial_result": {
+                    "status": "error",
+                    "exit_code": 1,
+                    "content": [{"type": "text", "text": report}],
+                },
+            })
+        };
+
+        assert_eq!(run(&mut guard, &script, &failed("3 failed"), 0).1, None);
+        assert_eq!(run(&mut guard, &script, &failed("2 failed"), 1).1, None);
+        assert_eq!(
+            run(&mut guard, &script, &failed("2 failed"), 2).1,
+            Some(RepeatNote { count: 2 })
+        );
+    }
+
+    #[test]
+    fn a_successful_result_is_compared_whole() {
+        let mut guard = ToolRepeatGuard::default();
+        for step in 0..3 {
+            let output = json!({"status": "running", "partial_result": {"step": step}});
+            assert_eq!(run(&mut guard, &read(), &output, step).1, None);
         }
     }
 

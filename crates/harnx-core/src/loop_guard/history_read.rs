@@ -140,8 +140,8 @@ pub(super) fn content_print(call: &ToolCall, output: &Value) -> (Fingerprint, us
 pub(super) struct StoredContent {
     /// The fingerprint and size the result guard keyed the content by.
     pub(super) content: (Fingerprint, usize),
-    /// The fingerprint of the output the tool returned, as the call guard
-    /// saw it. A pointer's content is the raw output, so the two match.
+    /// The fingerprint the call guard compared the tool's output by. For a
+    /// pointer it matches the content's unless the marker says otherwise.
     pub(super) raw: Fingerprint,
     /// The size of that output, which is what the live run left out of the
     /// conversation when it stored the marker instead.
@@ -185,7 +185,8 @@ pub(super) fn stored_content(tool: &str, marker: &Value) -> Option<StoredContent
             marker.get("raw_bytes")?.as_u64()? as usize,
         )
     } else {
-        (fingerprint, bytes)
+        let call = marker.get("call_sha256").and_then(Value::as_str);
+        (call.and_then(from_hex).unwrap_or(fingerprint), bytes)
     };
     Some(StoredContent {
         content: (fingerprint, bytes),

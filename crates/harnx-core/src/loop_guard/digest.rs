@@ -1,7 +1,9 @@
 //! Order-insensitive hashing of JSON values.
 
+use crate::partial_result::PARTIAL_RESULT_KEY;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 pub(crate) type Fingerprint = [u8; 32];
 
@@ -10,6 +12,34 @@ pub(crate) type Fingerprint = [u8; 32];
 /// arguments with their keys in a different order from call to call.
 pub(crate) fn fingerprint(value: &Value) -> Fingerprint {
     fingerprint_sized(value).0
+}
+
+/// The fingerprint the call guard compares a call's result by.
+pub(crate) fn call_result_fingerprint(output: &Value) -> Fingerprint {
+    fingerprint(&comparable(output))
+}
+
+/// `output` as the call guard compares it: a failure without the partial
+/// result its tool recorded. That value names what this one attempt started,
+/// such as a child session or a remote job, so it is new every time even when
+/// the call keeps failing the same way.
+///
+/// A failed script's partial result, recognised by its `exit_code`, stays. It
+/// holds the script's own output, while the error may give only the exit code,
+/// so without it a test run whose failures change would look like a repeat.
+fn comparable(output: &Value) -> Cow<'_, Value> {
+    let failed = output.get("is_error").and_then(Value::as_bool) == Some(true);
+    let recorded = output
+        .get(PARTIAL_RESULT_KEY)
+        .is_some_and(|partial| partial.get("exit_code").is_none());
+    if !(failed && recorded) {
+        return Cow::Borrowed(output);
+    }
+    let mut output = output.clone();
+    if let Some(map) = output.as_object_mut() {
+        map.shift_remove(PARTIAL_RESULT_KEY);
+    }
+    Cow::Owned(output)
 }
 
 /// A hasher that also counts what it is fed.

@@ -1326,7 +1326,9 @@ mod tests {
                 &crate::loop_guard::digest::fingerprint_sized(&source("a")).0,
             ),
         };
-        let guarded = check_session(&research_loop(|_| earlier.pointer_output(Some(7))));
+        let guarded = check_session(&research_loop(|_| {
+            earlier.pointer_output(&source("a"), Some(7))
+        }));
         assert_eq!(kinds(&guarded), kinds(&plain));
         assert_eq!(guarded.results, plain.results);
     }
@@ -1400,7 +1402,12 @@ mod tests {
         push_entry(&mut entries, compress());
         for i in 0..6i64 {
             let id = format!("p{i}");
-            push_read(&mut entries, &id, 20 + 4 * i, earlier.pointer_output(None));
+            push_read(
+                &mut entries,
+                &id,
+                20 + 4 * i,
+                earlier.pointer_output(&source("a"), None),
+            );
             let other = format!("o{i}");
             push_response(
                 &mut entries,
@@ -1495,7 +1502,7 @@ mod tests {
         push_entry(&mut entries, compress());
         let stored_source = |_: u64| {
             if guarded {
-                pointer.pointer_output(Some(5))
+                pointer.pointer_output(&source("a"), Some(5))
             } else {
                 source("a")
             }
