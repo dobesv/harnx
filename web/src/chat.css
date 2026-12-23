@@ -1716,6 +1716,22 @@ body {
 .aui-sub-agent-stop { padding: .4rem .7rem; cursor: pointer; }
 .aui-sub-agent-status-unconfirmed .aui-sub-agent-status-icon { animation: none; }
 
+/* On a narrow screen the row itself becomes the card. Dropping the note's box
+   lets the identity take the full width and the status share the line below it
+   with the buttons, instead of all of them squeezing the identity. */
+@media (max-width: 640px) {
+  .aui-sub-agent-row {
+    padding: 0.45rem 0.55rem;
+    background: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .aui-sub-agent-row .aui-sub-agent-note { display: contents; }
+  .aui-sub-agent-row .aui-sub-agent-identity { flex: 1 0 100%; }
+  .aui-sub-agent-row .aui-sub-agent-identity-line { flex-wrap: wrap; row-gap: 0; }
+  .aui-sub-agent-row .aui-sub-agent-status { margin-right: auto; }
+}
+
 .aui-sub-agent-interaction {
   width: 100%;
   flex-basis: 100%;
