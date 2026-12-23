@@ -99,13 +99,14 @@ impl Cache {
         supervision: Option<&Supervision<'_>>,
     ) -> Result<()> {
         // Keep publication growth bounded by publication_size, independent of repo config.
+        // `committer.*` outranks `user.*`, so only the former fixes the reflog identity.
         let args = [
             "-c",
             "core.logAllRefUpdates=false",
             "-c",
-            "user.name=harnx-review",
+            "committer.name=harnx-review",
             "-c",
-            "user.email=cache@localhost",
+            "committer.email=cache@localhost",
             "update-ref",
             "--no-deref",
             "--stdin",

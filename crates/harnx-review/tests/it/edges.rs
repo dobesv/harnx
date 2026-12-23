@@ -244,6 +244,8 @@ async fn corrupt_other_repo_directory_is_isolated_and_quota_counted() {
     drop(service);
     let mut config = fixture.config("cache");
     config.limits.max_repositories = 1;
+    // With backoff on, a recorded capacity failure would outlive the operator's cleanup.
+    config.limits.failure_backoff = std::time::Duration::from_secs(600);
     let root = config.cache_root.clone();
     let service = Service::new(config.clone(), fixture.github())
         .await

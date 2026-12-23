@@ -45,6 +45,8 @@ pub(crate) struct Locks {
     root: PathBuf,
     #[cfg(test)]
     pub(super) before_clear_condemned: Arc<std::sync::Mutex<Option<CondemnedHook>>>,
+    #[cfg(test)]
+    pub(super) before_is_condemned: Arc<std::sync::Mutex<Option<CondemnedHook>>>,
 }
 
 #[cfg(test)]
@@ -70,6 +72,8 @@ impl Locks {
             root: root.to_owned(),
             #[cfg(test)]
             before_clear_condemned: Arc::default(),
+            #[cfg(test)]
+            before_is_condemned: Arc::default(),
         };
         for name in [LOCKS, FAILURES] {
             locks
@@ -120,6 +124,15 @@ impl Locks {
     }
 
     pub(super) fn is_condemned(&self, id: u64) -> Result<bool> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_is_condemned
+            .lock()
+            .map_err(|_| Error::internal())?
+            .take()
+        {
+            hook(self, id);
+        }
         match std::fs::symlink_metadata(self.condemned_path(id)?) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),

@@ -29,7 +29,7 @@ pub(super) async fn push_growth(f: &Fixture) -> String {
     git(&f.checkout, &["rev-parse", "HEAD"]).await
 }
 
-async fn root_bytes(path: &Path) -> u64 {
+pub(super) async fn root_bytes(path: &Path) -> u64 {
     directory_bytes(path, u64::MAX).await.unwrap()
 }
 
@@ -681,7 +681,7 @@ async fn metadata_only_pin_fits_without_evicting_busy_peer() {
     assert_eq!(service.git.metrics.fetches.load(SeqCst), 0);
 }
 
-async fn import_unpublished_pin(f: &Fixture, live: &Path) -> String {
+pub(super) async fn import_unpublished_pin(f: &Fixture, live: &Path) -> String {
     let oid = super::fixtures::advance_feature(f).await;
     git(
         live,
@@ -750,7 +750,7 @@ async fn warm_reflog_growth_must_fit_before_publication() {
     assert!(!live.exists());
 }
 
-async fn forced_refresh(
+pub(super) async fn forced_refresh(
     service: std::sync::Arc<Service>,
     repo: harnx_review::model::Repository,
 ) -> harnx_review::error::Result<()> {

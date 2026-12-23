@@ -8,6 +8,7 @@
 //! A refresh due only for freshness serves the current clone rather than answer `preparing`.
 
 use super::{
+    disk::is_permanent_capacity,
     jobs::{settled, Started, Work},
     now, Binding, Cache, CacheHandle, WriteLease,
 };
@@ -26,9 +27,9 @@ const TRACKING: &str = "refs/remotes/origin/";
 impl Cache {
     /// Refreshes branch heads when due (or `force`). Managed refreshes fetch in place; readers
     /// in other processes keep serving published commits meanwhile. A refresh that is only
-    /// due for freshness never fails the request for being slow: past `prepare_wait`, or
-    /// while a recent refresh failure is backing off, the current clone is served and the
-    /// job carries on.
+    /// due for freshness never fails the request for being slow or for lack of room in the
+    /// root: past `prepare_wait`, while a recent refresh failure is backing off, or when
+    /// unbound directories fill the cache, the current clone is served. A slow job carries on.
     // qual:allow(iosp) — the freshness check, the handoff and taking the lease back are one handoff sequence; the read lease must be released before waiting.
     pub async fn refresh(
         &self,
@@ -61,7 +62,7 @@ impl Cache {
         Self::hand_off(handle);
         let deadline = std::time::Instant::now() + self.config.limits.prepare_wait;
         let refreshed = match settled(outcome, deadline).await {
-            Err(error) if error.code == "preparing" => Ok(()),
+            Err(error) if error.code == "preparing" || is_permanent_capacity(&error) => Ok(()),
             refreshed => refreshed,
         };
         let reopened = self.reopen(handle).await;
