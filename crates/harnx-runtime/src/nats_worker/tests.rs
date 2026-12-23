@@ -228,8 +228,15 @@ use_tools:
     )
     .unwrap();
 
+    let mut parent_config = load_config_via_internal_pipeline(&temp.path().join("config.yaml"));
+    // Message edits launch an editor, and one installed on this machine could
+    // wait for input forever. This test binary leaves the file alone and exits:
+    // it takes the path as a filter that matches no tests.
+    let no_op_editor = std::env::current_exe().unwrap();
+    parent_config.editor = Some(no_op_editor.to_str().unwrap().to_string());
+
     SeededRemoteParentConfig {
-        parent_config: load_config_via_internal_pipeline(&temp.path().join("config.yaml")),
+        parent_config,
         temp,
     }
 }
