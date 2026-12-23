@@ -326,7 +326,7 @@ impl SnapshotSource {
                 if crate::history_projection::project_message_with_ids(
                     &group.message,
                     index,
-                    Some(&group.generated),
+                    &group.generated,
                     group.is_runtime_note,
                 )
                 .rows
