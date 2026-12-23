@@ -4,7 +4,7 @@ use harnx_runtime::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSes
 use harnx_runtime::nats_session_metadata::session_log_location;
 use harnx_runtime::nats_worker::FencedSessionLogSink;
 
-async fn install_worker_sink(harness: &RoundHarness) -> Result<Arc<NatsSessionLease>> {
+pub(super) async fn install_worker_sink(harness: &RoundHarness) -> Result<Arc<NatsSessionLease>> {
     let lease = Arc::new(
         NatsSessionLease::acquire(NatsLeaseAcquireParams {
             jetstream: harness.jetstream.clone(),
