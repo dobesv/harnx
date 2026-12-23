@@ -162,6 +162,54 @@ async fn refused_replica_raise_leaves_the_activation_stream_usable() -> Result<(
     Ok(())
 }
 
+/// While the server keeps refusing, publishes must not each ask again: one
+/// request per requested count, then another once the interval has passed.
+#[tokio::test]
+async fn refused_replica_raise_is_retried_only_after_an_interval() -> Result<()> {
+    require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let jetstream = jetstream::new(async_nats::connect(server.url()).await?);
+    let cluster = "refused_raise_retry";
+    create_single_replica_stream(&jetstream, cluster).await?;
+    let (observer, mut updates) = watch_updates(server.url(), cluster).await?;
+
+    for session in ["first", "second", "third"] {
+        publish(&jetstream, cluster, session, 3).await?;
+    }
+    assert_eq!(
+        count_updates(&observer, &mut updates).await?,
+        1,
+        "publishes inside the interval must not repeat a refused raise"
+    );
+    publish(&jetstream, cluster, "other-count", 5).await?;
+    assert_eq!(
+        count_updates(&observer, &mut updates).await?,
+        1,
+        "a different count is a different raise"
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    tokio::time::resume();
+    // The jump makes the open connections' keepalive timers fire too, so the
+    // rest of the test uses new ones.
+    let jetstream = jetstream::new(async_nats::connect(server.url()).await?);
+    let (observer, mut updates) = watch_updates(server.url(), cluster).await?;
+    for session in ["after-interval", "after-retry"] {
+        publish(&jetstream, cluster, session, 3).await?;
+    }
+    assert_eq!(
+        count_updates(&observer, &mut updates).await?,
+        1,
+        "the raise is tried once more after the interval"
+    );
+    let info = live_stream_info(&jetstream, cluster).await?;
+    assert_eq!(info.state.messages, 6, "every activation is queued");
+    Ok(())
+}
+
 /// Where the cluster can host the copies, the next publish raises the stream
 /// and the workers' consumer keeps delivering. A later caller that asks for
 /// fewer replicas leaves the stream alone.

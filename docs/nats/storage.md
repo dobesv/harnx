@@ -186,8 +186,9 @@ Harnx automatically manages the following JetStream resources:
   configured `replicas` count. A worker starting up, or a process publishing an
   activation, raises an existing stream that has fewer replicas. The shared
   consumer follows the stream's count; the server can take about 20 seconds to
-  copy it to the new peers, and it keeps delivering meanwhile. If the server refuses the raise, harnx
-  logs a warning and uses the stream at its current count.
+  copy it to the new peers, and it keeps delivering meanwhile. If the raise
+  fails, harnx logs a warning and uses the stream at its current count. Each
+  process waits 10 minutes before it tries the same raise again.
 
   Rollout note: clusters that ran an older build have a stale `worker-<id>`
   durable per worker on this stream. Those durables are inert once workers move
