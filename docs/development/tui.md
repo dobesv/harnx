@@ -85,6 +85,16 @@ Consecutive tool calls that share a coalescing key (repeated `*_session_wait` on
 
 Tests: `tool_fold/tests.rs` (classification) and `tests/tool_fold_tests.rs` (snapshots, navigation, detail, rewind/delete).
 
+### Sub-agent rows after a transcript rebuild
+
+A rebuild (compaction, session switch, turn boundary) replaces live rows with rows built from the session log, and must link each call to the same child the live events did.
+
+- **Unsuccessful calls.** Only a successful result has a top-level `sub_agent` marker. A failed or interrupted call names its child in `partial_result.sub_agent`, so `subagent_rebuild.rs::unsuccessful_subagent_item` adds a `Failed` or `Cancelled` row after the call's error. The child's monitor doesn't repaint that row (`subagent_transcript.rs::update_row`): the child's log can be empty or hold a later prompt that succeeded.
+- **Restored rows have no invocation.** A marker names the child session, not the prompt. The first progress snapshot from the owning call claims the row (`subagent_rows.rs::claim_restored_row`) instead of adding a second one.
+- **Running calls have no row.** Their next heartbeat opens one again, so a new row doesn't mean a new prompt. `MonitoredSessionState::invocation_starts` survives the rebuild, and `follow_if_newer` moves the child's monitor only to a prompt that started later.
+
+Tests: `tests/subagent_session_tests/rebuild.rs`.
+
 ### Tool confirmation modal ordering and delivery
 
 Worker-side tool-use confirmation — a middleware `confirm` interaction after durable suspension, or a saved legacy approval from a pre-middleware session — opens the TUI modal. A message-bearing decision queues the optional user message via a durable JetStream append, and the decision reply is sent only after that append commits.

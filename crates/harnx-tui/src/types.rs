@@ -765,6 +765,11 @@ impl SubAgentInvocationProgress {
 pub(super) struct MonitoredSessionState {
     pub live_events: harnx_runtime::nats_event_sink::LiveEventState,
     pub invocation_id: Option<String>,
+    /// When each invocation of this child started, dated by the first running
+    /// snapshot seen from it. Outlives the transcript rows, which a rebuild
+    /// drops for calls that have no result yet. `None` is a start too long ago
+    /// for the clock to represent, and sorts before every other start.
+    pub invocation_starts: HashMap<String, Option<Instant>>,
     pub execution_id: Option<String>,
     pub transcript: Vec<TranscriptItem>,
     pub status: SubAgentStatus,
@@ -784,6 +789,7 @@ impl MonitoredSessionState {
             execution_id: None,
             live_events: Default::default(),
             invocation_id: None,
+            invocation_starts: HashMap::new(),
             status,
             transcript_focus: None,
             scroll,

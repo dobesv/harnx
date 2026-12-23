@@ -31,6 +31,7 @@ mod session_overlay;
 mod subagent_failure;
 mod subagent_monitor;
 mod subagent_progress;
+mod subagent_rebuild;
 mod subagent_render;
 mod subagent_rows;
 mod subagent_sessions;

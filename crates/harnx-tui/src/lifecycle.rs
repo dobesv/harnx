@@ -1126,12 +1126,13 @@ pub(crate) fn messages_to_transcript_items(
     messages_to_transcript_items_for_cluster(messages, decl_map, None)
 }
 
-// qual:allow(complexity, max_function_lines=140) reason: "one arm per transcript message kind; rows carry the persisted coalesce key and owning call ID; surfaces add one row push beside the tool result"
+// qual:allow(complexity, max_function_lines=112) reason: "one arm per transcript message kind; rows carry the persisted coalesce key and owning call ID; surfaces add one row push beside the tool result"
 pub(crate) fn messages_to_transcript_items_for_cluster(
     messages: &[Message],
     decl_map: &HashMap<String, ToolDeclaration>,
     cluster: Option<&str>,
 ) -> Vec<TranscriptItem> {
+    use crate::subagent_rebuild::{push_subagent_result_items, unsuccessful_subagent_item};
     use harnx_core::message::{MessageContent, MessageRole};
     use serde_json::Value;
 
@@ -1213,37 +1214,7 @@ pub(crate) fn messages_to_transcript_items_for_cluster(
                         if let Some(key) =
                             cluster.and_then(|cluster| subagent_key_from_output(&r.output, cluster))
                         {
-                            let progress = subagent_progress_from_output(&r.output)
-                                .map(crate::types::SubAgentInvocationProgress::new);
-                            let invocation_id = progress
-                                .as_ref()
-                                .map(|progress| progress.snapshot.invocation_id.clone());
-                            let status = progress.as_ref().map_or(
-                                crate::types::SubAgentStatus::Completed,
-                                |progress| {
-                                    crate::types::SubAgentStatus::from_progress(
-                                        progress.snapshot.status,
-                                    )
-                                },
-                            );
-                            if let Some(item) =
-                                subagent_reply_item_from_output(&r.output, &key, r.call.id.clone())
-                            {
-                                if let TranscriptItem::ToolResultMarkdown { ref text, .. } = item {
-                                    let item_text = text.clone();
-                                    items.push(item);
-                                    append_markdown_links(&mut items, &item_text);
-                                } else {
-                                    items.push(item);
-                                }
-                            }
-                            items.push(TranscriptItem::SubAgentSession {
-                                key,
-                                status,
-                                invocation_id,
-                                progress,
-                                tool_call_id: r.call.id.clone(),
-                            });
+                            push_subagent_result_items(&mut items, r, key);
                             continue;
                         }
                         let raw_result_fallback = harnx_core::tool::extract_user_display_text(
@@ -1261,6 +1232,7 @@ pub(crate) fn messages_to_transcript_items_for_cluster(
                             rendered_result.as_deref(),
                             r.call.id.as_deref(),
                         ));
+                        items.extend(cluster.and_then(|c| unsuccessful_subagent_item(r, c)));
                         // Published surfaces ride the reconstructed tool
                         // result; place their rows next to it.
                         push_published_surface_items(&mut items, &r.user_surfaces);
