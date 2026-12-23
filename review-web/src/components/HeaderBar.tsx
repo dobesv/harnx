@@ -16,6 +16,8 @@ interface HeaderBarProps {
   target: ReviewTarget | null;
   diffStyle: 'split' | 'unified';
   onDiffStyleChange: (style: 'split' | 'unified') => void;
+  wrapLines: boolean;
+  onWrapLinesChange: (wrap: boolean) => void;
   liveState: LiveConnectionState;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
@@ -41,6 +43,8 @@ export function HeaderBar({
   target,
   diffStyle,
   onDiffStyleChange,
+  wrapLines,
+  onWrapLinesChange,
   liveState,
   sidebarOpen,
   onToggleSidebar,
@@ -213,6 +217,17 @@ export function HeaderBar({
                 onClick={() => onDiffStyleChange('unified')}
               >
                 Unified
+              </button>
+            </div>
+
+            <div className="rv-segmented">
+              <button
+                type="button"
+                className={wrapLines ? 'rv-seg-btn is-active' : 'rv-seg-btn'}
+                aria-pressed={wrapLines}
+                onClick={() => onWrapLinesChange(!wrapLines)}
+              >
+                Wrap lines
               </button>
             </div>
 

@@ -46,7 +46,9 @@ Plan review E2E (`review-web/tests/e2e/plan.spec.ts`) runs against `crates/harnx
 
 Packaged E2E (`review-web/tests/e2e/packaged.spec.ts`) builds and spawns `crates/harnx-review/tests/packaged_smoke_fixture.rs` against `review-web/dist`. Prerequisites: `pnpm build` already run, Playwright Chromium installed, `git` with `git-http-backend`, `PROTOC=/usr/bin/protoc` when Cargo's registry sits on a `noexec` mount (the spec defaults `PROTOC` to `/usr/bin/protoc` if unset), and pinned `nats-server` 2.15.3 on `PATH` (`.tool-versions`; e.g., `export PATH="$(asdf where nats-server)/bin:$PATH"`). Running under `umask 0002` makes the fixture's directories group-writable, as on hosts with user-private groups; harnx-review's startup under `umask 0002` is covered by `crates/harnx-review/tests/it/permissive_paths.rs`, not by this e2e.
 
-`review-web/tests/e2e/stickyFileHeader.spec.ts` answers the API in the browser, so it needs only `pnpm build` and Playwright Chromium: `pnpm exec playwright test stickyFileHeader`. Use the same approach for scroll and layout checks, which jsdom can't make.
+`stickyFileHeader.spec.ts` and `longLines.spec.ts` in `review-web/tests/e2e/` answer the API in the browser with `openMockReview()` (`mockReview.ts`), so they need only `pnpm build` and Playwright Chromium: `pnpm exec playwright test stickyFileHeader longLines`. Use the same approach for scroll and layout checks, which jsdom can't make.
+
+The diff library scrolls long lines in `[data-code]` panes inside its shadow root. `DiffScroller` (`review-web/src/lib/diffScroller.ts`) hides those panes' scroll bars and links the pane with the longest lines to `.rv-diff-scrollbar`, which sticks to the bottom of the viewport. Don't give an ancestor of the bar an `overflow` that makes it a scroll container (`clip` is fine), or it stops sticking.
 
 Preserve these client invariants in `review-web/`:
 

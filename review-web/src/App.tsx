@@ -264,6 +264,7 @@ export function App() {
   const [fileErrors, setFileErrors] = useState<Record<string, FormErrorState>>({});
 
   const [diffStyle, setDiffStyle] = useState<'split' | 'unified'>('split');
+  const [wrapLines, setWrapLines] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activeFileKey, setActiveFileKey] = useState<string | null>(null);
   const [liveState, setLiveState] = useState<LiveConnectionState>('offline');
@@ -3264,6 +3265,8 @@ export function App() {
         target={visibleTarget}
         diffStyle={diffStyle}
         onDiffStyleChange={setDiffStyle}
+        wrapLines={wrapLines}
+        onWrapLinesChange={setWrapLines}
         liveState={effectiveLiveState}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
@@ -3792,6 +3795,7 @@ export function App() {
                 pendingViewed={pendingViewed}
                 viewedBusyKeys={viewedBusyKeys}
                 diffStyle={diffStyle}
+                wrapLines={wrapLines}
                 activeFileKey={activeFileKey}
                 onToggleViewed={updateViewedState}
                 onToggleCollapse={updateViewedState}
