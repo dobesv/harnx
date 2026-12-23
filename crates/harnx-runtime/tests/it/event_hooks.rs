@@ -4,14 +4,16 @@
 
 mod tools;
 
+use harnx_core::event::{AgentEvent, AgentEventSink, NoticeEvent};
 use harnx_core::hooks::{
     EventHookDefinition, EventHookEntry, EventHookOnError, EventHooksList, HookEventKind,
     HooksConfig,
 };
 use harnx_core::middleware::MiddlewareSourceConfig;
+use harnx_core::sink::with_agent_event_sink;
 use harnx_runtime::config::{Config, ConfigLock, GlobalConfig};
 use harnx_runtime::event_hooks::{run_event_hooks, EventHookInput};
-use harnx_runtime::utils::create_abort_signal;
+use harnx_runtime::utils::{create_abort_signal, AbortSignal};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -216,6 +218,111 @@ async fn event_hooks_on_error_deny_blocks_naming_the_hook() {
         error.to_string().contains("gatekeeper"),
         "the error must name the hook: {error:#}"
     );
+}
+
+#[derive(Default)]
+struct WarningSink(std::sync::Mutex<Vec<String>>);
+
+impl AgentEventSink for WarningSink {
+    fn emit(&self, event: AgentEvent) {
+        if let AgentEvent::Notice(NoticeEvent::Warning(message)) = event {
+            self.0.lock().unwrap().push(message);
+        }
+    }
+}
+
+/// Runs one event's hooks and returns the warnings the user would see.
+async fn warnings_of(
+    event: HookEventKind,
+    entries: Vec<EventHookEntry>,
+    abort: &AbortSignal,
+) -> Vec<String> {
+    let config = config_with_hooks(event, entries);
+    let sink = Arc::new(WarningSink::default());
+    let input = EventHookInput {
+        event,
+        session_id: "test-session".to_string(),
+        cwd: std::env::temp_dir(),
+        prompt: Some("prompt".to_string()),
+        ..Default::default()
+    };
+    with_agent_event_sink(
+        sink.clone(),
+        run_event_hooks(&config, &input, abort, || async {
+            panic!("hooks without tools must not build a tool context")
+        }),
+    )
+    .await
+    .expect("a tolerated hook failure must not fail the event");
+    let warnings = sink.0.lock().unwrap().clone();
+    warnings
+}
+
+#[tokio::test]
+async fn event_hook_missing_command_warns_once_per_failed_run() {
+    for event in HookEventKind::ALL {
+        let warnings = warnings_of(
+            event,
+            vec![hook(
+                "notify",
+                "harnx-missing-hook-command --now",
+                EventHookOnError::Allow,
+            )],
+            &create_abort_signal(),
+        )
+        .await;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        for token in [event.key(), "notify", "harnx-missing-hook-command"] {
+            assert!(warnings[0].contains(token), "{token}: {warnings:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn event_hook_timeout_warns_the_user() {
+    let mut slow = hook("slow", "sleep 30", EventHookOnError::Allow);
+    if let EventHookEntry::Full(definition) = &mut slow {
+        definition.timeout = Duration::from_millis(50);
+    }
+    let warnings = warnings_of(HookEventKind::Stop, vec![slow], &create_abort_signal()).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("slow"), "{warnings:?}");
+    assert!(warnings[0].contains("timed out"), "{warnings:?}");
+}
+
+/// A script can write up to a megabyte to stderr. The end of it usually names
+/// the error, so the warning keeps that and stays short.
+#[tokio::test]
+async fn event_hook_warning_bounds_long_stderr_and_keeps_its_end() {
+    let warnings = warnings_of(
+        HookEventKind::Stop,
+        vec![hook(
+            "noisy",
+            "for i in $(seq 1 2000); do echo \"line $i\" >&2; done; echo final-cause >&2; exit 1",
+            EventHookOnError::Allow,
+        )],
+        &create_abort_signal(),
+    )
+    .await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("final-cause"), "{warnings:?}");
+    assert!(warnings[0].len() < 4096, "{} bytes", warnings[0].len());
+}
+
+/// Blocking a prompt is what the hook is for, and an interrupted hook was
+/// stopped by the user. Neither is a broken hook.
+#[tokio::test]
+async fn event_hook_block_and_interrupt_do_not_warn() {
+    let event = HookEventKind::UserPromptSubmit;
+    let block = hook("gate", "block \"not allowed\"", EventHookOnError::Allow);
+    let warnings = warnings_of(event, vec![block], &create_abort_signal()).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let abort = create_abort_signal();
+    abort.set_ctrlc();
+    let skipped = hook("skipped", "add_context x", EventHookOnError::Allow);
+    let warnings = warnings_of(event, vec![skipped], &abort).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 /// Interaction operations are intentionally not registered for event hooks:

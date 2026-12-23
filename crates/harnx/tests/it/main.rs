@@ -5,6 +5,7 @@
 mod cli_runner;
 mod dump_attachment;
 mod engine_smoke;
+mod hook_failure_e2e;
 mod interact_cli;
 mod interrupt_e2e;
 mod openai_responses_e2e;

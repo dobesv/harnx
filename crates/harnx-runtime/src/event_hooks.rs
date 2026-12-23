@@ -17,7 +17,7 @@
 //! prompt is what following hooks see, `block` stops the chain and discards
 //! all accumulated context, and the first `resume` wins — remaining Stop hooks
 //! are skipped. A failed run's effects are dropped entirely; `on_error:
-//! allow` warns and continues, `deny` (SessionStart/UserPromptSubmit only)
+//! allow` warns the user and continues, `deny` (SessionStart/UserPromptSubmit only)
 //! fails the event.
 
 mod operations;
@@ -28,7 +28,10 @@ use tools::ToolContext;
 use crate::config::{GlobalConfig, ResolvedEventHook};
 use anyhow::{anyhow, Result};
 use harnx_core::abort::wait_abort_signal;
+use harnx_core::event::{AgentEvent, NoticeEvent};
 use harnx_core::hooks::{EventHookOnError, HookEventKind};
+use harnx_core::safety::{truncate_output, TruncateOpts};
+use harnx_core::sink::emit_agent_event;
 use harnx_engine::tool::ToolEvalContext;
 use harnx_script::{
     BashKitBackend, CancellationToken, ScriptBackend, ScriptLimits, ScriptRequest, ScriptStatus,
@@ -190,10 +193,7 @@ where
             }
             Err(failure) => match hook.on_error {
                 EventHookOnError::Allow => {
-                    log::warn!(
-                        "hook '{}': run failed, effects dropped: {failure}",
-                        hook.name
-                    );
+                    report_tolerated_failure(hook, event, &failure, abort_signal);
                 }
                 EventHookOnError::Deny => {
                     return Err(anyhow!("hook '{}': {failure}", hook.name));
@@ -202,6 +202,40 @@ where
         }
     }
     Ok(outcome)
+}
+
+/// Scripts may write far more to stderr than belongs in a transcript row. The
+/// worker log keeps all of it.
+const WARNING_LIMITS: TruncateOpts = TruncateOpts {
+    offset: None,
+    limit: None,
+    head_lines: 5,
+    tail_lines: 10,
+    line_head_bytes: 300,
+    line_tail_bytes: 300,
+    max_output_bytes: 2_000,
+    marker: None,
+};
+
+/// Tell the user that a hook they configured did not run, since the turn goes
+/// on without it. One notice per failed run needs no de-duplication: lifecycle
+/// events fire per session, prompt or turn end, never per tool call. An
+/// interrupted run was stopped by the user, so it is only logged.
+fn report_tolerated_failure(
+    hook: &ResolvedEventHook,
+    event: HookEventKind,
+    failure: &str,
+    abort_signal: &AbortSignal,
+) {
+    let label = format!("{} hook '{}'", event.key(), hook.name);
+    log::warn!("{label}: run failed, effects dropped: {failure}");
+    if abort_signal.aborted() {
+        return;
+    }
+    let reason = truncate_output(failure.trim_end(), &WARNING_LIMITS);
+    emit_agent_event(AgentEvent::Notice(NoticeEvent::Warning(format!(
+        "{label} failed and was skipped: {reason}"
+    ))));
 }
 
 // qual:allow(iosp) — mirrors the middleware script runner setup so the two stay recognizably aligned; the admitted interpreter session is constructed, driven and dropped in one scope.
@@ -214,7 +248,7 @@ async fn run_one(
 ) -> std::result::Result<RunState, String> {
     // Also covers abort while the shared tool context was being built.
     if abort_signal.aborted() {
-        return Err(format!("hook '{}' interrupted", hook.name));
+        return Err("interrupted".to_string());
     }
     let tools = tools.for_hook(hook, event)?;
     let state = Arc::new(Mutex::new(RunState::default()));
@@ -242,18 +276,17 @@ async fn run_one(
         () = tokio::time::sleep(hook.timeout) => {
             cancel.cancel();
             let _ = run.await;
-            return Err(format!("hook '{}' timed out after {:?}", hook.name, hook.timeout));
+            return Err(format!("timed out after {:?}", hook.timeout));
         }
         () = wait_abort_signal(abort_signal) => {
             cancel.cancel();
             let _ = run.await;
-            return Err(format!("hook '{}' interrupted", hook.name));
+            return Err("interrupted".to_string());
         }
     };
     if result.status != ScriptStatus::Ok {
         return Err(format!(
-            "hook '{}' exited with {:?} (exit code {}): {}{}",
-            hook.name,
+            "exited with {:?} (exit code {}): {}{}",
             result.status,
             result.exit_code,
             result.error.unwrap_or_default(),

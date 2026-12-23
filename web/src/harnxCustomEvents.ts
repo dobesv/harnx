@@ -57,6 +57,12 @@ export type CompactionOutcome =
   | { status: 'compacted' }
   | { status: 'unchanged'; detail?: string };
 
+/** An advisory message from the turn. It never means that the run failed. */
+export interface SessionNotice {
+  level: 'warning' | 'error';
+  message: string;
+}
+
 export interface HarnxCustomEventCallbacks {
   onStatus: (text: string | null) => void;
   onRunFailed: (message: string) => void;
@@ -88,6 +94,8 @@ export interface HarnxCustomEventCallbacks {
   onPendingInteraction?: (interaction: PendingInteraction | null) => void;
   /** Called when an a2ui_surface CUSTOM event is received. */
   onA2uiSurface?: (surface: A2uiSurfaceEvent) => void;
+  /** Called when a notice CUSTOM event is received. */
+  onNotice?: (notice: SessionNotice) => void;
   /** Called when turn_interrupted is received. */
   onTurnInterrupted?: () => void;
   /**
@@ -550,6 +558,12 @@ const handlers: Record<string, CustomEventHandler> = {
     if (parsed) {
       callbacks.onA2uiSurface?.(parsed);
     }
+  },
+  notice: (callbacks, value) => {
+    const message = nonBlankString(eventRecord(value).message);
+    if (message === undefined) return;
+    const level = stringField(value, 'level') === 'error' ? 'error' : 'warning';
+    callbacks.onNotice?.({ level, message });
   },
   turn_interrupted: (callbacks) => {
     callbacks.onTurnInterrupted?.();

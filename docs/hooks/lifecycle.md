@@ -325,9 +325,33 @@ Hooks run sequentially in declaration order, per event:
 * The first `block` stops the chain, skips later hooks, and discards all
   accumulated context for the event.
 * The first `resume` wins; remaining `Stop` hooks are skipped.
-* With `on_error: allow` a failed run's effects are dropped and later hooks
-  still run. With `on_error: deny` the event fails with an error naming the
+* With `on_error: allow` a failed run's effects are dropped, you see a
+  [warning](#when-a-hook-fails) and later hooks still run. With `on_error: deny` the event fails with an error naming the
   hook.
+
+## When a hook fails
+
+A hook fails when its script can't finish: a command it calls doesn't exist, it
+exits nonzero, it raises an exception, its tools can't be set up or it times
+out. With `on_error: allow` (the default) the turn goes on as if the hook
+weren't configured, and you see one warning per failed run. The warning names
+the event, the hook and the reason, for example the command that wasn't found:
+
+- **CLI:** on stderr.
+- **TUI:** as a `⚠` line in the transcript.
+- **Web UI:** above the message box, until you send the next prompt.
+- **ACP clients:** as a `⚠` message.
+
+Warnings are live only. They aren't saved in the session, so reopening it
+doesn't show them again. Long script output is shortened in the warning; the
+worker log keeps all of it.
+
+A hook that calls `block` or `resume` did its job and causes no warning, and
+neither does one stopped because you interrupted the turn. With
+`on_error: deny` the failure is reported as an error instead.
+
+Scripts run in harnx's built-in Bash and Python, so programs installed on your
+machine aren't available as commands. See [Calling tools](#calling-tools).
 
 ## Where added context goes
 

@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 mod actor_unavailable;
 #[path = "ag_ui_handoff_tests.rs"]
 mod handoff_tests;
+#[path = "ag_ui_tests/hook_failure.rs"]
+mod hook_failure;
 #[path = "ag_ui_lifecycle_tests.rs"]
 mod lifecycle_tests;
 #[path = "ag_ui_tests/promptless_history.rs"]
