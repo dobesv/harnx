@@ -44,7 +44,7 @@ Use these operation-specific patterns when adding a NATS caller:
 | Invoke a tool | `rpc::request`, `RequestActivity`, and `ReplyTarget` confirm activity and acknowledge replies. Resend a completed result until receipt, never rerun the handler. A NATS 503 is not a reply receipt. |
 | Renew discovery registration | `registry::refreshes` retains a separate pending renewal future so broker latency cannot block serving requests, controls, or shutdown. |
 | Observe turn completion | Incremental transcript polling operates independently of live advisories. Durable coverage determines which prompt completed; a prior turn's advisory cannot complete an injected prompt. |
-| Consume worker activations | Reopen the durable pull stream after errors/closure; acknowledge according to the activation's durable admission and lease state. |
+| Consume worker activations | Reopen the durable pull stream after errors/closure, replacing a consumer that can no longer deliver (see [Activation consumer recovery](#activation-consumer-recovery)); acknowledge according to the activation's durable admission and lease state. |
 
 General recovery operations have a 15-second budget (`harnx_nats_common::recovery::RECOVERY_TIMEOUT`):
 the window an in-flight broker operation — a leader read, a CAS retry, an RPC
@@ -72,6 +72,40 @@ Regression coverage lives in `nats_local_server/failover.rs`,
 `harnx-nats-common/tests/it/registry_ttl/recovery.rs`. Failover tests must retain
 existing clients and in-flight work while removing the broker owner; reconnecting
 a newly constructed client alone does not establish recovery.
+
+### Activation consumer recovery
+
+Workers pull activations through a durable consumer: the shared `workers`
+consumer on `WORK_NOTIFY_<cluster>`, or a local worker's own consumer on
+`LOCAL_WORK_NOTIFY_V2`. Two faults stop deliveries for good if a worker only
+pulls again, and both leave activations queued with no receiver:
+
+- **The stream or the consumer was deleted**, for example by an operator, by a
+  cluster recovery that recreates streams, or because the consumer had no pulls
+  for its one-hour inactive threshold. Open pulls end with `consumer deleted`
+  and new ones with `no responders`.
+- **The consumer is past the end of its stream.** A cluster recovery can
+  recreate the stream, restarting its sequence numbers, while the consumer
+  keeps its old position. The broker accepts pulls and reports no error, and
+  updating the consumer keeps the position. In `nats consumer info`, the last
+  delivered stream sequence is higher than the stream's last sequence.
+
+`ActivationReceiver` (`nats_worker/activation_recovery.rs`) checks for both
+before it reopens a failed pull stream, and once a minute while one is open.
+Starting workers check the position too. For a missing stream or consumer the
+worker runs the same `ensure_activation_consumer` as at startup. For a consumer
+past the end, it deletes the consumer first, after a second reading confirms
+the position. A new consumer delivers everything still in a cluster's work
+queue, so an activation that was being handled can arrive again; the session
+lease handles that as it does any redelivery. Activations that were in a
+deleted stream are gone. If the broker doesn't answer a check, the worker keeps
+the consumer it has.
+
+The delay between attempts starts at 250 ms and doubles up to 2 seconds. A
+worker logs `worker activation stream failed; reopening: ...` as a warning for
+the first failure only (later ones at debug level), and `worker activation
+stream recovered after <n> failed attempts` once a message arrives or the
+stream stays open for 2 seconds.
 
 ### Local broker startup waits, visible status, and cancellation
 

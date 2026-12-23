@@ -1,6 +1,7 @@
 //! Worker connection, activation, and child-server configuration.
 
 use super::activation::SessionActivationRoute;
+use super::activation_recovery::CONSUMER_CHECK_INTERVAL;
 use super::activation_transport::{validate_worker_id, WORK_NOTIFY_ACK_WAIT};
 use crate::config::LOCAL_CLUSTER_KEY;
 use crate::nats_lease::NatsLeaseConfig;
@@ -167,6 +168,9 @@ pub struct WorkerDaemonConfig {
     /// processes instead of discovering independently deployed ones.
     pub manage_servers: bool,
     activation_ack_wait: Duration,
+    /// How often the open activation stream checks that its consumer can
+    /// still deliver.
+    pub(super) activation_consumer_check_interval: Duration,
     /// How long a parked busy waiter may hold an activation before handing it
     /// back to JetStream for a delayed redelivery.
     pub(super) busy_wait_max: Duration,
@@ -205,6 +209,7 @@ impl WorkerDaemonConfig {
             lease: NatsLeaseConfig::default(),
             manage_servers: false,
             activation_ack_wait: WORK_NOTIFY_ACK_WAIT,
+            activation_consumer_check_interval: CONSUMER_CHECK_INTERVAL,
             busy_wait_max: DEFAULT_BUSY_WAIT_MAX,
             busy_waiter_capacity: DEFAULT_BUSY_WAITER_CAPACITY,
             tool_reservation_ttl: Duration::from_secs(60),
@@ -282,6 +287,15 @@ impl WorkerDaemonConfig {
     pub fn with_activation_ack_wait_for_test(mut self, ack_wait: Duration) -> Self {
         assert!(ack_wait >= Duration::from_millis(3));
         self.activation_ack_wait = ack_wait;
+        self
+    }
+
+    /// Overrides how often broker-backed tests check the activation consumer.
+    // qual:test_helper
+    #[doc(hidden)]
+    pub fn with_activation_consumer_check_interval_for_test(mut self, interval: Duration) -> Self {
+        assert!(interval >= Duration::from_millis(1));
+        self.activation_consumer_check_interval = interval;
         self
     }
 

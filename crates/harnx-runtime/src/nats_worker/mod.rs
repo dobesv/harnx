@@ -27,6 +27,7 @@ mod activation_agent;
 mod activation_agent_tests;
 mod activation_delivery;
 mod activation_failure;
+mod activation_recovery;
 mod activation_transport;
 mod agent_loop;
 #[cfg(test)]
