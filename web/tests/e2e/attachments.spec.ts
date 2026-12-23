@@ -54,3 +54,43 @@ test('previewing an image leaves it attached for sending', async ({ page }) => {
   await page.keyboard.press('Escape');
   await expect(page.getByRole('group', { name: 'Pending attachments' })).toContainText('pixel.png');
 });
+
+for (const { name, type } of [
+  { name: 'image.png', type: 'image/png' },
+  { name: 'a-rather-long-file-name-that-needs-truncating.pdf', type: 'application/pdf' },
+]) {
+  test(`the chip for a pasted ${type} file keeps its parts from overlapping`, async ({ page }) => {
+    await page.goto('/agents/coding%2Fcoder/sessions/session-1?scenario=happy');
+    await page.locator('.aui-composer-input').evaluate((input, file) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.items.add(new File(['content'], file.name, { type: file.type }));
+      input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    }, { name, type });
+
+    const chip = page.locator('.aui-attachment');
+    await expect(chip.getByText(name, { exact: true })).toBeVisible();
+    // Measure what is drawn inside the thumbnail, not only its box: content
+    // that is too wide spills over the file name without moving the layout.
+    const { thumbContent, parts, bounds } = await chip.evaluate((element) => {
+      const edges = (rect: DOMRect) => ({ left: rect.left, right: rect.right });
+      const range = document.createRange();
+      range.selectNodeContents(element.querySelector('.aui-attachment-thumb')!);
+      return {
+        thumbContent: edges(range.getBoundingClientRect()),
+        parts: [...element.children].map((child) => edges(child.getBoundingClientRect())),
+        bounds: edges(element.getBoundingClientRect()),
+      };
+    });
+    expect(parts).toHaveLength(4);
+    const [thumb, ...rest] = parts;
+    expect(thumbContent.right).toBeGreaterThan(thumbContent.left);
+    expect(thumbContent.left).toBeGreaterThanOrEqual(thumb.left);
+    expect(thumbContent.right).toBeLessThanOrEqual(thumb.right);
+    let previousRight = thumb.right;
+    for (const part of rest) {
+      expect(part.left).toBeGreaterThanOrEqual(previousRight);
+      previousRight = part.right;
+    }
+    expect(previousRight).toBeLessThanOrEqual(bounds.right);
+  });
+}
