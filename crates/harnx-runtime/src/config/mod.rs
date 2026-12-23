@@ -5,6 +5,7 @@ mod bash_declaration;
 mod compaction;
 mod completion_split;
 pub(crate) mod context_size_notice;
+mod editor;
 mod env_identity;
 mod env_split;
 mod event_hooks;
@@ -192,7 +193,7 @@ __CONTEXT__
 __INPUT__
 </user_query>"#;
 
-static EDITOR: OnceLock<Option<String>> = OnceLock::new();
+static EDITOR: OnceLock<Result<String, String>> = OnceLock::new();
 
 use harnx_core::agent_config::{normalize_toolset_value, split_tool_selectors, ToolsetValue};
 
@@ -966,20 +967,18 @@ impl Config {
     }
 
     pub fn editor(&self) -> Result<String> {
-        EDITOR.get_or_init(move || {
-            let editor = self.editor.clone()
-                .or_else(|| env::var("VISUAL").ok().or_else(|| env::var("EDITOR").ok()))
-                .unwrap_or_else(|| {
-                    if cfg!(windows) {
-                        "notepad".to_string()
-                    } else {
-                        "nano".to_string()
-                    }
-                });
-            which::which(&editor).ok().map(|_| editor)
-        })
-        .clone()
-        .ok_or_else(|| anyhow!("Editor not found. Please add the `editor` configuration or set the $EDITOR or $VISUAL environment variable."))
+        EDITOR
+            .get_or_init(|| {
+                editor::resolve_editor(
+                    self.editor.as_deref(),
+                    env::consts::OS,
+                    |name| env::var(name).ok(),
+                    |editor| which::which(editor).is_ok(),
+                )
+                .map_err(|err| err.to_string())
+            })
+            .clone()
+            .map_err(|err| anyhow!(err))
     }
 
     pub fn sync_models_url(&self) -> String {
