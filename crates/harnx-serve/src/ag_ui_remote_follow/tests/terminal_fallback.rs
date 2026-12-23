@@ -116,9 +116,15 @@ async fn remote_nats_ordinary_worker_lease_loss_emits_worker_lost_error() {
     let lost_at = tokio::time::Instant::now();
     worker.release().await.unwrap();
     let events = reader.finish().await;
-    // The first absent poll can happen immediately after release. Remaining
-    // polls must still span the ordinary worker-loss window, not the watchdog.
-    assert!(lost_at.elapsed() >= LEASE_POLL_INTERVAL * (LEASE_ABSENT_THRESHOLD as u32 - 1));
+    // The remaining polls must still span the ordinary worker-loss window, not
+    // the watchdog. The first absent poll can already be running at the
+    // release: its tick came earlier, but it reads the log before the lease.
+    // The interval that starts at that tick doesn't count.
+    let elapsed = lost_at.elapsed();
+    assert!(
+        elapsed >= LEASE_POLL_INTERVAL * (LEASE_ABSENT_THRESHOLD as u32 - 2),
+        "worker reported lost after {elapsed:?}"
+    );
     let state = delivery.lock().unwrap();
     let settled = state.settlement.as_ref().unwrap();
     assert_eq!(
