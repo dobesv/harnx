@@ -211,6 +211,51 @@ async fn retained_last_resort_keeps_an_honest_retention_claim() -> Result<()> {
     retained_fallback(true).await
 }
 
+/// A result as the engine records it: images copied into `content`, their
+/// payloads redacted in `output`.
+fn with_extracted_images(mut result: ToolOutput) -> Result<ToolOutput> {
+    result.content = harnx_engine::media::extract_image_parts(&result.output)?;
+    harnx_engine::media::redact_image_data(&mut result.output);
+    Ok(result)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_original_leaves_out_user_only_images() -> Result<()> {
+    let Some(session) = SmallBrokerSession::start("user-images").await? else {
+        return Ok(());
+    };
+    let owner = SessionRef::new(None, "user-images".into())?;
+    let image = |data: &str, audience: &str| {
+        json!({"type": "image", "data": data, "mimeType": "image/png",
+               "annotations": {"audience": [audience]}})
+    };
+    let text = json!({"type": "text", "text": "x".repeat(70_000)});
+    let (first, last) = (
+        image("Zmlyc3Q=", "assistant"),
+        image("bGFzdA==", "assistant"),
+    );
+    let mut original = output("call", 0);
+    original.output = json!({"content": [text.clone(), first.clone(), image("cHJpdmF0ZQ==", "user"), last.clone()]});
+    let mut visible = output("call", 0);
+    visible.output = json!({"content": [text, first, last]});
+    let (original, visible) = (
+        with_extracted_images(original)?,
+        with_extracted_images(visible)?,
+    );
+    assert_eq!((original.content.len(), visible.content.len()), (3, 2));
+
+    session.append(&entry(vec![original])).await?;
+
+    let url = retained_url(&owner, &visible);
+    let retained =
+        harnx_runtime::nats_attachments::get_session_attachment(&session.js, 1, &url).await?;
+    assert!(
+        retained.is_some(),
+        "both forms of the user-only image are dropped, and only that image"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_original_leaves_out_user_only_data() -> Result<()> {
     let Some(session) = SmallBrokerSession::start("user-only").await? else {

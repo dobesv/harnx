@@ -11,8 +11,9 @@
 use anyhow::Result;
 use async_nats::jetstream;
 use harnx_core::cid_url::SessionRef;
+use harnx_core::message::MessageContentPart;
 use harnx_core::session::{SessionLogEntry, ToolOutput};
-use harnx_core::tool_audience::without_user_only_blocks;
+use harnx_core::tool_audience::{is_user_only_block, without_user_only_blocks};
 use harnx_toolset_server::reply_limits::{
     full_size_error_message, minimal_size_error_message, short_size_error_message,
     SessionAttachments,
@@ -138,11 +139,46 @@ impl<'a> ToolResultsBudget<'a> {
 fn model_visible_bytes(output: &ToolOutput) -> Result<Vec<u8>> {
     let visible = ToolOutput {
         output: without_user_only_blocks(&output.output).into_owned(),
+        content: model_visible_images(output),
         markdown: None,
         user_surfaces: Vec::new(),
         ..output.clone()
     };
     Ok(serde_json::to_vec(&visible)?)
+}
+
+/// The images in `content` whose source block isn't addressed only to the
+/// user. An extracted image carries no audience, but extraction leaves its
+/// block in `output` (payload redacted), so the two match up by position. If
+/// they no longer do, any image could be the private one: keep none.
+fn model_visible_images(output: &ToolOutput) -> Vec<MessageContentPart> {
+    let blocks = output
+        .output
+        .get("content")
+        .and_then(serde_json::Value::as_array);
+    let visible: Vec<bool> = blocks
+        .into_iter()
+        .flatten()
+        .filter(|block| is_image_source(block))
+        .map(|block| !is_user_only_block(block))
+        .collect();
+    if visible.iter().all(|visible| *visible) {
+        return output.content.clone();
+    }
+    if visible.len() != output.content.len() {
+        return Vec::new();
+    }
+    let images = output.content.iter().zip(visible);
+    images
+        .filter(|(_, visible)| *visible)
+        .map(|(image, _)| image.clone())
+        .collect()
+}
+
+/// Whether the engine extracts an image from this `output.content` block.
+fn is_image_source(block: &serde_json::Value) -> bool {
+    harnx_engine::media::extract_image_parts(&serde_json::json!({"content": [block]}))
+        .is_ok_and(|images| !images.is_empty())
 }
 
 /// The same recoverable shape the engine builds for a failed tool call, so a
@@ -478,5 +514,20 @@ mod tests {
             );
             assert_eq!(total, serialized_len(&entry).unwrap());
         }
+    }
+
+    #[test]
+    fn unmatched_images_are_dropped_only_beside_a_user_only_image() {
+        let image = |audience: &str| {
+            json!({"type": "image", "data": "aGk=", "mimeType": "image/png",
+                   "annotations": {"audience": [audience]}})
+        };
+        let mut result = output("a", json!({"content": [image("assistant"), image("user")]}));
+        result.content = harnx_engine::media::extract_image_parts(&result.output).unwrap();
+        result.content.pop();
+        assert_eq!(model_visible_images(&result), Vec::new());
+
+        result.output = json!({"content": []});
+        assert_eq!(model_visible_images(&result), result.content);
     }
 }
