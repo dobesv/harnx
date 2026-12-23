@@ -76,9 +76,10 @@ impl ToolRoundPersistence {
 /// transcript captures the request even on crash/interrupt), runs
 /// `eval_tool_calls`, then writes the matching `ToolResults` entry.
 ///
-/// On eval failure, synthesizes one error-output `ToolResult` per
-/// call, writes those to keep the log well-formed, and returns the
-/// original error.  Skips both writes entirely when `dry_run` is set.
+/// On eval failure, writes one `ToolResult` per call to keep the log
+/// well-formed, and returns the original error.  A call the round already
+/// recorded durably keeps its result; the others get a synthesized error.
+/// Skips both writes entirely when `dry_run` is set.
 pub async fn execute_tool_round(
     params: ToolRoundParams<'_>,
     tool_calls: Vec<ToolCall>,
@@ -168,10 +169,10 @@ pub async fn execute_tool_round_with_persistence(
             calls: &tool_calls,
             eval: &eval_ctx,
             abort: abort_signal,
+            durable: durable.as_ref(),
         },
         to_eval,
         &refused,
-        durable.as_ref(),
     )
     .await?;
     anyhow::ensure!(!abort_signal.aborted(), "interrupted during tool execution");
@@ -358,15 +359,15 @@ struct ToolFailure<'a> {
     calls: &'a [ToolCall],
     eval: &'a ToolEvalContext,
     abort: &'a harnx_core::abort::AbortSignal,
+    durable: Option<&'a crate::interaction_checkpoint::live::DurableRound>,
 }
 
 async fn evaluate_round(
     failure: ToolFailure<'_>,
     calls: Vec<ToolCall>,
     refused: &[ToolResult],
-    durable: Option<&crate::interaction_checkpoint::live::DurableRound>,
 ) -> Result<Vec<ToolResult>> {
-    let evaluation = match durable {
+    let evaluation = match failure.durable {
         Some(round) => {
             round.complete_refused(refused, failure.eval).await?;
             round.evaluate(failure.eval, calls, failure.abort).await
@@ -392,8 +393,7 @@ async fn fail_tool_round(
         "interrupted during tool execution"
     );
     if !failure.config.read().dry_run {
-        persist_failed_tool_results(failure.config, failure.calls.to_vec(), failure.eval, &error)
-            .await?;
+        persist_failed_tool_results(&failure, &error).await?;
     }
     Err(error)
 }
@@ -405,26 +405,49 @@ fn terminal_tool_interruption(
     abort.aborted() || error.is::<harnx_engine::tool::ToolInputRequiredError>()
 }
 
+/// The results a failed round's calls recorded before it failed. Their side
+/// effects happened, so the model must not be told those calls failed too.
+///
+/// A handoff is left out: it only takes effect once its round succeeds. Its
+/// recorded result would claim a transfer the failure prevented, and would
+/// select it for recovery to dispatch after the turn has already failed.
+async fn recorded_results(failure: &ToolFailure<'_>) -> Vec<ToolResult> {
+    let Some(round) = failure.durable else {
+        return Vec::new();
+    };
+    let mut recorded = round.completed().await.unwrap_or_else(|error| {
+        log::warn!("failed tool round could not read its recorded results: {error:#}");
+        Vec::new()
+    });
+    recorded.retain(|result| crate::handoff_result::effective_switch(result).is_none());
+    recorded
+}
+
 async fn persist_failed_tool_results(
-    config: &GlobalConfig,
-    tool_calls: Vec<ToolCall>,
-    eval_ctx: &ToolEvalContext,
+    failure: &ToolFailure<'_>,
     error: &anyhow::Error,
 ) -> Result<()> {
-    let fallback = tool_calls
-        .into_iter()
-        .map(|call| {
-            ToolResult::new(
-                call,
-                serde_json::json!({
-                    "error": format!("tool execution failed: {error:#}")
-                }),
-            )
-        })
+    // Boxed so the log and checkpoint reads stay out of the tool round's frame.
+    let mut recorded = Box::pin(recorded_results(failure)).await;
+    let fallback = failure
+        .calls
+        .iter()
+        .map(
+            |call| match recorded.iter().position(|result| result.call == *call) {
+                Some(index) => recorded.swap_remove(index),
+                None => ToolResult::new(
+                    call.clone(),
+                    serde_json::json!({
+                        "error": format!("tool execution failed: {error:#}")
+                    }),
+                ),
+            },
+        )
         .collect();
-    let fallback = populate_result_markdown(fallback, eval_ctx);
+    let fallback = populate_result_markdown(fallback, failure.eval);
     let persistence = {
-        config
+        failure
+            .config
             .write()
             .prepare_session_tool_results(&fallback)
             .map_err(|persist_error| {
