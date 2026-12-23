@@ -84,25 +84,20 @@ fn parse_custom_headers(
 }
 
 pub async fn build_transport(cli: &Cli) -> Result<StreamableHttpClientTransport<reqwest::Client>> {
-    let client = stdio_http_client(cli).await?;
+    let client = plain_http_client(cli).await?;
     let config = config_from_cli(cli)?;
 
     Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
-/// The `--mcp-stdio` plain client keeps reqwest's default redirect policy,
-/// as it had before shared NATS mode.
-async fn stdio_http_client(cli: &Cli) -> Result<reqwest::Client> {
-    plain_http_client(cli, reqwest::redirect::Policy::default()).await
-}
-
-/// The plain (non-OAuth) HTTP client: optional mTLS identity and extra CA,
-/// with the caller's redirect policy.
-async fn plain_http_client(
-    cli: &Cli,
-    redirect: reqwest::redirect::Policy,
-) -> Result<reqwest::Client> {
-    let mut client_builder = reqwest::Client::builder().redirect(redirect);
+/// The plain (non-OAuth) HTTP client: optional mTLS identity and extra CA.
+///
+/// It refuses every redirect, as native mode and client-credentials mode do.
+/// reqwest strips only standard sensitive headers when it follows a
+/// cross-origin redirect, so a `--header` API key would go to the new host,
+/// and a 307 or 308 would replay the tool-call arguments there too.
+async fn plain_http_client(cli: &Cli) -> Result<reqwest::Client> {
+    let mut client_builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
 
     match (&cli.tls_cert, &cli.tls_key) {
         (Some(cert_path), Some(key_path)) => {
@@ -179,10 +174,7 @@ async fn static_credential_parts(cli: &Cli) -> Result<SharedUpstreamParts> {
     let auth: Arc<dyn UpstreamAuth> = Arc::new(auth);
     Ok(SharedUpstreamParts {
         http: AuthenticatedHttp {
-            // Shared mode is new: it refuses every redirect, as native
-            // mode and client-credentials mode do, so the bearer token and
-            // `--header` values only ever reach the configured endpoint.
-            http: plain_http_client(cli, reqwest::redirect::Policy::none()).await?,
+            http: plain_http_client(cli).await?,
             auth,
         },
         config,
@@ -423,7 +415,7 @@ fn oauth_transport_config(cli: &Cli, mcp: &Url) -> Result<StreamableHttpClientTr
 }
 
 #[cfg(test)]
-mod shared_redirect_tests;
+mod redirect_tests;
 
 #[cfg(test)]
 mod tests {
