@@ -183,7 +183,11 @@ Harnx automatically manages the following JetStream resources:
   All cluster workers bind to one shared durable pull consumer; per-worker
   durables would have overlapping filters and be rejected by the work-queue
   stream. The session lease deduplicates dispatch. Honours the cluster's
-  configured `replicas` count.
+  configured `replicas` count. A worker starting up, or a process publishing an
+  activation, raises an existing stream that has fewer replicas. The shared
+  consumer follows the stream's count; the server can take about 20 seconds to
+  copy it to the new peers, and it keeps delivering meanwhile. If the server refuses the raise, harnx
+  logs a warning and uses the stream at its current count.
 
   Rollout note: clusters that ran an older build have a stale `worker-<id>`
   durable per worker on this stream. Those durables are inert once workers move
@@ -272,7 +276,8 @@ error rather than silently falling back to R1.
 cluster's actual configured value at the point they touch a bucket; if
 reconcile lowered on request, one of those callers could silently downgrade
 an already-correctly-replicated bucket's fault tolerance. Genuinely scaling
-a bucket down requires recreating it.
+a bucket down requires recreating it. The cluster activation stream
+(`WORK_NOTIFY_<cluster>`) follows the same rule.
 
 ### Upgrading to shared session streams
 

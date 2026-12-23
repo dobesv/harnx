@@ -116,20 +116,38 @@ pub async fn reconcile_bucket(
     num_replicas: usize,
     configure: impl FnOnce(&mut stream::Config),
 ) -> Result<()> {
-    let stream_name = format!("KV_{bucket}");
-    let current = fetch_stream_config(jetstream, &stream_name).await?;
+    reconcile_stream(jetstream, &format!("KV_{bucket}"), num_replicas, configure).await
+}
+
+/// [`reconcile_bucket_replicas`] for a stream that isn't a KV bucket's, named
+/// by its full stream name.
+pub async fn reconcile_stream_replicas(
+    jetstream: &jetstream::Context,
+    stream_name: &str,
+    num_replicas: usize,
+) -> Result<()> {
+    reconcile_stream(jetstream, stream_name, num_replicas, |_| {}).await
+}
+
+async fn reconcile_stream(
+    jetstream: &jetstream::Context,
+    stream_name: &str,
+    num_replicas: usize,
+    configure: impl FnOnce(&mut stream::Config),
+) -> Result<()> {
+    let current = fetch_stream_config(jetstream, stream_name).await?;
     let current_replicas = current.num_replicas;
     let mut config = current.clone();
     configure(&mut config);
     if num_replicas > current_replicas {
         config.num_replicas = num_replicas;
     } else if should_log_declined_lowering(current_replicas, num_replicas) {
-        decline_lowering_replicas(bucket, current_replicas, num_replicas);
+        decline_lowering_replicas(stream_name, current_replicas, num_replicas);
     }
     if config == current {
         return Ok(());
     }
-    update_stream_reporting_replicas(jetstream, &stream_name, config, current_replicas).await
+    update_stream_reporting_replicas(jetstream, stream_name, config, current_replicas).await
 }
 
 /// Bring an existing bucket's stream up to the requested TTL, and raise
@@ -151,7 +169,7 @@ async fn reconcile_bucket_config(
     let current_replicas = config.num_replicas;
     let raise_replicas = num_replicas > current_replicas;
     if should_log_declined_lowering(current_replicas, num_replicas) {
-        decline_lowering_replicas(bucket, current_replicas, num_replicas);
+        decline_lowering_replicas(&stream_name, current_replicas, num_replicas);
     }
     if config.max_age == ttl && !raise_replicas {
         return Ok(());
@@ -169,9 +187,13 @@ async fn reconcile_bucket_config(
     update_stream_reporting_replicas(jetstream, &stream_name, config, current_replicas).await
 }
 
-fn decline_lowering_replicas(bucket: &str, current_replicas: usize, requested_replicas: usize) {
+fn decline_lowering_replicas(
+    stream_name: &str,
+    current_replicas: usize,
+    requested_replicas: usize,
+) {
     log::debug!(
-        "bucket '{bucket}' has {current_replicas} replicas; declining to lower to the requested {requested_replicas} (replicas never go down through reconcile — recreate the bucket to scale down deliberately)"
+        "stream '{stream_name}' has {current_replicas} replicas; declining to lower to the requested {requested_replicas} (replicas never go down through reconcile — recreate the stream to scale down deliberately)"
     );
 }
 

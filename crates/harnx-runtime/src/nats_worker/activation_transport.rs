@@ -128,7 +128,51 @@ fn sanitize_name_component(value: &str) -> String {
         .collect()
 }
 
+/// Open the cluster's activation stream, creating it with `num_replicas` or
+/// raising an existing stream to that count.
 async fn ensure_notify_stream(
+    jetstream: &jetstream::Context,
+    cluster: &str,
+    subject: &str,
+    num_replicas: usize,
+) -> Result<jetstream::stream::Stream> {
+    let stream = open_or_create_notify_stream(jetstream, cluster, subject, num_replicas).await?;
+    raise_notify_stream_replicas(jetstream, &stream, num_replicas).await;
+    Ok(stream)
+}
+
+/// Raise (never lower) the stream's replica count. The shared consumer sets
+/// no count of its own, so it follows the stream's.
+///
+/// The lookup that opened the stream already carries its configuration, so a
+/// publish to a stream that needs no raise costs no extra request.
+async fn raise_notify_stream_replicas(
+    jetstream: &jetstream::Context,
+    stream: &jetstream::stream::Stream,
+    num_replicas: usize,
+) {
+    let config = &stream.cached_info().config;
+    if num_replicas <= config.num_replicas {
+        return;
+    }
+    let name = &config.name;
+    let raised = harnx_metrics::time_nats_operation(
+        "stream_update",
+        harnx_nats_common::registry::reconcile_stream_replicas(jetstream, name, num_replicas),
+    )
+    .await;
+    if let Err(error) = raised {
+        // The stream still queues activations at its current count, so a
+        // cluster that can't place more replicas, or a connection that may
+        // not update streams, loses fault tolerance rather than activations.
+        log::warn!(
+            "could not raise activation stream '{name}' from {} to {num_replicas} replicas; using it as it is: {error:#}",
+            config.num_replicas
+        );
+    }
+}
+
+async fn open_or_create_notify_stream(
     jetstream: &jetstream::Context,
     cluster: &str,
     subject: &str,
