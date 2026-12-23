@@ -5,6 +5,10 @@ use serde_json::json;
 
 const WRAPPED: &str = "<think>\nplanning\n</think>\n\nanswer";
 
+fn project(message: &Message) -> ProjectedMessage {
+    project_message(&mut message.clone(), 0, &mut StableIds::for_messages())
+}
+
 #[test]
 fn splits_consecutive_writer_wrappers_without_trimming_answer() {
     assert_eq!(
@@ -61,7 +65,7 @@ fn literal_assistant_tags_and_non_assistant_text_are_unchanged() {
 }
 
 fn assert_kept(role: MessageRole, text: &str) {
-    let projected = project_message(&Message::new(role, MessageContent::Text(text.into())), 0);
+    let projected = project(&Message::new(role, MessageContent::Text(text.into())));
     assert_eq!(projected.rows.len(), 1);
     assert_eq!(
         serde_json::to_value(&projected.rows[0]).unwrap()["content"],
@@ -73,12 +77,12 @@ fn assert_kept(role: MessageRole, text: &str) {
 #[test]
 fn tool_rounds_split_prose_without_changing_calls_results_or_arguments() {
     let mut message = tool_round();
-    let wrapped = project_message(&message, 0);
+    let wrapped = project(&message);
     let MessageContent::ToolCalls(calls) = &mut message.content else {
         unreachable!()
     };
     calls.text = "answer".into();
-    let plain = project_message(&message, 0);
+    let plain = project(&message);
     assert_eq!(
         wrapped.rows.len(),
         2,
@@ -136,7 +140,7 @@ fn runtime_note_web_cap_counts_scalars_and_does_not_change_message_or_legacy_dis
         let text = format!("[Runtime note] Started sub-agent '{agent}' in session child.");
         let message = Message::new(MessageRole::User, MessageContent::Text(text.clone()))
             .with_id("runtime-note-v1-cap");
-        let projected = project_message(&message, 0);
+        let projected = project(&message);
         let (_, label) = projected.runtime_note.unwrap();
         let legacy = harnx_core::runtime_note::compact_display(&text).unwrap();
         assert_eq!(legacy.chars().count(), length);

@@ -157,7 +157,7 @@ async fn runtime_notes_original_provenance_matches_materialized_streamed_and_arc
         let projected = project_message_with_ids(
             &group.message,
             ordinal,
-            Some(&group.generated),
+            &group.generated,
             group.is_runtime_note,
         );
         stream_notes.extend(projected.runtime_note);
@@ -225,7 +225,7 @@ async fn runtime_notes_streamed_wire_units_close_before_adjacent_start_snapshot_
             let projected = project_message_with_ids(
                 &group.message,
                 index,
-                Some(&group.generated),
+                &group.generated,
                 group.is_runtime_note,
             );
             expected.messages.extend(projected.rows);
