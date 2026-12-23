@@ -90,6 +90,11 @@ to start their servers.
 - **Match patterns ignored for startup:** Tool-server selection ignores
   middleware `match` regexes. Sessions may call matching tools at any point, so
   required servers start on session activation and stay ready.
+- **Direct tool commands:** `harnx call tool` and `harnx call bash` (and the
+  TUI's `.call tool` and `.call bash`) start helper servers too, for the
+  selected agent's middleware, or for global and tool-server middleware when no
+  agent is selected. Hook helper servers aren't started, because these commands
+  don't run lifecycle hooks.
 - **Server lifecycle:** Servers started for middleware are reference-counted
   and linger after turns and sessions exactly like servers started for agent
   `use_tools`.

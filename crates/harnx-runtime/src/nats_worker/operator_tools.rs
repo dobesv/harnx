@@ -253,12 +253,7 @@ async fn admit_operator_call(
 ) -> Result<()> {
     use crate::nats_session_metadata::{CallTimeoutOverride, RunLimitsRecord};
     let snapshot = config.read().clone();
-    if !matches!(
-        request.command,
-        crate::operator_tools::OperatorToolCommand::Call { .. }
-            | crate::operator_tools::OperatorToolCommand::Bash { .. }
-    ) || snapshot.run_context.is_some()
-    {
+    if !request.command.executes_tools() || snapshot.run_context.is_some() {
         return Ok(());
     }
     // Only an explicit operator CALL/BASH is a frontend boundary. Keep any
@@ -290,20 +285,12 @@ struct OperatorExecution<'a> {
     abort: &'a crate::utils::AbortSignal,
 }
 
-async fn execute_claimed(
-    execution: OperatorExecution<'_>,
-    claim: &Claim,
-) -> Result<OperatorToolReply> {
-    let OperatorExecution {
-        runtime,
-        config,
-        request,
-        abort,
-    } = execution;
-    tokio::select! {
-        _ = super::daemon_background::await_initial_background_services(&runtime.background_services_attempted) => {},
-        _ = crate::utils::wait_abort_signal(abort) => anyhow::bail!("Operator tool command cancelled"),
-    }
+/// The selectors that start servers for one command, and the selectors that
+/// admit what it may call.
+fn command_selectors(
+    config: &crate::config::GlobalConfig,
+    request: &OperatorToolRequest,
+) -> (Vec<String>, Vec<String>) {
     let tools_enabled = request.tool_use && config.read().tool_use;
     let agent_use_tools = if tools_enabled {
         request
@@ -315,7 +302,7 @@ async fn execute_claimed(
     };
     // #2630: Bash commands keep startup claims distinct from admission.
     // Claims only hint which servers to start; admission is authorization.
-    let (claim_selectors, admission_selectors) = match &request.command {
+    let (mut claim_selectors, admission_selectors) = match &request.command {
         crate::operator_tools::OperatorToolCommand::Bash { selection, .. } if tools_enabled => {
             let bash_tools = config.read().extract_agent().bash_tools();
             crate::operator_tools::bash_selection_selectors(
@@ -336,6 +323,36 @@ async fn execute_claimed(
             (selectors.clone(), selectors)
         }
     };
+    // A call runs the session's middleware chain, whose helper tools can live
+    // on servers no selector above names. They join only the startup claims:
+    // admission still decides what the operator may call. A script's own `bash`
+    // call always reaches the chain, but a direct call is refused before it when
+    // nothing is admitted.
+    let runs_middleware = match &request.command {
+        crate::operator_tools::OperatorToolCommand::Call { .. } => !admission_selectors.is_empty(),
+        command => command.executes_tools(),
+    };
+    if tools_enabled && runs_middleware {
+        claim_selectors.extend(config.read().middleware_tool_selectors());
+    }
+    (claim_selectors, admission_selectors)
+}
+
+async fn execute_claimed(
+    execution: OperatorExecution<'_>,
+    claim: &Claim,
+) -> Result<OperatorToolReply> {
+    let OperatorExecution {
+        runtime,
+        config,
+        request,
+        abort,
+    } = execution;
+    tokio::select! {
+        _ = super::daemon_background::await_initial_background_services(&runtime.background_services_attempted) => {},
+        _ = crate::utils::wait_abort_signal(abort) => anyhow::bail!("Operator tool command cancelled"),
+    }
+    let (claim_selectors, admission_selectors) = command_selectors(config, request);
     let package = config.read().active_package();
     let servers = super::daemon_background::tool_servers_for_view(
         &config.read(),
@@ -515,6 +532,10 @@ impl OperatorExecution<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "operator_tools/selector_tests.rs"]
+mod selector_tests;
 
 #[cfg(test)]
 #[path = "operator_tools/admission_tests.rs"]

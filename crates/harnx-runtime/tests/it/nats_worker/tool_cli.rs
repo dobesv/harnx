@@ -621,6 +621,8 @@ impl Harness {
 
 #[path = "tool_cli/bash.rs"]
 mod bash;
+#[path = "tool_cli/middleware_helpers.rs"]
+mod middleware_helpers;
 
 async fn assert_closed_reservation(h: &Harness) -> Result<()> {
     let mut config = h.config.read().clone();

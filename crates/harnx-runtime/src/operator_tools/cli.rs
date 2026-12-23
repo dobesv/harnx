@@ -130,6 +130,22 @@ pub fn ensure_current(
     Ok(())
 }
 
+/// The view to reserve for one command: its admission view plus the helper
+/// tools of the middleware its calls run through, so their servers start too.
+/// Keep passing the admission view to [`run_reserved_tool_command`]; helper
+/// tools must not become callable. An empty view still starts nothing.
+pub fn reservation_claims(
+    config: &Config,
+    command: &OperatorToolCommand,
+    admission: &ToolReservationView,
+) -> ToolReservationView {
+    let mut claims = admission.clone();
+    if config.tool_use && command.executes_tools() && !claims.use_tools.is_empty() {
+        claims.use_tools.extend(config.middleware_tool_selectors());
+    }
+    claims
+}
+
 pub async fn run_reserved_tool_command(
     reservation: &ToolReservationHandle,
     view: &ToolReservationView,
@@ -142,11 +158,7 @@ pub async fn run_reserved_tool_command(
         .clone()
         .context("Tool reservation is unavailable")?;
     let mut config = reservation.config().clone();
-    let executes_tools = matches!(
-        command,
-        OperatorToolCommand::Call { .. } | OperatorToolCommand::Bash { .. }
-    );
-    if executes_tools && config.run_context.is_none() {
+    if command.executes_tools() && config.run_context.is_none() {
         config.run_context = Some(reservation.admit_external_call().await?);
     }
     // #2630: agentless Bash evaluates on a command-scoped context with the

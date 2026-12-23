@@ -8,7 +8,7 @@ use harnx_runtime::{
     nats_worker::tool_reservation::ToolReservationView,
     operator_tools::{
         cli::{
-            run_named_tool_command, run_reserved_tool_command, NamedToolTarget,
+            reservation_claims, run_named_tool_command, run_reserved_tool_command, NamedToolTarget,
             ToolCommandExecution,
         },
         BashToolSelection, OperatorToolCommand, OperatorToolReply,
@@ -254,9 +254,10 @@ async fn execute_reserved(
     timeout: Duration,
 ) -> Result<OperatorToolReply> {
     let view = reservation_view(execution.command);
+    let claims = reservation_claims(&config, execution.command, &view);
     let mut reservation = tokio::time::timeout(
         worker_activation_budget(),
-        ToolReservationHandle::open(config, route, view.clone()),
+        ToolReservationHandle::open(config, route, claims),
     )
     .await
     .context("Tool reservation startup timed out")??;

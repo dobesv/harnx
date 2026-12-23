@@ -48,6 +48,14 @@ pub enum OperatorToolCommand {
     },
 }
 
+impl OperatorToolCommand {
+    /// Whether the command runs tools, and so the middleware chain, rather
+    /// than only inspecting the catalog.
+    pub(crate) fn executes_tools(&self) -> bool {
+        matches!(self, Self::Call { .. } | Self::Bash { .. })
+    }
+}
+
 /// Rerun input one operator `call` carries beside its arguments (decision 11):
 /// the accepted response to the tool's latest input challenge, keyed by the
 /// challenge key, plus the tool's opaque request state. The CLI/TUI fill it
