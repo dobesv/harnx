@@ -311,6 +311,7 @@ async fn append_handoff_tool_results(
             markdown: None,
             content: vec![],
             user_surfaces: vec![],
+            coalesce_key: None,
             switch_agent: Some(SwitchAgentData {
                 agent: "atlas".into(),
                 prompt: "execute plan".into(),
@@ -338,6 +339,7 @@ async fn fixture_1_setup(t: &TwoBackends) -> Result<InteractionOwnedSetup> {
             markdown: None,
             content: vec![],
             user_surfaces: vec![],
+            coalesce_key: None,
             switch_agent: None,
         },
         private_snapshot: "snap-1".into(),

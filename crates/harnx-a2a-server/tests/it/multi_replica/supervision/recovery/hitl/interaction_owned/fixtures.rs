@@ -38,6 +38,7 @@ async fn selected_results(
             markdown: None,
             content: vec![],
             user_surfaces: vec![],
+            coalesce_key: None,
             switch_agent: Some(SwitchAgentData {
                 agent: "target".into(),
                 prompt: "execute plan".into(),

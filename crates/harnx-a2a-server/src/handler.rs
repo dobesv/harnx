@@ -9,9 +9,9 @@ use crate::{
 };
 use a2a_lf::*;
 use a2a_server_lf::middleware::ServiceParams;
-use futures::StreamExt;
+use futures::{future::BoxFuture, StreamExt};
 use harnx_runtime::NatsSession;
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 mod admission;
 mod backend;
@@ -25,6 +25,21 @@ mod wait;
 pub use backend::{Backend, BackendConfig};
 pub use errors::PERMISSION_DENIED_CODE;
 use errors::{map_error, not_found};
+
+/// Start a future on the heap, for an awaiting caller to hold by pointer.
+///
+/// An unoptimized build gives every future a function creates its own place in
+/// that function's stack frame, so each caller in a chain pays for a future's
+/// size several times over. Admission awaits recovery, the session log and the
+/// broker in one task, and inline futures there nearly fill a worker thread's
+/// stack; overflowing it aborts the process.
+///
+/// `start` is called in this function's frame, which is gone by the time the
+/// future is polled. `Box::pin(call())` in the caller would leave the unboxed
+/// future's place in the caller's own frame.
+fn off_stack<F: Future>(start: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(start())
+}
 
 struct Admission {
     snapshot: TaskRecord,
@@ -126,7 +141,16 @@ impl HarnxHandler {
             .ok_or_else(not_found)?;
         Ok(self.backend.runner.live_record(&self.export, record).await)
     }
-    async fn reconcile(
+    /// Every admission path can end in recovery, so its callers hold it by
+    /// pointer; see [`off_stack`].
+    fn reconcile<'a>(
+        &'a self,
+        owner: &'a RequestIdentity,
+        record: TaskRecord,
+    ) -> BoxFuture<'a, Result<TaskRecord, A2AError>> {
+        off_stack(|| self.reconcile_record(owner, record))
+    }
+    async fn reconcile_record(
         &self,
         owner: &RequestIdentity,
         record: TaskRecord,

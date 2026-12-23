@@ -52,6 +52,14 @@ distinct ways, and the three need different fixes:
   waits on network I/O — `execute_tool_round`,
   `build_tool_eval_context`/`build_tool_eval_context_with_provider` and
   `run_reserved_tool_command`'s `reserved_eval_context` all do this.
+  In an unoptimized build, `Box::pin(call())` still leaves the unboxed future's
+  place in the caller's own frame, and a function that awaits several large
+  futures pays for each of them. Where the caller itself is on a deep chain,
+  start the future in a function that returns before the first poll, as
+  `off_stack` does in harnx-a2a-server (`handler.rs`) and in the session log
+  (`nats_session_log/by_layout.rs`). To see how much stack a path needs, run its
+  test binary with `RUST_MIN_STACK=<bytes>`, which sets the stack of Tokio
+  workers whose runtime doesn't choose one, and lower it until the test overflows.
 - **E0275 in dependent crates.** rustc's auto-trait evaluation recurses through
   the concrete future *type*, and `Pin<Box<impl Future>>` doesn't shorten that
   chain: the compiler still walks every nested future inside the box. A concrete
