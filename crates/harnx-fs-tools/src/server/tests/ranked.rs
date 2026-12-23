@@ -253,8 +253,6 @@ async fn ranked_walk_skips_file_and_directory_symlinks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn grep_modes_resolve_a_symlinked_default_grant_and_skip_fifos() {
-    use rustix::fs::{mkfifoat, Mode, CWD};
-
     let dir = TestDir::new();
     let grant = dir.path().join("grant");
     let root = dir.path().join("real");
@@ -262,7 +260,7 @@ async fn grep_modes_resolve_a_symlinked_default_grant_and_skip_fifos() {
     std::os::unix::fs::symlink(&root, &grant).unwrap();
     let target = root.join("sample.txt");
     std::fs::write(&target, "needle").unwrap();
-    mkfifoat(CWD, root.join("pipe"), Mode::RUSR | Mode::WUSR).unwrap();
+    crate::server::search_input::make_fifo(&root.join("pipe"));
     let mut allowlist = ResolvedAllowlist::new();
     allowlist.insert_read(&grant);
     let server = FsServer::new(allowlist);
