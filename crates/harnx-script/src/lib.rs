@@ -15,6 +15,7 @@ pub mod help;
 mod host;
 mod python_tools;
 mod schema;
+pub mod shebang;
 pub mod tool_inference;
 
 use std::{collections::HashMap, path::Path, path::PathBuf, sync::Arc};

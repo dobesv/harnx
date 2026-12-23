@@ -30,7 +30,7 @@ fn validate(command: &OperatorToolCommand) -> Result<()> {
 
 /// Build the operator Bash command for `harnx call bash` (#2630).
 ///
-/// Called before configuration or worker startup, so a script that does not
+/// Called before configuration or worker startup, so a Bash script that does not
 /// parse fails here with a clear error instead of after claims were made.
 /// Any `--tools`, `--tool` or `-t` presence selects explicit mode — even when
 /// the selectors resolve to nothing — and disables inference. Without them

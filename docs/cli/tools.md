@@ -104,6 +104,10 @@ Executes a BashKit script directly against real tools in an isolated subshell wi
 # Agentless invocation with static tool inference
 harnx call bash 'fs_read --path README.md | grep -i usage'
 
+# Python script: the shebang selects embedded Python, and `tools.fs_read` is inferred
+harnx call bash '#!/usr/bin/env python3
+print(tools.fs_read(path="README.md"))'
+
 # Explicit tool selection (disables inference; shell redirection writes to the in-memory virtual filesystem, not host)
 harnx call bash --tools 'fs_{read,write}' 'fs_read --path in.txt > out.txt'
 
@@ -143,6 +147,8 @@ When a command claims servers this way, it also starts the servers that host [mi
 
 Tool inference uses bounded static AST analysis via BashKit. It parses script structure without executing the script.
 
+- **Python scripts**: A script whose first line is a `python` or `python3` shebang is [run as Python](../agents/tools.md), so Harnx scans its text for `tools.NAME` instead of parsing it as Bash. Any other use of `tools`, such as `getattr(tools, name)` or `t = tools`, can hide a call and prints the `--tools` warning. A `tools.NAME` in a comment or string counts as a name. Python syntax errors are reported when the script runs. A Bash script's `python3 -c` or heredoc body is not inspected.
+- **Unsupported shebangs**: A shebang for any interpreter other than Python, `bash` or `sh` fails before workers launch.
 - **Dynamic commands**: Variables (such as `$cmd` or `${TOOL}`) cannot be resolved to tool names.
 - **Command wrappers**: Wrapper commands (such as `env FOO=1 fs_read`) record `env`, not `fs_read`.
 - **Interpreter reentry**: Commands like `eval 'fs_read'` or `source script.sh` are flagged as reentry; their inner arguments are not inspected.
