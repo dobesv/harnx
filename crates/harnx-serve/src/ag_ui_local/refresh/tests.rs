@@ -35,11 +35,12 @@ impl Fixture {
 
     async fn create(legacy: bool) -> Self {
         harnx_core::require_nextest();
+        // The sandbox must exist first so broker discovery and the test share one state dir.
+        let sandbox = TestConfigSandbox::new();
         assert!(
             crate::test_support::ensure_test_nats().await,
             "R4 requires real NATS"
         );
-        let sandbox = TestConfigSandbox::new();
         let key = SessionKey::local("plain", "local-lag-delivery");
         let (config, js) = if legacy {
             sandbox.write_agent("plain", "Read history.");

@@ -36,11 +36,12 @@ impl Fixture {
 
     async fn create(layout: Option<SessionLogLayout>) -> Self {
         harnx_core::require_nextest();
+        // The sandbox must exist first so broker discovery and the test share one state dir.
+        let sandbox = TestConfigSandbox::new();
         assert!(
             crate::test_support::ensure_test_nats().await,
             "T5 requires real NATS"
         );
-        let sandbox = TestConfigSandbox::new();
         sandbox.write_agent("plain", "Read history.");
         let mut config = sandbox.config();
         config.use_agent_by_name("plain").unwrap();

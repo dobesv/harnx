@@ -46,6 +46,7 @@ fn resume_body(interrupt_id: &str) -> Vec<u8> {
 /// actor never sees zero subscribers (which would release external follow).
 #[tokio::test]
 async fn attach_for_run_resubscribes_before_releasing_first_subscription() {
+    let _sandbox = TestConfigSandbox::new();
     let key = SessionKey::local("plain", "ag-ui-resume-handoff");
     let (handle, mut rx) = fake_handle(1);
     let (_config, registry) = registry_with(&key, handle);
