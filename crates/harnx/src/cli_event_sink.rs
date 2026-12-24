@@ -155,11 +155,11 @@ impl CliSinkState {
     }
 
     /// Called on terminal tool events (Completed/Failed/Blocked).
-    /// Returns Some(duration string) if the tool ran >= TOOL_TIMER_MIN_ELAPSED_MS.
-    fn tool_call_finished(&mut self, id: &str) -> Option<String> {
+    /// Returns Some(duration string) if the tool ran >= TOOL_TIMER_MIN_ELAPSED_MS at `now`.
+    fn tool_call_finished(&mut self, id: &str, now: Instant) -> Option<String> {
         self.tool_updates.in_flight.remove(id);
         let entry = self.tool_timers.in_flight.remove(id)?;
-        let elapsed_ms = entry.started.elapsed().as_millis() as u64;
+        let elapsed_ms = now.duration_since(entry.started).as_millis() as u64;
         if elapsed_ms >= TOOL_TIMER_MIN_ELAPSED_MS {
             Some(format_elapsed(elapsed_ms))
         } else {
@@ -169,10 +169,11 @@ impl CliSinkState {
 
     /// Called by the 1s ticker. Prints "still running" notices for tools crossing new 10s buckets.
     /// Prints directly under lock to avoid race conditions with completion events.
-    fn tool_timer_tick(&mut self) {
+    /// Elapsed times are measured at `now`.
+    fn tool_timer_tick(&mut self, now: Instant) {
         let mut notices = Vec::new();
         for (id, entry) in self.tool_timers.in_flight.iter_mut() {
-            let elapsed_ms = entry.started.elapsed().as_millis() as u64;
+            let elapsed_ms = now.duration_since(entry.started).as_millis() as u64;
             let bucket = elapsed_ms / TOOL_TIMER_NOTICE_INTERVAL_MS;
             // Print when crossing into new bucket (bucket > last_reported_bucket)
             // and at least one full interval has elapsed (bucket >= 1).
@@ -453,7 +454,7 @@ impl CliAgentEventSink {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        state.tool_timer_tick();
+        state.tool_timer_tick(Instant::now());
     }
 
     /// Clear all in-flight tool timer state (called on every run_turn exit).
@@ -860,7 +861,7 @@ impl CliSinkState {
                 self.print_tool_started(&name, &input, markdown.as_deref());
             }
             ToolEvent::Failed { id, error, .. } => {
-                if let Some(elapsed) = self.tool_call_finished(&id) {
+                if let Some(elapsed) = self.tool_call_finished(&id, Instant::now()) {
                     // Long-running tool failure: format with warning style for the error,
                     // dimmed elapsed time suffix.
                     eprintln!(
@@ -878,7 +879,7 @@ impl CliSinkState {
                 markdown,
                 ..
             } => {
-                if let Some(elapsed) = self.tool_call_finished(&id) {
+                if let Some(elapsed) = self.tool_call_finished(&id, Instant::now()) {
                     // Print the final duration line after normal completion output.
                     self.print_tool_completed(&output, markdown.as_deref());
                     eprintln!("{}", dimmed_text(&format!("⏺ done ({elapsed})")));
@@ -890,7 +891,7 @@ impl CliSinkState {
                 id, name, reason, ..
             } => {
                 // Blocked is terminal for this call but restartable, still remove from in_flight.
-                self.tool_call_finished(&id);
+                self.tool_call_finished(&id, Instant::now());
                 eprintln!("{}", warning_text(&format!("blocked: {name} — {reason}")));
             }
             ToolEvent::Update { id, title, .. } => {
@@ -2111,6 +2112,19 @@ mod tests {
         }
     }
 
+    /// State with a `read_file` call `call-1` in flight, and the time at which
+    /// that call has been running for exactly `elapsed_ms`. Passing that time to
+    /// the timer keeps a stalled test process from changing the elapsed time.
+    fn state_with_running_call(elapsed_ms: u64) -> (CliSinkState, Instant) {
+        let mut state = make_state(false);
+        let started = Instant::now();
+        state
+            .tool_timers
+            .in_flight
+            .insert("call-1".to_string(), make_timer_entry("read_file", started));
+        (state, started + Duration::from_millis(elapsed_ms))
+    }
+
     #[test]
     fn tool_timer_started_tracks_non_launcher_tools() {
         let mut state = make_state(false);
@@ -2170,7 +2184,7 @@ mod tests {
         state.tool_call_started("call-1", "read_file");
         assert!(state.tool_timers.in_flight.contains_key("call-1"));
 
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", Instant::now());
         assert!(!state.tool_timers.in_flight.contains_key("call-1"));
         // Less than 5s, no duration returned
         assert!(result.is_none());
@@ -2178,17 +2192,9 @@ mod tests {
 
     #[test]
     fn tool_timer_finished_returns_duration_when_above_threshold() {
-        use std::time::{Duration, Instant};
+        let (mut state, now) = state_with_running_call(6_000);
 
-        let mut state = make_state(false);
-        let started = Instant::now() - Duration::from_millis(6_000);
-
-        state
-            .tool_timers
-            .in_flight
-            .insert("call-1".to_string(), make_timer_entry("read_file", started));
-
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", now);
         assert!(result.is_some());
         let elapsed = result.unwrap();
         // Should be "6s" (rounded down from 6000ms)
@@ -2198,17 +2204,9 @@ mod tests {
 
     #[test]
     fn tool_timer_finished_no_duration_below_threshold() {
-        use std::time::{Duration, Instant};
+        let (mut state, now) = state_with_running_call(4_000);
 
-        let mut state = make_state(false);
-        let started = Instant::now() - Duration::from_millis(4_000);
-
-        state
-            .tool_timers
-            .in_flight
-            .insert("call-1".to_string(), make_timer_entry("read_file", started));
-
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", now);
         // 4s < 5s threshold, no duration should be returned
         assert!(result.is_none());
     }
@@ -2217,21 +2215,13 @@ mod tests {
     /// but does NOT emit a final duration if it ends before MIN_ELAPSED.
     #[test]
     fn tool_timer_tick_emits_notice_at_10s() {
-        use std::time::{Duration, Instant};
-
-        let mut state = make_state(false);
-        let started = Instant::now() - Duration::from_millis(10_500);
-
-        state
-            .tool_timers
-            .in_flight
-            .insert("call-1".to_string(), make_timer_entry("read_file", started));
+        let (mut state, now) = state_with_running_call(10_500);
 
         // Capture output using the Unix capture helper
         #[cfg(unix)]
         {
             let output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(now);
             });
 
             // Should contain a notice for read_file at ~10s
@@ -2243,7 +2233,7 @@ mod tests {
         #[cfg(not(unix))]
         {
             // On non-Unix, just verify the state update
-            state.tool_timer_tick();
+            state.tool_timer_tick(now);
             let entry = state.tool_timers.in_flight.get("call-1").unwrap();
             assert_eq!(entry.last_reported_bucket, 1);
         }
@@ -2251,25 +2241,19 @@ mod tests {
 
     #[test]
     fn tool_timer_tick_no_notice_before_10s() {
-        use std::time::{Duration, Instant};
-
-        let mut state = make_state(false);
-        let started = Instant::now() - Duration::from_millis(9_500);
-
-        state
-            .tool_timers
-            .in_flight
-            .insert("call-1".to_string(), make_timer_entry("read_file", started));
+        let (mut state, now) = state_with_running_call(9_500);
 
         #[cfg(unix)]
         {
             let output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(now);
             });
 
             // Should NOT emit any notice before 10s
             assert!(!output.contains("still running"));
         }
+        #[cfg(not(unix))]
+        state.tool_timer_tick(now);
 
         // Entry should still have last_reported_bucket = 0
         let entry = state.tool_timers.in_flight.get("call-1").unwrap();
@@ -2297,43 +2281,20 @@ mod tests {
             },
         );
 
-        // We can't manipulate real time easily, so this test verifies
-        // the logic by manually advancing bucket values as time would.
-
-        // After 10s elapsed: bucket = 1
-        let entry = state.tool_timers.in_flight.get_mut("call-1").unwrap();
-        entry.started = Instant::now() - Duration::from_millis(10_500);
-
-        #[cfg(unix)]
-        {
-            let output = capture_output(|| {
-                state.tool_timer_tick();
-            });
-            assert!(output.contains("10s"), "expected 10s notice: {output}");
-        }
-
-        // After 20s elapsed: bucket = 2
-        let entry = state.tool_timers.in_flight.get_mut("call-1").unwrap();
-        entry.started = Instant::now() - Duration::from_millis(20_500);
-
-        #[cfg(unix)]
-        {
-            let output = capture_output(|| {
-                state.tool_timer_tick();
-            });
-            assert!(output.contains("20s"), "expected 20s notice: {output}");
-        }
-
-        // After 30s elapsed: bucket = 3
-        let entry = state.tool_timers.in_flight.get_mut("call-1").unwrap();
-        entry.started = Instant::now() - Duration::from_millis(30_500);
-
-        #[cfg(unix)]
-        {
-            let output = capture_output(|| {
-                state.tool_timer_tick();
-            });
-            assert!(output.contains("30s"), "expected 30s notice: {output}");
+        for seconds in [10, 20, 30] {
+            let now = started + Duration::from_millis(seconds * 1_000 + 500);
+            #[cfg(unix)]
+            {
+                let output = capture_output(|| {
+                    state.tool_timer_tick(now);
+                });
+                assert!(
+                    output.contains(&format!("still running ({seconds}s)")),
+                    "expected {seconds}s notice: {output}"
+                );
+            }
+            #[cfg(not(unix))]
+            state.tool_timer_tick(now);
         }
     }
 
@@ -2352,13 +2313,13 @@ mod tests {
         #[cfg(unix)]
         {
             let output1 = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(Instant::now());
             });
             assert!(output1.contains("still running"));
 
             // Second tick at same bucket should not emit again
             let output2 = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(Instant::now());
             });
             assert!(
                 !output2.contains("still running"),
@@ -2392,7 +2353,7 @@ mod tests {
         #[cfg(unix)]
         {
             let output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(Instant::now());
             });
 
             // Both should emit notices (different elapsed times)
@@ -2431,10 +2392,10 @@ mod tests {
 
         #[cfg(unix)]
         let output = capture_output(|| {
-            state.tool_timer_tick();
+            state.tool_timer_tick(Instant::now());
         });
         #[cfg(not(unix))]
-        state.tool_timer_tick();
+        state.tool_timer_tick(Instant::now());
 
         #[cfg(unix)]
         {
@@ -2470,7 +2431,7 @@ mod tests {
             .insert("call-1".to_string(), make_timer_entry("read_file", started));
 
         // Simulate completion
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", Instant::now());
 
         // Entry should be removed
         assert!(!state.tool_timers.in_flight.contains_key("call-1"));
@@ -2482,7 +2443,7 @@ mod tests {
         #[cfg(unix)]
         {
             let output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(Instant::now());
             });
             assert!(
                 output.is_empty() || !output.contains("still running"),
@@ -2506,7 +2467,7 @@ mod tests {
             .insert("call-1".to_string(), make_timer_entry("read_file", started));
 
         // Simulate blocked - tool_call_finished is called
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", Instant::now());
 
         // Entry should be removed
         assert!(!state.tool_timers.in_flight.contains_key("call-1"));
@@ -2580,21 +2541,13 @@ mod tests {
     #[test]
     fn tool_timer_threshold_4s_no_notice_no_final() {
         // A tool completing at ~4s emits no periodic notice and no final duration.
-        use std::time::{Duration, Instant};
-
-        let mut state = make_state(false);
-        let started = Instant::now() - Duration::from_millis(4_000);
-
-        state
-            .tool_timers
-            .in_flight
-            .insert("call-1".to_string(), make_timer_entry("read_file", started));
+        let (mut state, now) = state_with_running_call(4_000);
 
         // Tick at 4s should not emit
         #[cfg(unix)]
         {
             let output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(now);
             });
             assert!(
                 !output.contains("still running"),
@@ -2603,7 +2556,7 @@ mod tests {
         }
 
         // Completion at 4s should not return duration (< 5s threshold)
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", now);
         assert!(result.is_none());
     }
 
@@ -2611,21 +2564,13 @@ mod tests {
     fn tool_timer_threshold_7s_final_no_periodic() {
         // A tool ending at ~7s (between 5s and 10s) emits a final (Ns)
         // but no periodic notice.
-        use std::time::{Duration, Instant};
-
-        let mut state = make_state(false);
-        let started = Instant::now() - Duration::from_millis(7_000);
-
-        state
-            .tool_timers
-            .in_flight
-            .insert("call-1".to_string(), make_timer_entry("read_file", started));
+        let (mut state, now) = state_with_running_call(7_000);
 
         // Tick at 7s should not emit (bucket = 0)
         #[cfg(unix)]
         {
             let output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(now);
             });
             assert!(
                 !output.contains("still running"),
@@ -2634,7 +2579,7 @@ mod tests {
         }
 
         // Completion at 7s should return duration (> 5s threshold)
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", now);
         assert!(result.is_some());
         let elapsed = result.unwrap();
         assert!(elapsed.starts_with('7'));
@@ -2646,7 +2591,7 @@ mod tests {
     ///
     /// Note: This test does NOT use tokio::time::pause() because:
     /// 1. `capture_output` uses `dup2` which conflicts with `pause()` requirements
-    /// 2. We can achieve deterministic behavior by manually setting Instant values
+    /// 2. We can achieve deterministic behavior by passing the tick an explicit Instant
     /// 3. The bucket-based time tracking doesn't require Tokio's virtual clock
     #[test]
     fn tool_timer_silent_long_call_emits_notices() {
@@ -2654,8 +2599,8 @@ mod tests {
 
         let mut state = make_state(false);
 
-        // Simulate a tool that started 10.5 seconds ago
-        let started = Instant::now() - Duration::from_millis(10_500);
+        // Started far enough back that the completion below reports a duration.
+        let started = Instant::now() - Duration::from_millis(30_500);
 
         state.tool_timers.in_flight.insert(
             "call-1".to_string(),
@@ -2666,53 +2611,24 @@ mod tests {
             },
         );
 
-        // Tick at ~10s should emit
-        #[cfg(unix)]
-        {
-            let output = capture_output(|| {
-                state.tool_timer_tick();
-            });
-            assert!(
-                output.contains("still running"),
-                "expected periodic notice at 10s: {output}"
-            );
-            assert!(output.contains("10s"), "expected 10s in output: {output}");
-        }
-
-        // Advance to ~20s by updating the start time
-        state
-            .tool_timers
-            .in_flight
-            .get_mut("call-1")
-            .unwrap()
-            .started = Instant::now() - Duration::from_millis(20_500);
-
-        #[cfg(unix)]
-        {
-            let output = capture_output(|| {
-                state.tool_timer_tick();
-            });
-            assert!(output.contains("20s"), "expected 20s notice: {output}");
-        }
-
-        // Advance to ~30s
-        state
-            .tool_timers
-            .in_flight
-            .get_mut("call-1")
-            .unwrap()
-            .started = Instant::now() - Duration::from_millis(30_500);
-
-        #[cfg(unix)]
-        {
-            let output = capture_output(|| {
-                state.tool_timer_tick();
-            });
-            assert!(output.contains("30s"), "expected 30s notice: {output}");
+        for seconds in [10, 20, 30] {
+            let now = started + Duration::from_millis(seconds * 1_000 + 500);
+            #[cfg(unix)]
+            {
+                let output = capture_output(|| {
+                    state.tool_timer_tick(now);
+                });
+                assert!(
+                    output.contains(&format!("still running ({seconds}s)")),
+                    "expected {seconds}s notice: {output}"
+                );
+            }
+            #[cfg(not(unix))]
+            state.tool_timer_tick(now);
         }
 
         // Complete before emitting again
-        let result = state.tool_call_finished("call-1");
+        let result = state.tool_call_finished("call-1", Instant::now());
         assert!(result.is_some());
         assert!(state.tool_timers.in_flight.is_empty());
     }
@@ -2734,18 +2650,18 @@ mod tests {
         #[cfg(unix)]
         {
             let _output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(Instant::now());
             });
         }
 
         // Complete the tool
-        let _result = state.tool_call_finished("call-1");
+        let _result = state.tool_call_finished("call-1", Instant::now());
 
         // Second tick should not emit (entry removed)
         #[cfg(unix)]
         {
             let output = capture_output(|| {
-                state.tool_timer_tick();
+                state.tool_timer_tick(Instant::now());
             });
             assert!(
                 !output.contains("still running"),
@@ -2780,10 +2696,10 @@ mod tests {
         // Single tick should emit only ONE notice (for bucket 2, the current bucket)
         // NOT multiple notices for bucket 1 AND bucket 2
         let output = capture_output(|| {
-            state.tool_timer_tick();
+            state.tool_timer_tick(Instant::now());
         });
         #[cfg(not(unix))]
-        state.tool_timer_tick();
+        state.tool_timer_tick(Instant::now());
 
         #[cfg(unix)]
         {
@@ -2879,7 +2795,7 @@ mod tests {
         assert!(state.tool_updates.in_flight.contains_key("call-1"));
 
         // Complete the tool
-        let _ = state.tool_call_finished("call-1");
+        let _ = state.tool_call_finished("call-1", Instant::now());
 
         // Entry should be removed
         assert!(!state.tool_updates.in_flight.contains_key("call-1"));
