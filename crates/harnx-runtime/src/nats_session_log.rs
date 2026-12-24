@@ -299,13 +299,12 @@ impl NatsSessionLog {
         // retrying it just burns the recovery window before the same failure.
         // A creation-capable handle never sees not-found here (`get_or_create`
         // makes it), so this only changes the None path. A deleted session
-        // is refused at once too: its record won't come back by waiting.
+        // is refused at once too: its record won't come back by waiting. Nor
+        // will a record that can't be read become readable.
         harnx_nats_common::recovery::retry_until(
             tokio::time::Instant::now() + harnx_nats_common::recovery::RECOVERY_TIMEOUT,
             || self.target(location.clone()),
-            |error| {
-                !is_stream_not_found(error) && !names_a_foreign_location(error) && !log_ended(error)
-            },
+            |error| !is_final_answer(error),
         )
         .await
     }
@@ -596,6 +595,15 @@ impl NatsSessionLog {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Whether opening a session's log failed on an answer that waiting won't
+/// change, rather than on a broker that couldn't answer.
+fn is_final_answer(error: &anyhow::Error) -> bool {
+    is_stream_not_found(error)
+        || names_a_foreign_location(error)
+        || log_ended(error)
+        || location::record_unreadable(error)
 }
 
 /// A record naming a log that isn't the session's: refused at once, as

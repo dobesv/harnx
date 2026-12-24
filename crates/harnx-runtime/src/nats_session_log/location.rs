@@ -286,6 +286,26 @@ impl Observation {
     }
 }
 
+/// Context on the error for a stored record whose log location can't be read,
+/// so that callers can tell it from a broker that didn't answer.
+#[derive(Debug)]
+struct UnreadableRecord {
+    key: String,
+}
+
+// qual:allow(dry, boilerplate) reason: "One Display impl for an error context; this crate has no derive dependency for it."
+impl std::fmt::Display for UnreadableRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Failed to read the log location in '{}'", self.key)
+    }
+}
+
+/// Whether `error` says the broker answered with a record that names no
+/// usable location: asking again gets the same record.
+pub(super) fn record_unreadable(error: &anyhow::Error) -> bool {
+    error.is::<UnreadableRecord>()
+}
+
 async fn read(
     jetstream: &jetstream::Context,
     storage_key: &str,
@@ -323,7 +343,7 @@ async fn read(
         return Ok(absent(message));
     }
     let location = match recorded_session_log_location(&entry.value, storage_key)
-        .with_context(|| format!("Failed to read the log location in '{key}'"))?
+        .with_context(|| UnreadableRecord { key: key.clone() })?
     {
         Some(cohort) => LogLocation::Cohort(cohort),
         None => LogLocation::Legacy,

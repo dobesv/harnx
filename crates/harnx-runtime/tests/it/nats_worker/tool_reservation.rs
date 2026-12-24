@@ -486,17 +486,3 @@ async fn invalid_request_or_missing_metadata_does_not_claim_servers() -> Result<
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn renew_extends_expiry_past_original_ttl() -> Result<()> {
-    let Some(f) = Fixture::start(Duration::from_secs(4), false, false).await? else {
-        return Ok(());
-    };
-    let reserved = f.reserve("nothing_*").await?;
-    for _ in 0..5 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_ok(control(&f.client, &reserved, true).await?);
-    }
-    assert_ok(control(&f.client, &reserved, false).await?);
-    Ok(())
-}

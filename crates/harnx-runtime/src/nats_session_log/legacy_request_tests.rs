@@ -398,3 +398,40 @@ async fn asking_whether_the_own_stream_holds_entries_is_one_lookup_that_creates_
         .expect_err("asking created the stream");
     assert!(stream_missing(&error.kind()), "{error:?}");
 }
+
+/// A record that can't be decoded is an answer, not an outage. Retrying it for
+/// the recovery window would hold up the worker that is trying to record why
+/// the session's activation failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_reads_an_undecodable_record_once() {
+    let Some((server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    create_record(&js, &record(AGENT, &id, SessionLogLayout::Legacy)).await;
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
+    js.get_key_value(crate::nats_session_metadata::SESSION_METADATA_BUCKET)
+        .await
+        .unwrap()
+        .put(
+            crate::nats_session_metadata::metadata_key(log.storage_key()),
+            "not session metadata".into(),
+        )
+        .await
+        .unwrap();
+    let mut tap = ApiTap::start(server.url(), js.client()).await;
+
+    let mut refusal = String::new();
+    let requests = requests_of(&mut tap, &log, async {
+        let error = log.append_event_async(&user("x")).await.unwrap_err();
+        refusal = format!("{error:#}");
+        Ok(())
+    })
+    .await;
+
+    assert_eq!(requests, expected(&[INFO, KV_INFO, KV_GET]));
+    assert!(
+        refusal.contains("decode the session metadata record"),
+        "{refusal}"
+    );
+}

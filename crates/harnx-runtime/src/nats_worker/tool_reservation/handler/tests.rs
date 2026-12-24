@@ -7,7 +7,11 @@ use std::sync::Mutex as StdMutex;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const PROMPT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Catches a hang only. A request that waits for a held gate never returns,
+/// so nothing here depends on how fast one does.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Long enough that no stall between two steps uses up a reservation.
+const RESERVATION_TTL: Duration = Duration::from_secs(600);
 
 struct Gate {
     entered: oneshot::Sender<()>,
@@ -120,7 +124,10 @@ impl Fixture {
         let Some(server) = crate::nats_test_common::spawn_nats_server().await? else {
             return Ok(None);
         };
-        let client = async_nats::connect(server.url()).await?;
+        let client = async_nats::ConnectOptions::new()
+            .request_timeout(Some(PROMPT_TIMEOUT))
+            .connect(server.url())
+            .await?;
         let js = async_nats::jetstream::new(client.clone());
         let (metadata, session_key) = seed_test_session_metadata(&js).await?;
         let config = build_test_tool_config();
@@ -142,7 +149,7 @@ impl Fixture {
             worker_id: "test-worker".to_owned(),
             server_scope: "test-scope".to_owned(),
             control_prefix,
-            ttl: Duration::from_secs(60),
+            ttl: RESERVATION_TTL,
             reservations: Mutex::new(HashMap::new()),
         });
         let shutdown = CancellationToken::new();
@@ -463,5 +470,32 @@ async fn released_during_startup_is_not_reinserted_when_start_finishes() -> Resu
         .await
         .is_empty());
     assert_eq!(f.launcher.stopped.lock().unwrap().as_slice(), ["slow"]);
+    Ok(())
+}
+
+/// Moves Tokio's clock forward at once, so a reservation's age doesn't depend
+/// on how long the machine takes between steps. Needs a current-thread runtime.
+async fn jump_clock(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn renew_extends_expiry_past_original_ttl() -> Result<()> {
+    let Some(f) = Fixture::start(false).await? else {
+        return Ok(());
+    };
+    let reserved = f.reserve("healthy_*").await;
+    // Each step is shorter than the TTL, and the steps together are longer.
+    let step = RESERVATION_TTL * 2 / 3;
+    for _ in 0..3 {
+        jump_clock(step).await;
+        assert_ok(f.control(&reserved, true).await);
+    }
+    // The same two steps without a renewal between them end it.
+    jump_clock(step).await;
+    jump_clock(step).await;
+    assert_expired(f.control(&reserved, true).await);
     Ok(())
 }
