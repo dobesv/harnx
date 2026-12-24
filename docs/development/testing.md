@@ -503,6 +503,14 @@ detached preparation jobs:
   concurrency, hold git behind an explicit barrier with a long `prepare_wait`
   and check completion order (as `preparing_slow_refresh_does_not_hold_up_later_requests`
   does) instead of asserting a wall-clock latency cap.
+- **Don't assume git reached the server within a short `fetch_timeout`**: the git
+  supervisor is its own process and counts the deadline in real time, so a paused
+  Tokio clock can't control it. The deadline also covers git's start-up and
+  login, which can outlast a couple of seconds on a loaded host. When a test
+  needs the deadline to pass while the fixture holds git, use
+  `compare_until_git_is_held` in `crates/harnx-review/tests/it/shared_cache.rs`,
+  which tries again with twice the time. Give requests that must succeed the
+  default timeout.
 - **Spawn separate worker processes for cross-process lock and supervisor tests**:
   `open_lock_file` opens a fresh descriptor per lock acquisition, so two Tokio
   tasks in one process already exclude each other on `flock`, **but** testing

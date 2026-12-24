@@ -6,24 +6,22 @@ use futures_util::TryStreamExt;
 use harnx_nats_common::leader_reads;
 use harnx_review::auth::config::OAuthProvider;
 use std::{process::Stdio, time::Duration};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 #[tokio::test]
 async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous_repo_data() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = reserved.local_addr().unwrap();
-    let base = format!("http://{addr}/review/");
+    // The child picks its own port, so the public base can't name it. Requests go to `served`.
+    let base = "http://127.0.0.1/review/".to_owned();
     let broker = TokenBroker::new().await;
     let path = broker.auth_config(&f).await;
     let stderr_path = f.git.root.path().join("process.stderr");
     let stderr = std::fs::File::create(&stderr_path).unwrap();
-    drop(reserved);
     let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
     broker.authenticated_env(&mut command);
     let mut child = command
         .arg("--addr")
-        .arg(addr.to_string())
+        .arg("127.0.0.1:0")
         .arg("--public-base")
         .arg(&base)
         .arg("--cache-root")
@@ -43,31 +41,12 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "{}",
-                tokio::fs::read_to_string(&stderr_path).await.unwrap()
-            );
-            if client
-                .get(format!("{base}healthz"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status() == StatusCode::OK)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let served = wait_until_serving(&mut child, &client, &stderr_path).await;
     for path in [
         "api/auth/session",
         "api/compare?owner=owner&repo=repo&head=main",
     ] {
-        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        let response = client.get(format!("{served}{path}")).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             response.json::<serde_json::Value>().await.unwrap()["error"],
@@ -75,7 +54,7 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
         );
     }
     let response = client
-        .get(format!("{base}auth/login"))
+        .get(format!("{served}auth/login"))
         .send()
         .await
         .unwrap();
@@ -93,9 +72,9 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
         .unwrap()
         .contains("Path=/review/"));
     for path in [
-        base.trim_end_matches('/').to_owned(),
-        base.clone(),
-        format!("{base}owner/repo/compare/main...feature/name"),
+        served.trim_end_matches('/').to_owned(),
+        served.clone(),
+        format!("{served}owner/repo/compare/main...feature/name"),
     ] {
         let response = client.get(path).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -106,11 +85,13 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
             .unwrap()
             .contains(&format!("<base href=\"{base}\"")));
     }
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
-    // Read application-created state over a fresh token-authenticated connection after exit.
+    // Read application-created state over a separate token-authenticated connection.
     // A bare healthz response alone wouldn't prove authenticated durable storage.
     let js = async_nats::jetstream::new(broker.client().await);
+    // The tool server starts next to HTTP, so its bucket can appear after the first responses.
+    wait_for_tool_buckets(&js).await;
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
     let flows = js.get_key_value("harnx_review_oauth_flows").await.unwrap();
     let keys: Vec<String> = flows.keys().await.unwrap().try_collect().await.unwrap();
     assert_eq!(keys.len(), 1);
@@ -120,8 +101,37 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
         stream.info().await.unwrap().config.storage,
         async_nats::jetstream::stream::StorageType::File
     );
-    assert_tool_buckets(&js).await;
     assert_stderr(&broker, &stderr_path).await;
+}
+
+/// The base URL to send requests to, once the process answers its health check there.
+async fn wait_until_serving(
+    child: &mut Child,
+    client: &reqwest::Client,
+    stderr_path: &std::path::Path,
+) -> String {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let stderr = tokio::fs::read_to_string(stderr_path).await.unwrap();
+            assert!(child.try_wait().unwrap().is_none(), "{stderr}");
+            if let Some(addr) = listening_addr(&stderr) {
+                let served = format!("http://{addr}/review/");
+                let health = client.get(format!("{served}healthz")).send().await;
+                if health.is_ok_and(|r| r.status() == StatusCode::OK) {
+                    return served;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the process never served its health check")
+}
+
+/// The address in a complete OAuth-mode listening line, once the process printed one.
+fn listening_addr(stderr: &str) -> Option<&str> {
+    let (_, rest) = stderr.split_once("harnx-review listening on ")?;
+    Some(rest.split_once(';')?.0)
 }
 
 /// The process logged no secrets, and said attachments are off without --attachment-base.
@@ -285,16 +295,19 @@ async fn oauth_process_names_a_non_unicode_nats_url_without_printing_it() {
 }
 
 /// OAuth mode always serves the reviews tools, so it opens the tool registry and the session
-/// registrations.
-async fn assert_tool_buckets(js: &async_nats::jetstream::Context) {
+/// registrations. The process must still be running.
+async fn wait_for_tool_buckets(js: &async_nats::jetstream::Context) {
     for bucket in [
         harnx_review::reviews::registrations::BUCKET,
         harnx_toolset_server::TOOL_REGISTRY_BUCKET,
     ] {
-        assert!(
-            js.get_key_value(bucket).await.is_ok(),
-            "{bucket} is missing"
-        );
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while js.get_key_value(bucket).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{bucket} is missing"));
     }
 }
 

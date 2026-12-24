@@ -799,24 +799,15 @@ fn processes_in(root: &Path) -> Vec<String> {
 async fn shared_cache_timeout_and_cancellation_reap_git_before_releasing_locks() {
     let f = Fixture::new().await;
     let root = f.root.path().join("shared");
-    let mut config = fixture_config(root.clone());
-    config.limits.fetch_timeout = Duration::from_secs(2);
-    let service = Service::new(config, f.github()).await.unwrap();
     f.state.hold_git.store(true, Ordering::SeqCst);
-    let entered = f.state.entered_git.notified();
-    let error = service.compare(request(), 42).await.unwrap_err();
+    let (service, _, running) = compare_until_git_is_held(&f, &root).await;
+    let error = running.await.unwrap().unwrap_err();
     assert_eq!(error.code, "git_timeout");
-    entered.await;
     writer_gone(&service, Duration::from_secs(15)).await;
     assert_eq!(processes_in(&root), Vec::<String>::new());
     assert_eq!(service.cache.probe(42).await.unwrap(), RepoState::Absent);
 
-    let entered = f.state.entered_git.notified();
-    let running = {
-        let service = service.clone();
-        tokio::spawn(async move { service.compare(request(), 42).await })
-    };
-    entered.await;
+    let (service, fetch_timeout, running) = compare_until_git_is_held(&f, &root).await;
     running.abort();
     let start = Instant::now();
     loop {
@@ -826,13 +817,52 @@ async fn shared_cache_timeout_and_cancellation_reap_git_before_releasing_locks()
             assert_eq!(processes_in(&root), Vec::<String>::new());
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(15));
+        // The writer job outlives the cancelled request, until its own fetch deadline.
+        assert!(start.elapsed() < fetch_timeout + Duration::from_secs(15));
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     f.state.hold_git.store(false, Ordering::SeqCst);
     f.state.release_git.notify_waiters();
     assert!(!root.join("42").exists());
+    let service = shared(&f, &root).await;
     service.compare(request(), 42).await.unwrap();
+}
+
+/// Starts a comparison whose fetch is held by the fixture's git server, and returns it with
+/// its service and fetch timeout. The deadline has to be short, because the test waits for it,
+/// but it also covers git's start-up and login. When that alone takes too long, this tries
+/// again with twice the time.
+#[cfg(target_os = "linux")]
+async fn compare_until_git_is_held(
+    f: &Fixture,
+    root: &Path,
+) -> (
+    Arc<Service>,
+    Duration,
+    tokio::task::JoinHandle<harnx_review::error::Result<harnx_review::model::Comparison>>,
+) {
+    let mut fetch_timeout = Duration::from_secs(2);
+    loop {
+        let mut config = fixture_config(root.to_path_buf());
+        config.limits.fetch_timeout = fetch_timeout;
+        let service = Service::new(config, f.github()).await.unwrap();
+        let mut running = {
+            let service = service.clone();
+            tokio::spawn(async move { service.compare(request(), 42).await })
+        };
+        tokio::select! {
+            biased;
+            () = f.state.entered_git.notified() => return (service, fetch_timeout, running),
+            result = &mut running => {
+                assert_eq!(result.unwrap().unwrap_err().code, "git_timeout");
+            }
+        }
+        fetch_timeout *= 2;
+        assert!(
+            fetch_timeout <= Duration::from_secs(64),
+            "git never reached the server"
+        );
+    }
 }
 
 /// A process that finds another process cloning answers `preparing` within its own wait
