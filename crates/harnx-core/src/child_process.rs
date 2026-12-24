@@ -6,6 +6,12 @@
 //! threads retire and make healthy children believe their parent died. This
 //! manager serializes process creation through one ordinary thread that lives
 //! for as long as its owning manager.
+//!
+//! On Windows the same thread holds a job object that kills the children when
+//! the manager or its process goes away.
+
+#[cfg(windows)]
+mod job;
 
 use std::io;
 use std::sync::{mpsc, Arc, OnceLock};
@@ -165,6 +171,8 @@ impl Drop for StartedManager {
 }
 
 fn run_manager(receiver: mpsc::Receiver<ManagerRequest>) {
+    #[cfg(windows)]
+    let job = job::KillOnCloseJob::new();
     while let Ok(request) = receiver.recv() {
         match request {
             ManagerRequest::Spawn {
@@ -177,7 +185,12 @@ fn run_manager(receiver: mpsc::Receiver<ManagerRequest>) {
                 // the returned Child remains compatible with its async monitor,
                 // while the kernel still sees this stable thread as the parent.
                 let _guard = runtime.enter();
-                let _ = response.send(command.spawn());
+                let spawned = command.spawn();
+                #[cfg(windows)]
+                if let Ok(child) = &spawned {
+                    job.adopt(child.raw_handle());
+                }
+                let _ = response.send(spawned);
             }
             ManagerRequest::SpawnStd {
                 mut command,
@@ -185,7 +198,13 @@ fn run_manager(receiver: mpsc::Receiver<ManagerRequest>) {
             } => {
                 // The synchronous caller has no cancellation point between
                 // sending the request and receiving the child.
-                let _ = response.send(command.spawn());
+                let spawned = command.spawn();
+                #[cfg(windows)]
+                if let Ok(child) = &spawned {
+                    use std::os::windows::io::AsRawHandle;
+                    job.adopt(Some(child.as_raw_handle()));
+                }
+                let _ = response.send(spawned);
             }
             ManagerRequest::Shutdown => break,
         }
@@ -225,16 +244,24 @@ fn configure_std_process(command: &mut std::process::Command) {
 #[cfg(not(unix))]
 fn configure_std_process(_command: &mut std::process::Command) {}
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(any(target_os = "linux", windows))]
 mod tests {
     use super::*;
     use std::process::Stdio;
     use std::time::Duration;
 
+    /// Runs for about 30 seconds.
     fn long_running_command() -> Command {
+        #[cfg(windows)]
+        let mut command = Command::new("ping");
+        #[cfg(windows)]
+        command.args(["-n", "31", "127.0.0.1"]);
+        #[cfg(not(windows))]
         let mut command = Command::new("sleep");
+        #[cfg(not(windows))]
+        command.arg("30");
         command
-            .arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -292,8 +319,57 @@ mod tests {
 
             tokio::time::timeout(Duration::from_secs(2), child.wait())
                 .await
-                .expect("parent-death signal should terminate child")
+                .expect("the kernel should terminate the child")
                 .expect("reap terminated child");
         });
+    }
+
+    const HELPER_ENV: &str = "HARNX_CHILD_PROCESS_TEST_HELPER";
+    const HELPER_STARTED: &str = "helper started its child";
+
+    /// Rust never drops a `static`, so a child held by one is left to the
+    /// kernel. The child inherits the helper's stdout, which reaches
+    /// end-of-file only once both processes are gone.
+    #[test]
+    fn child_of_a_static_manager_does_not_outlive_its_process() {
+        let helper = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "child_process::tests::exit_with_a_child_in_a_static_manager",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(HELPER_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start helper process");
+        let (sender, output) = mpsc::channel();
+        std::thread::spawn(move || sender.send(helper.wait_with_output()));
+
+        let output = output
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the child still holds the exited helper's stdout")
+            .expect("collect helper output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "helper failed: {stdout}");
+        assert!(stdout.contains(HELPER_STARTED), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "helper process for child_of_a_static_manager_does_not_outlive_its_process"]
+    fn exit_with_a_child_in_a_static_manager() {
+        static HELD: OnceLock<(ChildProcessManager, std::process::Child)> = OnceLock::new();
+        if std::env::var_os(HELPER_ENV).is_none() {
+            return;
+        }
+        let mut command = long_running_command();
+        command.stdout(Stdio::inherit());
+        let manager = ChildProcessManager::new();
+        let child = manager
+            .spawn_std(command.into_std())
+            .expect("spawn managed child");
+        HELD.set((manager, child)).expect("hold the child");
+        println!("{HELPER_STARTED}");
     }
 }
