@@ -3,6 +3,7 @@ mod first_message;
 mod reply;
 use super::{
     errors::{map_error, not_found, permission_denied},
+    off_stack,
     task_view::validate_history,
     Admission, HarnxHandler,
 };
@@ -83,7 +84,7 @@ impl HarnxHandler {
         owner: &RequestIdentity,
         request: &MessageAdmission,
     ) -> Result<Option<Admission>, A2AError> {
-        if let Some(reply) = self.admit_reply(owner, request).await? {
+        if let Some(reply) = off_stack(|| self.admit_reply(owner, request)).await? {
             return Ok(Some(reply));
         }
         if let Some(record) = self.dedupe(owner, request).await? {
@@ -219,10 +220,9 @@ impl HarnxHandler {
         self.check_running()?;
         self.check_input_budget(&request.message).await?;
         if request.context.is_none() {
-            return self.admit_first_message(&owner, request).await;
+            return off_stack(|| self.admit_first_message(&owner, request)).await;
         }
-        self.admit_existing_context_message(&owner, target, request)
-            .await
+        off_stack(|| self.admit_existing_context_message(&owner, target, request)).await
     }
 
     async fn check_input_budget(&self, message: &Message) -> Result<(), A2AError> {

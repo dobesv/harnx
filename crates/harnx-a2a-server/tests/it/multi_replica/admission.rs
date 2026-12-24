@@ -249,6 +249,23 @@ async fn crash_before_activation_never_replays_admitted_prompt() -> Result<()> {
     crashed_boundary(Boundary::Activation, 1).await
 }
 
+/// A retry that recovers a crashed first message runs admission, recovery, the
+/// session log and the broker client in one task, which makes it one of the
+/// server's deepest call chains. It has to leave part of a worker's default
+/// 2 MiB stack unused, or growth anywhere along the chain aborts the process.
+/// An overflow here also aborts: the failure is a "has overflowed its stack"
+/// message, not a panic.
+#[test]
+fn crash_recovery_leaves_worker_stack_to_spare() -> Result<()> {
+    const WORKER_STACK: usize = 7 * 256 * 1024;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(WORKER_STACK)
+        .enable_all()
+        .build()?
+        .block_on(crashed_boundary(Boundary::Activation, 1))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn competing_followups_share_one_identity_or_steer_or_preserve_busy_for_distinct_messages(
 ) -> Result<()> {

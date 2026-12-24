@@ -95,6 +95,8 @@ before coordinated writers emit it. See the operations guide for rollout details
   real successful acknowledgement suppression, each first-message crash boundary,
   active-owner takeover and terminal transport backpressure. Broker lease revision
   deletion models loss; recovery closes/stops the same IDs without new execution.
+  `crash_recovery_leaves_worker_stack_to_spare` repeats one crash boundary on
+  worker threads with less than the default stack.
 
 `src/fault_injection.rs` has runner/store-local counters and semaphore pause guards.
 Dropping a guard releases work, including during assertion unwinding. Publication
