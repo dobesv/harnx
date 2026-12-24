@@ -140,32 +140,32 @@ async fn unary_hitl_rejection_full_reason_is_model_visible_and_reply_dedupe_surv
     Ok(())
 }
 
-async fn wait_for_publication_settled(http: &Http, storage: &str) -> Result<()> {
+/// Wait until the turn that raised the challenge has let go of its context. The
+/// response goes out before the runner drains its outbox and releases ownership,
+/// and both of those writes change the document.
+async fn wait_for_turn_released(http: &Http, storage: &str) -> Result<()> {
     tokio::time::timeout(DEADLINE, async {
-        while http
-            .h
-            .store
-            .read_context(storage)
-            .await?
-            .unwrap()
-            .document
-            .state
-            .active
-            .as_ref()
-            .unwrap()
-            .publication
-            .pending
-            .is_some()
-        {
+        loop {
+            let document = http
+                .h
+                .store
+                .read_context(storage)
+                .await?
+                .context("context")?
+                .document;
+            let active = document.state.active.as_ref().context("active task")?;
+            if document.owner.is_none() && active.publication.pending.is_none() {
+                return Ok::<_, anyhow::Error>(());
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        Ok::<_, anyhow::Error>(())
     })
-    .await?
+    .await
+    .context("turn release deadline")?
 }
 
 async fn await_parked_baseline(http: &Http, storage: &str, task: &Value) -> Result<(Value, Value)> {
-    wait_for_publication_settled(http, storage).await?;
+    wait_for_turn_released(http, storage).await?;
     let before = serde_json::to_value(http.h.store.read_context(storage).await?.unwrap().document)?;
     let log = serde_json::to_value(entries(http, task).await?)?;
     Ok((before, log))

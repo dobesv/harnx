@@ -26,30 +26,48 @@ struct Submission<'a> {
     log_tail: u64,
 }
 
-/// The outcome of an answer found recorded as entry `recorded_seq` and equal
-/// to the submitted one. An entry that was in the log before the first send
-/// is someone else's; a later one was recorded by one of this call's sends.
+/// The answer found recorded for a request: its log entry and whether it
+/// equals the submitted one.
+pub(super) struct RecordedAnswer {
+    pub seq: u64,
+    pub matches: bool,
+}
+
+/// What the log says about a submitted decision; `None` while it is still
+/// undecided. An answer that was in the log before the first send is someone
+/// else's; a later one was recorded by one of this call's sends. This call's
+/// own answer counts as applied even if the round has ended since: the worker
+/// may finish the round before its reply arrives.
 ///
 /// Another caller's identical answer recorded during this call reads as this
 /// call's own. That takes two identical answers at once and a reply that is
 /// late or lost: the worker's reply to the first send tells them apart.
-pub(super) fn matching_answer(recorded_seq: u64, log_tail: u64) -> InteractionDecisionOutcome {
-    if recorded_seq > log_tail {
-        InteractionDecisionOutcome::Applied
-    } else {
-        InteractionDecisionOutcome::AlreadyApplied
+pub(super) fn logged_outcome(
+    recorded: Option<RecordedAnswer>,
+    round_ended: bool,
+    log_tail: u64,
+) -> Option<InteractionDecisionOutcome> {
+    match recorded {
+        Some(answer) if answer.matches && answer.seq > log_tail => {
+            Some(InteractionDecisionOutcome::Applied)
+        }
+        _ if round_ended => Some(InteractionDecisionOutcome::AfterComplete),
+        Some(answer) if answer.matches => Some(InteractionDecisionOutcome::AlreadyApplied),
+        Some(_) => Some(InteractionDecisionOutcome::Conflicting),
+        None => None,
     }
 }
 
-/// The outcome of a resend the worker answered "already applied", from what
-/// the log says about the recorded answer. The worker's word stands unless the
-/// log shows that an earlier send of this call recorded it.
+/// The outcome of a resend, from the worker's reply and what the log says
+/// about the recorded answer. The worker's word stands unless the log shows
+/// that an earlier send of this call recorded it.
 fn resend_outcome(
+    replied: InteractionDecisionOutcome,
     recorded: Result<(bool, Option<InteractionDecisionOutcome>)>,
 ) -> InteractionDecisionOutcome {
     match recorded {
         Ok((_, Some(InteractionDecisionOutcome::Applied))) => InteractionDecisionOutcome::Applied,
-        _ => InteractionDecisionOutcome::AlreadyApplied,
+        _ => replied,
     }
 }
 
@@ -103,7 +121,7 @@ impl NatsSession {
                 let recorded = self
                     .recover_interaction_outcome(&mut observer, &submission)
                     .await;
-                return Ok(resend_outcome(recorded));
+                return Ok(resend_outcome(reply.outcome, recorded));
             }
 
             let (found, outcome) = self
@@ -195,20 +213,15 @@ pub(super) fn evaluate_interaction_outcome(
         return Some(InteractionDecisionOutcome::WrongSequence);
     }
     let round_seq = requested.tool_round_seq;
-    if round_is_terminal(&effective, round_seq) {
-        return Some(InteractionDecisionOutcome::AfterComplete);
-    }
     let round_entries = entries_for_round(&effective, round_seq);
-    if let Some((recorded_seq, existing)) =
-        existing_response(round_entries, interaction_id, request_seq)
-    {
-        return Some(if existing == *response {
-            matching_answer(recorded_seq, log_tail)
-        } else {
-            InteractionDecisionOutcome::Conflicting
+    let recorded =
+        existing_response(round_entries, interaction_id, request_seq).map(|(seq, existing)| {
+            RecordedAnswer {
+                seq,
+                matches: existing == *response,
+            }
         });
-    }
-    None
+    logged_outcome(recorded, round_is_terminal(&effective, round_seq), log_tail)
 }
 
 #[cfg(test)]

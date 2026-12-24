@@ -893,16 +893,21 @@ async fn e2e_success_criterion_7_drop_sse_mid_run_run_continues_and_persists() {
     // Release the gate so the run completes
     release.notify_one();
 
-    // Wait for run to finish
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Verify run completed and persisted despite no SSE subscribers
-    let persisted = load_session_messages(&config, "plain", "criteria-7");
-    assert!(
-        persisted.iter().any(|msg| msg.role.is_assistant()
-            && msg.content.to_text().contains("finished after disconnect")),
-        "assistant turn should persist even without SSE subscribers"
-    );
+    // With no subscriber left, the session log is the only sign that the run
+    // finished. The deadline only stops a run that never persists its answer.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !load_session_messages(&config, "plain", "criteria-7")
+            .iter()
+            .any(|msg| {
+                msg.role.is_assistant()
+                    && msg.content.to_text().contains("finished after disconnect")
+            })
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("assistant turn should persist even without SSE subscribers");
 }
 
 #[tokio::test(flavor = "multi_thread")]

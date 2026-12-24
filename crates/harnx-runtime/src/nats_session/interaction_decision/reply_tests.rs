@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use harnx_core::session::SessionLogEntry;
 use harnx_core::tool::ToolCall;
 use serde_json::json;
-use InteractionDecisionOutcome::{AlreadyApplied, Applied};
+use InteractionDecisionOutcome::{AfterComplete, AlreadyApplied, Applied};
 
 const REQUEST_SEQ: u64 = 2;
 
@@ -68,11 +68,20 @@ async fn session_with_request(name: &str) -> (NatsServerHandle, NatsSession, Nat
     (server, session, log)
 }
 
-/// A worker that records the answer only once the command has been sent
-/// twice, then sends `replies`, one per send in order; `None` is a lost reply.
+fn round_results() -> SessionLogEntry {
+    SessionLogEntry::ToolResults {
+        results: vec![],
+        handoff_selection: None,
+        timestamp: None,
+    }
+}
+
+/// A worker that appends `rows` only once the command has been sent twice,
+/// then sends `replies`, one per send in order; `None` is a lost reply.
 async fn record_after_resend(
     session: &NatsSession,
     log: NatsSessionLog,
+    rows: Vec<SessionLogEntry>,
     replies: [Option<InteractionDecisionOutcome>; 2],
 ) -> tokio::task::JoinHandle<()> {
     let client = session.client.clone();
@@ -86,7 +95,9 @@ async fn record_after_resend(
             commands.next().await.unwrap(),
             commands.next().await.unwrap(),
         ];
-        log.append_event_async(&recorded_answer()).await.unwrap();
+        for row in rows {
+            log.append_event_async(&row).await.unwrap();
+        }
         for (send, reply) in sends.into_iter().zip(replies) {
             let Some(reply) = reply else { continue };
             let payload = serde_json::to_vec(&reply).unwrap();
@@ -110,7 +121,13 @@ async fn decide(session: &NatsSession) -> InteractionDecisionOutcome {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_to_the_first_send_that_arrives_after_the_resend_is_used() {
     let (_server, session, log) = session_with_request("late-reply").await;
-    let worker = record_after_resend(&session, log, [Some(Applied), Some(AlreadyApplied)]).await;
+    let worker = record_after_resend(
+        &session,
+        log,
+        vec![recorded_answer()],
+        [Some(Applied), Some(AlreadyApplied)],
+    )
+    .await;
     assert_eq!(decide(&session).await, Applied);
     worker.abort();
 }
@@ -118,8 +135,37 @@ async fn a_reply_to_the_first_send_that_arrives_after_the_resend_is_used() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resend_that_finds_this_calls_own_answer_reports_it_applied() {
     let (_server, session, log) = session_with_request("lost-reply").await;
-    let worker = record_after_resend(&session, log, [None, Some(AlreadyApplied)]).await;
+    let worker = record_after_resend(
+        &session,
+        log,
+        vec![recorded_answer()],
+        [None, Some(AlreadyApplied)],
+    )
+    .await;
     assert_eq!(decide(&session).await, Applied);
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn this_calls_own_answer_is_applied_even_if_the_round_ends_before_a_reply() {
+    for (name, reply) in [
+        ("ended-replied", Some(AfterComplete)),
+        ("ended-silent", None),
+    ] {
+        let (_server, session, log) = session_with_request(name).await;
+        let rows = vec![recorded_answer(), round_results()];
+        let worker = record_after_resend(&session, log, rows, [None, reply]).await;
+        assert_eq!(decide(&session).await, Applied, "{name}");
+        worker.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_that_ends_without_this_calls_answer_is_reported_as_complete() {
+    let (_server, session, log) = session_with_request("ended-elsewhere").await;
+    let rows = vec![round_results()];
+    let worker = record_after_resend(&session, log, rows, [None, Some(AfterComplete)]).await;
+    assert_eq!(decide(&session).await, AfterComplete);
     worker.abort();
 }
 
