@@ -218,7 +218,7 @@ After changing A2A ownership, recovery, steering or HITL resumption, run the
 suite by hand, against nats-server 2.15.3:
 
 ```sh
-cargo nextest run -p harnx-a2a-server --features fault-injection -E 'test(/multi_replica/)'
+cargo nextest run -p harnx-a2a-server --features fault-injection -E 'test(/multi_replica|supervision/)'
 ```
 
 A change elsewhere can also stop the suite from compiling, and nothing reports it.
