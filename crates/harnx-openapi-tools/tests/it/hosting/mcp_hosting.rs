@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use harnx_core::require_nextest;
+use harnx_test_bins::McpHttpServer;
 use serde_json::{json, Value};
-use tokio::process::Child as TokioChild;
 
 use crate::common;
 use crate::dispatch_recorder::{MockRecorder, PlannedResponse};
-use crate::hosting::{free_tcp_port, McpStdioSession};
+use crate::hosting::McpStdioSession;
 
 const BEARER: &str = "mcp-hosting-bearer";
 
@@ -151,13 +151,13 @@ async fn mcp_http_discovers_and_invokes_over_streamable_http() -> Result<()> {
         PlannedResponse::empty("204", vec![("X-Request-Id", "http-1")])
     }))
     .await;
-    let mut child = spawn_mcp_http(&recorder.url("")).await?;
+    let server = spawn_mcp_http(&recorder.url("")).await?;
 
-    let base = child.base.clone();
+    let base = server.url();
     let client = reqwest::Client::new();
     let (session_id, initialize) = post_jsonrpc(
         &client,
-        &base,
+        base,
         None,
         json!({
             "jsonrpc": "2.0",
@@ -179,7 +179,7 @@ async fn mcp_http_discovers_and_invokes_over_streamable_http() -> Result<()> {
     // notifications/initialized: 202 expected, no body to parse.
     post_jsonrpc(
         &client,
-        &base,
+        base,
         session_id.as_deref(),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     )
@@ -187,7 +187,7 @@ async fn mcp_http_discovers_and_invokes_over_streamable_http() -> Result<()> {
 
     let (_, list) = post_jsonrpc(
         &client,
-        &base,
+        base,
         session_id.as_deref(),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )
@@ -202,7 +202,7 @@ async fn mcp_http_discovers_and_invokes_over_streamable_http() -> Result<()> {
 
     let envelope = http_tools_call_envelope(
         &client,
-        &base,
+        base,
         session_id.as_deref(),
         json!({"name": "postEcho", "arguments": {"body": {"value": 7}}}),
     )
@@ -216,7 +216,6 @@ async fn mcp_http_discovers_and_invokes_over_streamable_http() -> Result<()> {
     assert_eq!(requests[0].target, "/rest/hosting/echo");
     assert_eq!(requests[0].body, serde_json::to_vec(&json!({"value": 7}))?);
 
-    let _ = child.kill().await;
     Ok(())
 }
 
@@ -248,61 +247,10 @@ fn escaped_text_body(plain: usize, quotes: usize) -> String {
     format!("{}{}", "x".repeat(plain), "\"".repeat(quotes))
 }
 
-/// A spawned `--mcp-http` server, ready to answer JSON-RPC at `base`.
-struct McpHttpServer {
-    child: TokioChild,
-    base: String,
-}
-
-/// Spawn `harnx-openapi-tools --mcp-http` against the mock API and wait for
-/// its Streamable HTTP endpoint to answer.
+/// Start `harnx-openapi-tools --mcp-http` against the mock API.
 async fn spawn_mcp_http(base_url: &str) -> Result<McpHttpServer> {
-    let port = free_tcp_port().await;
-    let mut args = hosting_args(base_url);
-    args.extend([
-        "--mcp-http".to_string(),
-        "--host".to_string(),
-        "127.0.0.1".to_string(),
-        "--port".to_string(),
-        port.to_string(),
-    ]);
-    let mut command = crate::hosting::mcp_http_command(&args);
-    let child = command
-        .spawn()
-        .expect("spawn harnx-openapi-tools --mcp-http");
-    let base = format!("http://127.0.0.1:{port}/mcp");
-    wait_for_http(&base).await?;
-    Ok(McpHttpServer { child, base })
-}
-
-impl McpHttpServer {
-    async fn kill(&mut self) -> std::io::Result<()> {
-        self.child.kill().await
-    }
-}
-
-/// The MCP HTTP server logs its endpoint and serves only after the listener
-/// is bound; poll the endpoint until the first request is answered.
-async fn wait_for_http(base: &str) -> Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if reqwest::Client::new()
-            .post(base)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .body("{}")
-            .send()
-            .await
-            .is_ok()
-        {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "MCP HTTP server never started"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let command = crate::hosting::mcp_http_command(&hosting_args(base_url));
+    McpHttpServer::spawn(command).await
 }
 
 async fn post_jsonrpc(
@@ -551,13 +499,13 @@ async fn mcp_http_projects_near_limit_and_over_limit_results() -> Result<()> {
         PlannedResponse::text("200", vec![], b"ack".to_vec())
     }))
     .await;
-    let mut child = spawn_mcp_http(&recorder.url("")).await?;
-    let base = child.base.clone();
+    let server = spawn_mcp_http(&recorder.url("")).await?;
+    let base = server.url();
     let client = reqwest::Client::new();
 
     // Legacy session: near-limit escaped-text reply arrives as a success
     // envelope; the over-limit reply is the small error doc.
-    let (session_id, _) = http_initialize(&client, &base).await?;
+    let (session_id, _) = http_initialize(&client, base).await?;
     let body = escaped_text_body(45_000, 3_000);
     recorder.enqueue(PlannedResponse::text(
         "200",
@@ -566,7 +514,7 @@ async fn mcp_http_projects_near_limit_and_over_limit_results() -> Result<()> {
     ));
     let envelope = http_tools_call_envelope(
         &client,
-        &base,
+        base,
         session_id.as_deref(),
         json!({"name": "getText", "arguments": {}}),
     )
@@ -582,7 +530,7 @@ async fn mcp_http_projects_near_limit_and_over_limit_results() -> Result<()> {
     ));
     let (_, call) = post_jsonrpc(
         &client,
-        &base,
+        base,
         session_id.as_deref(),
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "getText", "arguments": {}}}),
     )
@@ -591,12 +539,12 @@ async fn mcp_http_projects_near_limit_and_over_limit_results() -> Result<()> {
 
     // Structured session: the near-limit binary reply arrives as the dual
     // structuredContent + compact text projection.
-    let (structured_id, _) = http_initialize(&client, &base).await?;
+    let (structured_id, _) = http_initialize(&client, base).await?;
     let reply_bytes = vec![0xB7u8; 43_000];
     recorder.enqueue(binary_response(reply_bytes.clone()));
     let (_, call) = post_jsonrpc(
         &client,
-        &base,
+        base,
         structured_id.as_deref(),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "getBytes", "arguments": {}, "_meta": {"harnx:structured_result": true}}}),
     )
@@ -610,7 +558,6 @@ async fn mcp_http_projects_near_limit_and_over_limit_results() -> Result<()> {
     assert!(!text.contains('\n'), "compact text projection: {text:?}");
     assert_eq!(envelope_from_text(text), *structured);
 
-    let _ = child.kill().await;
     Ok(())
 }
 

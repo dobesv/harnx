@@ -1,5 +1,4 @@
-use std::process::Stdio;
-
+use harnx_test_bins::McpHttpServer;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ErrorCode, Implementation, InitializeRequestParams,
@@ -21,61 +20,20 @@ impl ClientHandler for TestClient {
     }
 }
 
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-async fn pick_port() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-async fn wait_for_port(port: u16) {
-    let address = format!("127.0.0.1:{port}");
-    let start = std::time::Instant::now();
-    while start.elapsed() < std::time::Duration::from_secs(5) {
-        if tokio::net::TcpStream::connect(&address).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for {address}");
-}
-
-fn spawn_server(port: u16) -> ChildGuard {
+async fn spawn_server() -> McpHttpServer {
     let bin = std::env::var("CARGO_BIN_EXE_harnx-fetch-tools")
         .expect("CARGO_BIN_EXE_harnx-fetch-tools must be set");
-    ChildGuard(
-        std::process::Command::new(bin)
-            .args([
-                "--mcp-http",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn fetch-tools"),
-    )
+    let command = std::process::Command::new(bin);
+    McpHttpServer::spawn(command)
+        .await
+        .expect("start fetch-tools")
 }
 
 #[tokio::test]
 async fn http_mode_lists_tools_and_returns_ssrf_as_tool_error() {
-    let port = pick_port().await;
-    let _child = spawn_server(port);
-    wait_for_port(port).await;
-
+    let server = spawn_server().await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let config =
-        StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{port}/mcp"));
+    let config = StreamableHttpClientTransportConfig::with_uri(server.url());
     let transport = StreamableHttpClientTransport::with_client(client, config);
     let service = rmcp::service::serve_client(TestClient, transport)
         .await

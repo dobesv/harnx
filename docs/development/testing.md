@@ -270,6 +270,8 @@ mode always does; OAuth-mode tests pass `--addr 127.0.0.1:0` with
 `--auth-config`), and parse the bound address from its stderr listening line when
 the test needs to connect (`listening_base` and `hosted_listening_base` in
 `crates/harnx-review/tests/it/local_mode/process.rs`).
+For a tool server's `--mcp-http` mode, `harnx_test_bins::McpHttpServer` does
+this: it passes `--port 0` and returns the URL the server logged.
 
 ### NATS/GC tests: CI coverage and isolation
 
