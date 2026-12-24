@@ -63,6 +63,10 @@ async fn wait_for_empty_scope(client: &async_nats::Client, scope: &ServerScope) 
     .await
 }
 
+/// The client renews after a third of this, so a renewal can be 20 seconds late
+/// before the worker drops the reservation.
+const LOCAL_WORKER_TTL: Duration = Duration::from_secs(30);
+
 struct LocalWorkerHarness {
     _worker: AbortOnDropHandle<Result<()>>,
     config: Config,
@@ -90,7 +94,7 @@ impl LocalWorkerHarness {
         }
         let readiness = harnx_healthz::Readiness::default();
         let daemon = WorkerDaemonConfig::local("client-worker")?
-            .with_tool_reservation_timing_for_test(Duration::from_secs(3), Duration::ZERO);
+            .with_tool_reservation_timing_for_test(LOCAL_WORKER_TTL, Duration::ZERO);
         let mut worker = AbortOnDropHandle::new(tokio::spawn({
             let readiness = readiness.clone();
             let global = global.clone();
@@ -169,6 +173,9 @@ async fn local_open_discovers_tools_with_caller_identity_renews_and_closes() -> 
         return Ok(());
     };
     let harness = LocalWorkerHarness::spawn(server.url()).await?;
+    let client = async_nats::connect(server.url()).await?;
+    let mut inboxes = client.subscribe("_INBOX.>").await?;
+    client.flush().await?;
     let mut handle = ToolReservationHandle::open(
         harness.config.clone(),
         harness.route.clone(),
@@ -187,16 +194,23 @@ async fn local_open_discovers_tools_with_caller_identity_renews_and_closes() -> 
     let scope = handle.server_scope().context("initial scope unavailable")?;
     verify_caller_identity_tool_call(&handle, &scope).await?;
 
-    let client = async_nats::connect(server.url()).await?;
     let id = handle.session_id().to_owned();
     let key = handle.session_storage_key().to_owned();
     let metadata = assert_inline_metadata(&client, &key).await?;
 
-    // Keep the claim beyond its original TTL. Successful renews don't bump generation.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Successful renews don't bump generation. That a renewal extends the claim
+    // past its original TTL is the worker's side, tested with the handler.
+    assert_eq!(
+        await_renew_reply(&mut inboxes).await?,
+        ToolReservationControlReply::Ok(ToolReservationOk::Ok)
+    );
+    inboxes.unsubscribe().await?;
     assert_eq!(handle.generation(), 0);
     assert_eq!(handle.server_scope(), Some(scope.clone()));
     handle.close().await?;
+    // The renewer has stopped, so this counts every change it ever published:
+    // the close, and nothing for the renewal.
+    assert_eq!(handle.generation(), 1);
     handle.close().await?;
     assert!(handle.server_scope().is_none());
     wait_for_empty_scope(&client, &scope).await?;
@@ -213,6 +227,26 @@ async fn local_open_discovers_tools_with_caller_identity_renews_and_closes() -> 
     drop(dropped);
     wait_for_empty_scope(&client, &dropped_scope).await?;
     Ok(())
+}
+
+/// The worker's answer to the next renewal, seen from outside both ends.
+async fn await_renew_reply(
+    inboxes: &mut async_nats::Subscriber,
+) -> Result<ToolReservationControlReply> {
+    tokio::time::timeout(CI_SAFE_TIMEOUT, async {
+        let mut reply_to = None;
+        loop {
+            let message = inboxes.next().await.context("inbox observer closed")?;
+            if reply_to.as_ref() == Some(&message.subject) {
+                return Ok(serde_json::from_slice(&message.payload)?);
+            }
+            if let Ok(ToolReservationControl::Renew(_)) = serde_json::from_slice(&message.payload) {
+                reply_to = message.reply;
+            }
+        }
+    })
+    .await
+    .context("the client never got an answer to a renewal")?
 }
 
 async fn await_matching_reserve_reply(

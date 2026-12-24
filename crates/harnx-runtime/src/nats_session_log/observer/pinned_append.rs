@@ -19,8 +19,7 @@ use crate::nats_session_log::by_layout::off_stack;
 use crate::nats_session_log::cohort::{self, Appended};
 use crate::nats_session_log::location::{resolve, Freshness, LogLocation};
 use crate::nats_session_log::{
-    is_sequence_conflict, is_stream_not_found, log_ended, names_a_foreign_location,
-    serialize_entry, NatsSessionLog,
+    is_final_answer, is_sequence_conflict, log_ended, serialize_entry, NatsSessionLog,
 };
 use crate::session_log_layout::CohortLocation;
 use anyhow::{bail, ensure, Result};
@@ -204,16 +203,14 @@ impl PinnedAppend<'_> {
 /// `NatsSessionLog`'s own appends retry opening a stream. Each attempt checks
 /// the pin again. It stops at once on an answer that waiting won't change: a
 /// lost identity, a missing stream a handle may not create, a record naming
-/// a log that isn't the session's, or a deleted session.
+/// a log that isn't the session's or that can't be read, or a deleted
+/// session.
 async fn retrying<Prepare>(prepare: impl FnMut() -> Prepare) -> Result<()>
 where
     Prepare: Future<Output = Result<()>>,
 {
     retry_until(Instant::now() + RECOVERY_TIMEOUT, prepare, |error| {
-        !lost_identity(error)
-            && !is_stream_not_found(error)
-            && !names_a_foreign_location(error)
-            && !log_ended(error)
+        !lost_identity(error) && !is_final_answer(error)
     })
     .await
 }
