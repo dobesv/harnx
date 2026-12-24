@@ -37,6 +37,13 @@ impl KillOnCloseJob {
     /// Tie the lifetime of the process behind `process` to this job. The
     /// caller's child keeps the handle open for the call; `None` means the
     /// child has already been reaped.
+    ///
+    /// The child is already running when it joins, so a harnx that dies
+    /// between its start and this call leaves it behind. Creating the child
+    /// suspended would close that gap, but then something has to resume it:
+    /// Tokio's `Child` doesn't expose the main thread to resume, and a resume
+    /// that fails leaves a child that never runs, which is worse than one
+    /// that is occasionally left running.
     // qual:allow(unsafe) reason: "Win32 job assignment and a zero-timeout poll; both borrow handles that stay open for the call"
     pub(super) fn adopt(&self, process: Option<RawHandle>) {
         let (Some(job), Some(process)) = (&self.0, process) else {
