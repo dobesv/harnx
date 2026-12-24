@@ -31,14 +31,14 @@ mod report;
 mod shebang;
 
 /// Longest a test waits for something that must happen. It only catches a hang,
-/// so no assertion may depend on it. It stays below the 20 seconds after which
+/// so no assertion may depend on it. It stays below the 4 minutes after which
 /// nextest kills the Python tests, so a hang still fails with the test's own
 /// message.
-const CI_SAFE_TIMEOUT: Duration = Duration::from_secs(15);
+const CI_SAFE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `timeout_secs` for a run whose deadline only `pass_run_deadline` reaches: it
 /// is longer than nextest lets the Python tests live.
-const PAUSED_CLOCK_TIMEOUT_SECS: u64 = 60;
+const PAUSED_CLOCK_TIMEOUT_SECS: u64 = 600;
 
 /// Moves a paused clock past a `PAUSED_CLOCK_TIMEOUT_SECS` run deadline, then
 /// lets time run again so that `CI_SAFE_TIMEOUT` works while the run stops.

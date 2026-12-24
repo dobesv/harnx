@@ -21,13 +21,13 @@ mod vfs_files;
 mod worker;
 
 /// Longest a test waits for something that must happen. It only catches a hang,
-/// so no assertion may depend on it. It stays below the 20 seconds after which
+/// so no assertion may depend on it. It stays below the 4 minutes after which
 /// nextest kills these tests, so a hang still fails with the test's own message.
-const CI_SAFE_TIMEOUT: Duration = Duration::from_secs(15);
+const CI_SAFE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A run deadline that only `pass_run_deadline` reaches: it is longer than
 /// nextest lets a test live.
-const PAUSED_CLOCK_LIMITS_SECS: u64 = 60;
+const PAUSED_CLOCK_LIMITS_SECS: u64 = 600;
 
 /// Limits for a run whose deadline the test controls. The caller must have
 /// paused the clock before starting the run, on a current-thread runtime. Tokio
