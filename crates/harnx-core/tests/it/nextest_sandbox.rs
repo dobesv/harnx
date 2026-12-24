@@ -4,6 +4,7 @@
 //! stands in for the shell nextest was started from.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -207,8 +208,14 @@ impl Marker {
     }
 }
 
+/// How long `wait_until` waits before it calls the test hung. A loaded machine
+/// can take many seconds over what is normally instant, so this is long, but
+/// shorter than the 300 seconds the tests' leftover processes sleep: one that
+/// is never killed must still be running when it expires.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
 fn wait_until(condition: impl Fn() -> bool, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + HANG_GUARD;
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -510,18 +517,18 @@ fn stops_the_test_when_nextest_terminates_the_runner() {
     let marker = Marker::new();
     // `; exit 0` stops sh from exec'ing sleep, so the marker stays visible.
     let mut child = Shell::test_run(home.path())
-        .command(&[
-            "sh",
-            "-c",
-            "touch \"$HOME/ready\"; sleep 300; exit 0",
-            marker.as_arg(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .command(&["sh", "-c", "echo ready; sleep 300; exit 0", marker.as_arg()])
+        .stdout(Stdio::piped())
         .spawn()
         .expect("start the runner");
-    wait_until(|| home.path().join("ready").exists(), "the test to start");
-    wait_until(|| marker.is_running(), "pgrep to see the test");
+    // However long the start takes, this returns when the test runs, or with
+    // nothing read if the runner exits first.
+    let mut started = String::new();
+    BufReader::new(child.stdout.take().expect("stdout is piped"))
+        .read_line(&mut started)
+        .expect("read the test's output");
+    assert_eq!(started, "ready\n", "the runner exited before the test ran");
+    assert!(marker.is_running(), "pgrep doesn't see the test");
     let killed = Command::new("kill")
         .arg("-TERM")
         .arg(child.id().to_string())

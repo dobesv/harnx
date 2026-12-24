@@ -257,7 +257,7 @@ run_linux() {
 # The light sandbox: a private home, the filtered environment and a process
 # group, without namespaces, a private /tmp or masks. macOS has nothing else.
 run_in_process_group() {
-    local home child status
+    local home child= signal= status
     # Under /tmp rather than macOS's long per-user TMPDIR: tests create Unix
     # sockets under the TMPDIR set below, and macOS caps a socket path at 104
     # bytes. Claude Code's sandbox makes /tmp read-only and leaves only its own
@@ -276,6 +276,18 @@ run_in_process_group() {
     # Tells the test, such as the canary, that it got the light sandbox.
     [ "$mode" = light ] && pairs+=("HARNX_TEST_SANDBOX=light")
 
+    # Passes a signal on to the test. The traps are set before the test starts:
+    # set after, a signal that arrived in between would kill this script and
+    # leave the test running. One that arrives before `child` is known is
+    # delivered below.
+    pass_on() {
+        signal=$1
+        [ -z "$child" ] || kill "-$signal" -- "-$child" 2>/dev/null
+    }
+    trap 'pass_on INT' INT
+    trap 'pass_on TERM' TERM
+    trap 'pass_on HUP' HUP
+
     # Job control gives the test its own process group, so whatever it leaves
     # behind can be killed with it.
     set -m
@@ -284,9 +296,7 @@ run_in_process_group() {
     # Job control was needed only to give the test its own process group.
     # Left on, bash 3.2 hands the terminal to every later foreground command.
     set +m
-    trap 'kill -INT -- "-$child" 2>/dev/null' INT
-    trap 'kill -TERM -- "-$child" 2>/dev/null' TERM
-    trap 'kill -HUP -- "-$child" 2>/dev/null' HUP
+    [ -z "$signal" ] || pass_on "$signal"
     while :; do
         wait "$child"
         status=$?

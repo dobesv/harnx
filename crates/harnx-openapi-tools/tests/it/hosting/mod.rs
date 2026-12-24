@@ -422,14 +422,6 @@ impl McpStdioSession {
 
 /// A command for the MCP Streamable HTTP transport, with the same cleaned
 /// environment as the NATS server.
-pub fn mcp_http_command(args: &[String]) -> TokioCommand {
-    base_server_command(args)
-}
-
-/// A TCP port the server can bind: bind to port 0, read the port, release.
-pub async fn free_tcp_port() -> u16 {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    listener.local_addr().unwrap().port()
+pub fn mcp_http_command(args: &[String]) -> std::process::Command {
+    base_server_command(args).into_std()
 }

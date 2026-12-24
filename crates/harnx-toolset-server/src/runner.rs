@@ -165,6 +165,8 @@ async fn serve_mcp_http(
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .with_context(|| format!("failed to bind {host}:{port}"))?;
+    // With port 0 the system picks the port, so log the bound address.
+    let address = listener.local_addr().context("read bound address")?;
     if let Some(readiness) = readiness.as_ref() {
         readiness.ready();
     }
@@ -178,7 +180,7 @@ async fn serve_mcp_http(
         shutdown_ct.cancel();
     });
 
-    log::info!("serving MCP HTTP at http://{host}:{port}/mcp");
+    log::info!("serving MCP HTTP at http://{address}/mcp");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { ct.cancelled().await })
         .await

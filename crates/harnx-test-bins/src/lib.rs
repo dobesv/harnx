@@ -8,8 +8,10 @@ use anyhow::{Context, Result};
 use tempfile::TempDir;
 
 mod cluster;
+mod mcp_http;
 
 pub use cluster::spawn_nats_cluster;
+pub use mcp_http::McpHttpServer;
 
 /// Isolated JetStream-enabled `nats-server` process for an integration test.
 ///
