@@ -40,10 +40,17 @@ pub struct ObservedPrompt {
     observer: Arc<tokio::sync::Mutex<Option<crate::nats_event_sink::SessionObserver>>>,
     reader: crate::nats_session_log::DurableObserver,
     initial_cut: crate::nats_session_log::ObserverCut,
+    first_follow: Arc<FirstFollow>,
+}
+
+/// What admission read that the prompt's first follower takes over.
+struct FirstFollow {
     /// The plan through `initial_cut` the receipt was decided from, when
     /// admission had one. The follower takes it and advances it rather than
     /// reading the log from the start again.
-    initial_plan: Arc<tokio::sync::Mutex<Option<crate::observer_replay::ReplayPlan>>>,
+    plan: tokio::sync::Mutex<Option<crate::observer_replay::ReplayPlan>>,
+    /// The lease key as admission found it, for the follower's watchdog.
+    lease_baseline: crate::nats_lease::AdmissionBaseline,
 }
 
 impl std::fmt::Debug for ObservedPrompt {

@@ -1,4 +1,4 @@
-use super::ObservedPrompt;
+use super::{FirstFollow, ObservedPrompt};
 use crate::nats_session::{requested_seq_status_metadata, NatsSession, RequestedSeqStatus};
 use crate::nats_session_log::ObserverIdentityLost;
 use crate::observer_replay::{advanced, log_advance_fallback, EntryKind, ReplayPlan};
@@ -66,7 +66,10 @@ impl NatsSession {
             user_msg_seq: sequence,
             execution_id: None,
             initial_cut: observer.cut().clone(),
-            initial_plan: Arc::new(tokio::sync::Mutex::new(Some(plan))),
+            first_follow: Arc::new(FirstFollow {
+                plan: tokio::sync::Mutex::new(Some(plan)),
+                lease_baseline: Default::default(),
+            }),
             reader: observer.durable_reader(),
             observer: Arc::new(tokio::sync::Mutex::new(Some(observer))),
         }))
@@ -132,7 +135,11 @@ impl NatsSession {
             Some(Arc::new(tokio::sync::Mutex::new(observer.durable_reader())));
         // SUB and fixed identity precede bind/append, including a steering join
         // whose running worker can consume the row immediately.
-        let prompt = admitting.append_user_content(content).await?;
+        let (lease_baseline, prompt) = tokio::join!(
+            self.lease_baseline(),
+            admitting.append_user_content(content)
+        );
+        let prompt = prompt?;
         // First admission can create the stream. Adopt its identity now without
         // moving the subscription's initial output fence to the discovery tail.
         let initial_cut = observer.capture_cut().await?;
@@ -149,7 +156,10 @@ impl NatsSession {
             execution_id: prompt.execution_id,
             reader,
             initial_cut,
-            initial_plan: Arc::default(),
+            first_follow: Arc::new(FirstFollow {
+                plan: Default::default(),
+                lease_baseline: crate::nats_lease::AdmissionBaseline::new(lease_baseline),
+            }),
             observer: Arc::new(tokio::sync::Mutex::new(Some(observer))),
         })
     }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::common;
+use futures_util::StreamExt;
 use harnx_core::event::{AgentEvent, ContentBlock, ModelEvent};
 use harnx_runtime::nats_event_sink::{events_subject, AdvisoryEnvelope};
 
@@ -323,6 +324,45 @@ async fn unclaimed_prompt_has_bounded_attach_without_false_run_finished() {
         .rpc(json!({"jsonrpc":"2.0","id":4,"method":"session/get"}))
         .await;
     assert_eq!(settled["result"]["state"]["status"], "interrupted");
+}
+
+/// A worker that takes the prompt and is gone again before the attachment's
+/// first lease check is a lost worker, not a prompt nobody claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_lost_between_lease_polls_ends_attach_as_lost() {
+    let fixture = Unclaimed::new(60).await;
+    let lease_config = NatsLeaseConfig::default();
+    // An earlier turn's lease leaves its marker on the key.
+    fixture.claim().await.release().await.unwrap();
+    let response = fixture.attach().await;
+    let bucket = &lease_config.bucket;
+    let client = fixture.log.jetstream().client();
+    let mut polls = client
+        .subscribe(format!(
+            "$JS.API.DIRECT.GET.KV_{bucket}.$KV.{bucket}.{}",
+            lease_config.key_for_session(&fixture.key)
+        ))
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    let reader = tokio::spawn(read_sse_until(response, Duration::from_secs(90), |read| {
+        has_event(&read.events, "RUN_ERROR")
+    }));
+    // Take the lease between two of the follower's polls.
+    tokio::time::timeout(Duration::from_secs(20), polls.next())
+        .await
+        .expect("the follower must poll the lease")
+        .unwrap();
+    fixture.claim().await.release().await.unwrap();
+
+    let read = reader.await.unwrap();
+    assert!(
+        read.events.iter().any(|event| event["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("stopped without answering"))),
+        "{:?}",
+        read.events
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

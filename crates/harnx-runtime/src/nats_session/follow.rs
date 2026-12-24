@@ -192,7 +192,12 @@ impl NatsSession {
 
     async fn follow_prompt_inner(&self, options: FollowPromptOptions<'_>) -> Result<FollowResult> {
         let mut appended = options.appended;
-        let (mut event_stream, live) = self.prepare_follow_stream(&mut appended).await?;
+        let admitted_baseline = appended.lease_baseline.clone();
+        let (prepared, lease_baseline) = tokio::join!(
+            self.prepare_follow_stream(&mut appended),
+            self.follower_baseline(&admitted_baseline)
+        );
+        let (mut event_stream, live) = prepared?;
         let invocation_id = appended.execution_id().unwrap_or("");
         let prompt_id = appended.user_msg_id().to_string();
         let prompt_seq = appended.user_msg_seq();
@@ -222,6 +227,7 @@ impl NatsSession {
                     boundary_options: options.boundary_options.as_ref(),
                     initial_entries,
                     initial_boundary,
+                    lease_baseline,
                     live: &live,
                 },
                 &mut event_stream,

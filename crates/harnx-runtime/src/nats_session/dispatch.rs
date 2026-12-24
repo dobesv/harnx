@@ -915,6 +915,7 @@ fn dispatch_prompt(id: &str, seq: u64, invocation_id: &str) -> AppendedPrompt {
         execution_id: Some(invocation_id.into()),
         events: None,
         live: None,
+        lease_baseline: Default::default(),
     }
 }
 

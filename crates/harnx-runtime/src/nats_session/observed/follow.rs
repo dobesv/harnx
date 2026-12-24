@@ -8,9 +8,8 @@ use super::{
 };
 use crate::{
     nats_event_sink::SessionObserver,
-    nats_session::{
-        completion::bounded_refresh, NatsTurnResult, RunTurnOptions, SessionLeaseWatchdog,
-    },
+    nats_lease::LeaseBaseline,
+    nats_session::{completion::bounded_refresh, NatsTurnResult, RunTurnOptions},
     nats_session_log::DurableObserver,
     observer_replay::{advanced, log_advance_fallback, EntryKind, ReplayPlan},
 };
@@ -86,7 +85,11 @@ impl NatsSession {
         let prompt = receipt.user_msg_seq();
         let mut output = FollowOutput::default();
         output.sync(&plan, prompt, &agent_sink).await?;
+        let mut lease_baseline = LeaseBaseline::default();
         if !follow_complete(&plan, prompt, options.wait_for_interactions).await? {
+            lease_baseline = self
+                .follower_baseline(&receipt.first_follow.lease_baseline)
+                .await;
             self.publish_activation(prompt, None, options.token_budget)
                 .await?;
         }
@@ -94,10 +97,7 @@ impl NatsSession {
             session: self.clone(),
             reader,
             plan: plan.clone(),
-            watchdog: SessionLeaseWatchdog::with_timeouts(
-                options.orphan_timeout,
-                self.lease_acquisition_timeout,
-            ),
+            watchdog: self.lease_watchdog(&options, lease_baseline),
         };
         let updates = stream::unfold(poller, |mut poller| async move {
             let result = poller.poll().await;
@@ -242,7 +242,7 @@ async fn pending_cancel_signal(pending: &mut Option<mpsc::Receiver<()>>) -> Opti
 /// The follower's first plan, through a cut captured now: the receipt's own
 /// plan advanced, when admission left one, or a read from the start.
 async fn first_plan(receipt: &ObservedPrompt, reader: &mut DurableObserver) -> Result<ReplayPlan> {
-    let initial = receipt.initial_plan.lock().await.take();
+    let initial = receipt.first_follow.plan.lock().await.take();
     let cut = reader.capture_cut().await?;
     let Some(initial) = initial else {
         return ReplayPlan::discover(cut).await;

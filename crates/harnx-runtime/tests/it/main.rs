@@ -40,6 +40,7 @@ mod nats_interaction_decision;
 mod nats_lease;
 mod nats_lease_controlled;
 mod nats_lease_markers;
+mod nats_lease_watchdog;
 mod nats_local_server;
 mod nats_macro_run_limits;
 mod nats_manual_session_cleanup;

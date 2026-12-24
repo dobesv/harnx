@@ -95,8 +95,7 @@ async fn nats_completion_reads_only_entries_after_its_successful_cursor() -> Res
         js,
         "incremental".into(),
         history,
-        None,
-        super::super::LEASE_ACQUISITION_TIMEOUT,
+        SessionLeaseWatchdog::new(),
     );
     tokio::pin!(updates);
     let update = updates.next().await.unwrap()?;
@@ -135,8 +134,7 @@ async fn nats_completion_reports_persistent_read_failure_without_advisories() ->
         js,
         "stalled-child".into(),
         Vec::new(),
-        None,
-        super::super::LEASE_ACQUISITION_TIMEOUT,
+        SessionLeaseWatchdog::new(),
     );
     tokio::pin!(updates);
     let result = tokio::time::timeout(Duration::from_secs(5), updates.next())
@@ -167,8 +165,7 @@ async fn nats_completion_read_keeps_its_deadline_when_other_select_branches_win(
         js,
         "busy-advisories".into(),
         Vec::new(),
-        None,
-        super::super::LEASE_ACQUISITION_TIMEOUT,
+        SessionLeaseWatchdog::new(),
     );
     tokio::pin!(updates);
     let mut advisories = tokio::time::interval(Duration::from_millis(10));

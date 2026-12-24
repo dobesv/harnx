@@ -307,6 +307,7 @@ impl NatsSession {
                 execution_id: Some(ticket.invocation_id().to_owned()),
                 events: None,
                 live: None,
+                lease_baseline: Default::default(),
             })),
             _ => Ok(None),
         }
