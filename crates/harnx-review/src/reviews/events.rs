@@ -36,6 +36,7 @@ pub(super) struct EventSession {
     viewed_watch: InvalidationWatch,
     sender: mpsc::Sender<Event>,
     overflow: bool,
+    reconcile_due: bool,
     permit: Arc<OwnedSemaphorePermit>,
     authorized_at: tokio::time::Instant,
 }
@@ -74,6 +75,7 @@ pub(super) async fn events(
         viewed_watch,
         sender,
         overflow: false,
+        reconcile_due: false,
         permit,
         authorized_at,
     };

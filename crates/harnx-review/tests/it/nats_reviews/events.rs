@@ -325,16 +325,38 @@ async fn wait_closed(
     .await
 }
 
+/// Pauses Tokio time and keeps it still across real socket I/O, so only the test moves it.
+/// Tokio doesn't advance a paused clock by itself while a blocking task is alive. The task ends
+/// with the returned sender, or after three minutes, so that a hung test reaches its own timeouts.
+fn freeze_clock() -> std::sync::mpsc::Sender<()> {
+    let (hold, released) = std::sync::mpsc::channel();
+    tokio::time::pause();
+    tokio::task::spawn_blocking(move || {
+        let _ = released.recv_timeout(Duration::from_secs(180));
+    });
+    hold
+}
+
+/// Half the auth interval equals the reconcile interval, so both fall due at the same instant.
+/// The clock is frozen: a slow recheck can't use up its budget, and the deadlines can't drift.
 #[tokio::test]
 async fn coincident_auth_and_reconcile_deadlines_keep_recovering_and_writes_remain_visible() {
-    let (f, comparison, mut stream) = ReviewFixture::watching(ReviewPolicy {
-        auth_interval: Duration::from_secs(2),
-        reconcile_interval: Duration::from_secs(1),
+    let interval = Duration::from_secs(1);
+    let f = ReviewFixture::policy(ReviewPolicy {
+        auth_interval: interval * 2,
+        reconcile_interval: interval,
         ..Default::default()
     })
     .await;
+    let comparison = f.compare(&f.a, &f.alice).await;
+    let clock = freeze_clock();
+    let mut stream = f.stream(&f.b, &f.alice_b, &comparison).await;
     event(&mut stream).await;
+    let authorizations = || f.auth.state.requests.lock().unwrap().len();
     for index in 0..3 {
+        let before = authorizations();
+        // Tokio rounds timers up to a whole millisecond.
+        tokio::time::advance(interval + Duration::from_millis(1)).await;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if event(&mut stream).await.contains("reconcile") {
@@ -344,6 +366,7 @@ async fn coincident_auth_and_reconcile_deadlines_keep_recovering_and_writes_rema
         })
         .await
         .expect("reconciliation lost at coincident auth boundary");
+        assert!(authorizations() > before, "the grant was not rechecked");
         let saved = f
             .comment(
                 &f.a,
@@ -355,6 +378,9 @@ async fn coincident_auth_and_reconcile_deadlines_keep_recovering_and_writes_rema
         event(&mut stream).await;
         assert_eq!(f.read(&f.b, &f.alice_b).await, saved);
     }
+    // Starting the agent session for the feedback below needs time to pass.
+    drop(clock);
+    tokio::time::resume();
     let saved = f.read(&f.a, &f.alice).await;
     let ready = f
         .submit(

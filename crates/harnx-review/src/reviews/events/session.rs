@@ -80,6 +80,12 @@ impl EventSession {
     }
     async fn forward(&mut self, reconcile: &mut tokio::time::Interval) -> Result<()> {
         loop {
+            if self.reconcile_due {
+                // Reopen before authoritative reads, covering reconnect, lost notifications and silent stalls.
+                let (review, viewed) = self.recover().await?;
+                self.reconcile_due = false;
+                self.emit_event(super::revision_event("reconcile", &review, &viewed)?);
+            }
             let sender = self.sender.clone();
             tokio::select! {
                 biased;
@@ -95,11 +101,9 @@ impl EventSession {
                     if changed.is_err() { self.recover().await?; self.emit("resync"); }
                     else { self.emit("viewed"); }
                 }
-                _ = reconcile.tick() => {
-                    // Reopen before authoritative reads, covering reconnect, lost notifications and silent stalls.
-                    let (review, viewed) = self.recover().await?;
-                    self.emit_event(super::revision_event("reconcile", &review, &viewed)?);
-                }
+                // The auth deadline can cancel this future at any await. The flag keeps the
+                // reconciliation due, so it runs after the recheck instead of a full interval later.
+                _ = reconcile.tick() => self.reconcile_due = true,
             }
         }
     }
