@@ -30,7 +30,16 @@ pub struct Broker {
 impl Broker {
     /// `None` when `nats-server` isn't installed (CI always installs it).
     pub async fn start() -> Result<Option<Self>> {
-        let Some(server) = harnx_test_bins::spawn_nats_server().await? else {
+        Self::from_server(harnx_test_bins::spawn_nats_server().await?).await
+    }
+
+    /// A broker on `port`, for a test that started the binary before it.
+    pub async fn on_port(port: u16) -> Result<Option<Self>> {
+        Self::from_server(harnx_test_bins::spawn_nats_server_on_port(port).await?).await
+    }
+
+    async fn from_server(server: Option<NatsServerHandle>) -> Result<Option<Self>> {
+        let Some(server) = server else {
             return Ok(None);
         };
         let client = async_nats::connect(server.url()).await?;
@@ -126,12 +135,18 @@ impl Launch {
     /// The binary with a cleared environment, the broker URL and scope, and
     /// piped stderr. No stdio MCP client is attached: this is NATS mode.
     pub fn command(&self, broker: &Broker) -> Result<Command> {
+        self.command_at(&broker.url)
+    }
+
+    /// [`Launch::command`] against any NATS URL, including one nothing
+    /// listens on yet.
+    pub fn command_at(&self, nats_url: &str) -> Result<Command> {
         let binary = proxy_binary_path().context("harnx-mcp-remote binary not found")?;
         let mut command = Command::new(binary);
         command
             .args(&self.args)
             .env_clear()
-            .env("HARNX_NATS_URL", &broker.url)
+            .env("HARNX_NATS_URL", nats_url)
             .env("HARNX_SERVER_SCOPE", self.scope.as_str())
             .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null())
@@ -143,6 +158,11 @@ impl Launch {
 
     pub fn spawn(self, broker: &Broker) -> Result<Remote> {
         let command = self.command(broker)?;
+        self.spawn_command(command)
+    }
+
+    pub fn spawn_at(self, nats_url: &str) -> Result<Remote> {
+        let command = self.command_at(nats_url)?;
         self.spawn_command(command)
     }
 
@@ -254,7 +274,7 @@ impl Remote {
 
     /// SIGTERM, wait for a clean exit, and return all of stderr.
     pub async fn shutdown(mut self) -> Result<String> {
-        crate::client_credentials::telemetry::signal_shutdown(&self.child).await?;
+        self.signal("TERM").await?;
         let status = tokio::time::timeout(DEADLINE, self.child.wait())
             .await
             .context("harnx-mcp-remote did not exit after SIGTERM")??;
@@ -266,12 +286,73 @@ impl Remote {
         Ok(self.stderr.text())
     }
 
+    /// Waits until stderr holds at least `count` complete lines containing
+    /// `needle`, failing early (with stderr) when the process exits first.
+    /// Only newline-terminated lines count: the capture reads the pipe in
+    /// chunks, so a line can arrive in pieces, and callers go on to assert
+    /// on the rest of the matching line.
+    pub async fn wait_for_stderr(
+        &mut self,
+        needle: &str,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let complete = self
+                .stderr
+                .text()
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n') && line.contains(needle))
+                .count();
+            if complete >= count {
+                return Ok(());
+            }
+            if let Some(status) = self.child.try_wait()? {
+                stderr_wait_eof(&self.stderr, Duration::from_secs(5)).await;
+                anyhow::bail!(
+                    "harnx-mcp-remote exited ({status}) before logging {needle:?} {count} time(s):\n{}",
+                    self.stderr.text()
+                );
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?} {count} time(s):\n{}",
+                self.stderr.text()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn is_running(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+
+    /// Sends `signal` (a `kill -s` name such as `TERM` or `INT`).
+    pub async fn signal(&self, signal: &str) -> Result<()> {
+        let pid = self.child.id().context("harnx-mcp-remote already exited")?;
+        let delivered = tokio::process::Command::new("kill")
+            .args(["-s", signal, &pid.to_string()])
+            .status()
+            .await?;
+        anyhow::ensure!(delivered.success(), "kill -s {signal} failed: {delivered}");
+        Ok(())
+    }
+
     /// Waits for the process to exit by itself; returns its status and all
     /// of stderr.
-    pub async fn exit(mut self) -> Result<(std::process::ExitStatus, String)> {
-        let status = tokio::time::timeout(DEADLINE, self.child.wait())
+    pub async fn exit(self) -> Result<(std::process::ExitStatus, String)> {
+        self.exit_within(DEADLINE).await
+    }
+
+    /// [`Remote::exit`] with a tighter bound on the exit itself.
+    pub async fn exit_within(
+        mut self,
+        timeout: Duration,
+    ) -> Result<(std::process::ExitStatus, String)> {
+        let status = tokio::time::timeout(timeout, self.child.wait())
             .await
-            .context("harnx-mcp-remote did not exit")??;
+            .with_context(|| format!("harnx-mcp-remote did not exit within {timeout:?}"))??;
         anyhow::ensure!(
             stderr_wait_eof(&self.stderr, DEADLINE).await,
             "stderr did not reach EOF"
@@ -322,4 +403,16 @@ pub fn tool_names(registration: &Registration) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Polls `condition` every 20 ms until it holds or [`DEADLINE`] passes.
+pub async fn poll_until(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + DEADLINE;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    condition()
 }

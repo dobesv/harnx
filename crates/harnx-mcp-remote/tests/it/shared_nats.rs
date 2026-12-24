@@ -10,3 +10,4 @@ mod lifecycle;
 mod patches;
 mod scenario;
 mod secrecy;
+mod startup_retry;

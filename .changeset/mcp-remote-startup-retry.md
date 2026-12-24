@@ -1,0 +1,4 @@
+---
+harnx: patch
+---
+`harnx-mcp-remote` in shared NATS mode no longer exits when NATS or the upstream MCP server is unavailable at startup. It retries both with a backoff that starts at 1 second and doubles up to 60 seconds, logging a warning for each failed attempt, and registers its tools once both are reachable. NATS warnings name only the kind of failure; upstream warnings carry the same redacted diagnostic startup failures printed before, with configured credentials removed and no upstream text in client-credentials mode. Before, it exited non-zero, so a Kubernetes pod went into CrashLoopBackOff. Under `harnx worker` the worker's 15-second registration timeout still applies, so there the retry only covers dependencies that come back within it. `/healthz` stays 503 while it retries, and SIGTERM or SIGINT during the retries exits cleanly without registering.

@@ -52,9 +52,12 @@ All callers share the one upstream credential. `--bearer-token`, `--header`,
 mTLS (`--tls-*`) and OAuth client credentials (`--oauth-token-url`) all work,
 and `--enable-tool` restricts the published tools as described [below](#restricting-published-tools---enable-tool).
 The tool catalog is read once at startup, so restart the server to pick up
-upstream changes. The worker abandons a tool server that hasn't registered
-within 15 seconds and `harnx-mcp-remote` gives up on the upstream after about
-10, so a slow token endpoint or handshake leaves the server unavailable.
+upstream changes. Each startup attempt gives the upstream about 10 seconds;
+a failed attempt is retried with backoff instead of exiting. The worker kills
+a tool server that hasn't registered within 15 seconds and starts it again
+only on a later activation, so under the worker a slow token endpoint or
+handshake can still leave the server unavailable. Run standalone (for example
+in Kubernetes), it keeps retrying until the upstream answers.
 
 A config that wraps it as `harnx-mcp-bridge --name <NAME> -- harnx-mcp-remote
 --url ...` should drop the bridge, run `harnx-mcp-remote` directly and pass the
@@ -315,7 +318,7 @@ Unlike `jq`, `jaq` (v3) fails at runtime when assigning through a missing or `nu
 
 - **Startup failures**: Syntax errors, disabled builtins, undeclared `$variables`, `import`/`include`, more than `32` expressions on one flag, or an expression larger than `4,096` UTF-8 bytes exit non-zero before spawning a child (`harnx-mcp-bridge`) or connecting upstream (`harnx-mcp-remote`).
 - **Per-stage runtime failures**: Input and output values are capped at `8 MiB` (`8,388,608` bytes) compact JSON and nesting depth `128`. Each stage must produce exactly one value (`empty` and multiple outputs fail), and the final output must deserialize into the expected MCP type:
-  - `--tools-list-patch`: `harnx-mcp-bridge` fails startup (or `--list-tools`); `harnx-mcp-remote` native mode fails the listing like an upstream `tools/list` error (on connect or `list_changed`), and nothing from it is published; `harnx-mcp-remote` shared mode fails startup with a sanitized error; `harnx-mcp-remote` proxy mode returns a sanitized MCP error for that `tools/list` request. Shared and native modes also fail a listing whose (patched) `nextCursor` repeats a cursor already followed in that listing, instead of paging forever.
+  - `--tools-list-patch`: `harnx-mcp-bridge` fails startup (or `--list-tools`); `harnx-mcp-remote` native mode fails the listing like an upstream `tools/list` error (on connect or `list_changed`), and nothing from it is published; `harnx-mcp-remote` shared mode fails that startup attempt with a sanitized error and retries it with backoff (a patch that always fails keeps it retrying, unregistered); `harnx-mcp-remote` proxy mode returns a sanitized MCP error for that `tools/list` request. Shared and native modes also fail a listing whose (patched) `nextCursor` repeats a cursor already followed in that listing, instead of paging forever.
   - `--tool-call-patch`: fails loudly as a recoverable tool error (over NATS, or a `CallToolResult` with `isError: true` in proxy mode) and never calls upstream.
   - `--tool-result-patch`: fails loudly as a recoverable tool error without returning the original result content. The upstream call has already happened by then.
 - **Sanitized errors**: Compile and runtime errors report only the flag, 1-based stage index (for example, `--tool-call-patch patch 1 of 2 failed during evaluation`), and failure kind or numeric limit—never expression text, message contents, or `jaq` error text. Call and result patch failures (and proxy-mode `tools/list` patch failures) are also logged as warnings with the same text and the configured server name (`remote MCP proxy` in proxy mode). The requested tool name is left out of these warnings in every mode: the caller chose it and nothing has checked it yet.

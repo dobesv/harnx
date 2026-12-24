@@ -9,7 +9,7 @@ use rmcp::transport::streamable_http_client::StreamableHttpError;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::upstream::{oauth_connect_detail, ConnectError, SharedUpstream};
+use super::upstream::{oauth_connect_detail, Catalog, ConnectError, SharedUpstream};
 use super::SESSION_LOST_MESSAGE;
 use crate::authenticated_http::SafeHttpError;
 use crate::message_patches::MessagePatches;
@@ -31,31 +31,37 @@ pub(super) struct SharedToolset {
     patches: MessagePatches,
 }
 
+/// How the toolset handles every call. The client-credentials flag and the
+/// message patches also shaped the startup listing.
+pub(super) struct CallPolicy {
+    /// Bounds every call's result.
+    pub(super) result_limits: ResultLimits,
+    pub(super) client_credentials: bool,
+    pub(super) patches: MessagePatches,
+}
+
 impl SharedToolset {
-    /// Fetch the startup catalog and build the toolset around `upstream`.
-    /// `result_limits` bounds every call's result. The message patches apply
-    /// to the startup listing and to every call.
-    pub(super) async fn start(
+    /// Build the toolset around `upstream` and the catalog its startup
+    /// listed (`SharedUpstream::startup`).
+    pub(super) fn new(
         name: String,
         upstream: SharedUpstream,
-        result_limits: ResultLimits,
-        client_credentials: bool,
-        patches: MessagePatches,
-    ) -> anyhow::Result<Self> {
-        let catalog = upstream.startup(client_credentials, &patches).await?;
+        catalog: Catalog,
+        policy: CallPolicy,
+    ) -> Self {
         log::info!(
             "harnx-mcp-remote: registering {} upstream tool(s) on NATS",
             catalog.tools.len()
         );
-        Ok(Self {
+        Self {
             name,
             tools: catalog.tools,
             instructions_template: catalog.instructions_template,
             upstream,
-            result_limits,
-            client_credentials,
-            patches,
-        })
+            result_limits: policy.result_limits,
+            client_credentials: policy.client_credentials,
+            patches: policy.patches,
+        }
     }
 
     async fn call(&self, invocation: &ToolInvocation) -> Result<Value, ToolInvokeError> {
