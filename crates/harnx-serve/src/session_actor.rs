@@ -2292,7 +2292,7 @@ mod tests {
     // Unix-only. Gated to avoid unused-import/dead-code errors on Windows.
     #[cfg(unix)]
     #[path = "session_actor_nats_tests.rs"]
-    mod nats_tests;
+    pub(in crate::session_actor) mod nats_tests;
 
     #[path = "worker_startup_tests.rs"]
     mod worker_startup_tests;

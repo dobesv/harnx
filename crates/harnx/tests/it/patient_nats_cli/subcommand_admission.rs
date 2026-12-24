@@ -218,9 +218,61 @@ fn nats_session_interact_and_surface_admission_cancel() -> Result<()> {
     ])
 }
 
+/// Have the default agent compact single-turn sessions through `model`.
+fn write_summarizer(paths: &ConfigPaths, model: &str) -> Result<()> {
+    std::fs::write(
+        paths.harnx_config_dir.join("agents/summarizer.md"),
+        format!("---\nmodel: {model}\ncompaction_keep_recent_turns: 0\n---\nSummarize.\n"),
+    )?;
+    Ok(())
+}
+
+/// A summarizer whose model accepts connections and never answers, so a
+/// compaction stays in progress for as long as the listener lives.
+fn write_stalled_summarizer(paths: &ConfigPaths) -> Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    std::fs::write(
+        paths.harnx_config_dir.join("clients/stalled.yaml"),
+        format!(
+            "type: openai-compatible\nname: stalled\napi_base: http://{}/v1\napi_key: test-key\nmodels:\n  - name: test\n    max_input_tokens: 32000\n    max_output_tokens: 4096\n",
+            listener.local_addr()?
+        ),
+    )?;
+    std::fs::write(
+        paths.harnx_config_dir.join("agents/default.md"),
+        "---\nmodel: mock-llm:test\ncompaction_agent: summarizer\n---\nDefault test agent.\n",
+    )?;
+    write_summarizer(paths, "stalled:test")?;
+    Ok(listener)
+}
+
+fn prompt_session(gate: &GatedNats, paths: &ConfigPaths, text: &str) -> Result<()> {
+    let mut prompt = Invocation::spawn(
+        gate,
+        paths,
+        &[
+            "--agent",
+            "default",
+            "--session",
+            "test01",
+            "--final-only",
+            "prompt",
+            text,
+        ],
+    )?;
+    let status = wait_for_exit(&mut prompt.pipes.child, TURN_BUDGET)?;
+    anyhow::ensure!(
+        status.success(),
+        "prompt {text:?} failed: {:?}",
+        prompt.pipes.stderr.drain()
+    );
+    Ok(())
+}
+
 /// Once attached, Ctrl-C still exits dump's follow loop successfully and
-/// leaves a submitted compaction pending with exit 130. The compaction CLI
-/// joins the dump CLI's broker and must not take that broker down on exit.
+/// leaves a submitted compaction pending with exit 130, without that request
+/// refusing the session's next prompt. The compaction CLI joins the dump
+/// CLI's broker and must not take that broker down on exit.
 #[test]
 fn nats_ready_followers_preserve_their_ctrl_c_exit_status() -> Result<()> {
     let Some(gate) = GatedNats::new()? else {
@@ -230,26 +282,8 @@ fn nats_ready_followers_preserve_their_ctrl_c_exit_status() -> Result<()> {
     let mock = super::mock_single_turn("follow-test response");
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), &format!("http://127.0.0.1:{}/v1", mock.port()))?;
-    let mut seed = Invocation::spawn(
-        &gate,
-        &paths,
-        &[
-            "--agent",
-            "default",
-            "--session",
-            "test01",
-            "--final-only",
-            "prompt",
-            "follow-test input",
-        ],
-    )?;
-    let status = wait_for_exit(&mut seed.pipes.child, TURN_BUDGET)?;
-    assert!(
-        status.success(),
-        "failed to seed session: {:?}",
-        seed.pipes.stderr.drain()
-    );
-    seed.assert_reaped()?;
+    let stalled = write_stalled_summarizer(&paths)?;
+    prompt_session(&gate, &paths, "follow-test input")?;
 
     let mut dump = Invocation::spawn(
         &gate,
@@ -267,8 +301,6 @@ fn nats_ready_followers_preserve_their_ctrl_c_exit_status() -> Result<()> {
         &paths,
         &["compact", "session", "default", "test01", "--timeout", "0"],
     )?;
-    // There is no worker now: the seed command reaped its worker, and dump
-    // starts only the broker. The durable request remains pending.
     let submitted = compact
         .pipes
         .stdout
@@ -296,6 +328,11 @@ fn nats_ready_followers_preserve_their_ctrl_c_exit_status() -> Result<()> {
         0,
         "joiner killed owner broker"
     );
+
+    // The next worker runs the pending request before this prompt's turn.
+    drop(stalled);
+    write_summarizer(&paths, "mock-llm:test")?;
+    prompt_session(&gate, &paths, "after interrupted compaction")?;
 
     dump.interrupt()?;
     let status = wait_for_exit(&mut dump.pipes.child, EXIT_BUDGET)?;

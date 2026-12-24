@@ -7,6 +7,7 @@ mod cohort;
 
 use super::*;
 use crate::nats_session::test_support::legacy_session_with_log;
+use crate::nats_session::InterruptOutcome;
 use crate::nats_test_common::{spawn_nats_server, NatsServerHandle};
 use crate::nats_worker::{control_subject, notify_subject, ControlCommand, SessionActivate};
 use futures_util::{FutureExt, StreamExt};
@@ -179,6 +180,32 @@ async fn nats_observed_compaction_submits_after_failed_result() {
     announcements
         .assert_submitted(&session, &compaction_id, 3)
         .await;
+}
+
+/// The turn a compaction request joined belongs to whoever started it, so a
+/// compaction client that gives up must not stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_releasing_a_joined_compaction_leaves_the_running_turn_alone() {
+    let (_server, session, log) = fixture("compact-joined").await;
+    session
+        .append_user_content(harnx_core::message::MessageContent::Text(
+            "running turn".into(),
+        ))
+        .await
+        .unwrap();
+    let result = session.request_compaction(None).await.unwrap();
+    let CompactSubmit::Submitted { compaction_id } = result else {
+        panic!("expected submitted, got {result:?}")
+    };
+    let before = log.load_events_latest_async().await.unwrap();
+
+    let released = session.release_compaction(&compaction_id).await.unwrap();
+
+    assert!(
+        matches!(released, InterruptOutcome::Idle),
+        "a running turn was interrupted"
+    );
+    assert_eq!(log.load_events_latest_async().await.unwrap(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

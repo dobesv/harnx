@@ -3,6 +3,8 @@
 
 use crate::common;
 
+#[path = "local_worker_supervisor/compaction.rs"]
+mod compaction;
 #[path = "local_worker_supervisor/failover.rs"]
 mod failover;
 
@@ -82,51 +84,69 @@ type ModelGate = (
 );
 
 async fn start_mock_openai(gate: Option<ModelGate>) -> (String, tokio::task::JoinHandle<()>) {
+    let (listener, api_base) = bind_mock_openai().await;
+    let task = tokio::spawn(async move { serve_mock_completion(&listener, gate).await });
+    (api_base, task)
+}
+
+/// Like [`start_mock_openai`], but answers every request until it is aborted.
+async fn start_repeating_mock_openai() -> (String, tokio::task::JoinHandle<()>) {
+    let (listener, api_base) = bind_mock_openai().await;
+    let task = tokio::spawn(async move {
+        loop {
+            serve_mock_completion(&listener, None).await;
+        }
+    });
+    (api_base, task)
+}
+
+async fn bind_mock_openai() -> (tokio::net::TcpListener, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock OpenAI server");
     let address = listener.local_addr().expect("mock OpenAI address");
-    let task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept OpenAI request");
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        loop {
-            let read = socket.read(&mut buffer).await.expect("read OpenAI request");
-            if read == 0 {
+    (listener, format!("http://{address}/v1"))
+}
+
+async fn serve_mock_completion(listener: &tokio::net::TcpListener, gate: Option<ModelGate>) {
+    let (mut socket, _) = listener.accept().await.expect("accept OpenAI request");
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let read = socket.read(&mut buffer).await.expect("read OpenAI request");
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&buffer[..read]);
+        if let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if request.len() >= header_end + 4 + content_length {
                 break;
             }
-            request.extend_from_slice(&buffer[..read]);
-            if let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..header_end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= header_end + 4 + content_length {
-                    break;
-                }
-            }
         }
-        if let Some((entered, release)) = gate {
-            entered.send(()).expect("signal model request");
-            release.await.expect("release model response");
-        }
-        let body = r#"{"id":"chatcmpl-local","object":"chat.completion","created":1,"model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"worker completed"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        socket
-            .write_all(response.as_bytes())
-            .await
-            .expect("write OpenAI response");
-    });
-    (format!("http://{address}/v1"), task)
+    }
+    if let Some((entered, release)) = gate {
+        entered.send(()).expect("signal model request");
+        release.await.expect("release model response");
+    }
+    let body = r#"{"id":"chatcmpl-local","object":"chat.completion","created":1,"model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"worker completed"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    socket
+        .write_all(response.as_bytes())
+        .await
+        .expect("write OpenAI response");
 }
 
 fn write_trivial_agent_config(root: &Path, api_base: &str) {

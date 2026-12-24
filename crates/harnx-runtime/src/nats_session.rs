@@ -74,7 +74,7 @@ pub use observed::{observed_activation_may_be_pending, ObservedEventSink, Observ
 mod prompt_append;
 mod steering;
 mod surface_action;
-pub use compaction_request::{request_compaction_session, CompactSubmit, CompactionRequest};
+pub use compaction_request::CompactSubmit;
 pub use completion::completed_subagent_progress;
 pub use steering::SteeredContentMismatch;
 pub use steering::SteeringTargetEnded;

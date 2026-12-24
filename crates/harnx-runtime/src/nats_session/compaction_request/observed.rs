@@ -13,6 +13,8 @@ impl NatsSession {
     ) -> Result<CompactSubmit> {
         let plan = Box::pin(self.observer_plan()).await?;
         if let Some(skip) = observed_compact_skip(&plan).await? {
+            let tail = plan.raw().last().map_or(0, |row| row.source.sequence());
+            self.revive_unowned_compaction(&skip, tail).await?;
             return Ok(skip);
         }
         let request = CompactionRequest {

@@ -549,6 +549,7 @@ pub fn run_command_with_output_and_local_worker<'a>(
                     Box::pin(crate::config::session_ops_compaction::handle_compact_session_command(
                         config,
                         &abort_signal,
+                        local_worker,
                         output,
                     ))
                     .await?;

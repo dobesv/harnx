@@ -1,15 +1,13 @@
 use super::*;
+use crate::session_actor::tests::nats_tests::{start_serve_smoke_openai, ServeSmokeOpenAi};
 use crate::test_support::{seed_nats_session, NatsSessionSeed, TestConfigSandbox};
-use futures_util::{FutureExt, StreamExt};
 use harnx_core::{
     message::{Message, MessageContent, MessageRole},
     session::{CompactOutcome, SessionLogEntry, UnchangedReason},
 };
 use harnx_runtime::{
-    config::LOCAL_CLUSTER_KEY,
-    nats_session_log::NatsSessionLog,
+    config::LOCAL_CLUSTER_KEY, nats_session_log::NatsSessionLog,
     nats_session_metadata::SessionMetadataStore,
-    nats_worker::{control_subject, notify_subject, ControlCommand, SessionActivate},
 };
 use tokio::sync::oneshot;
 
@@ -69,33 +67,31 @@ struct CompactionFixture {
     handle: SessionHandle,
     log: NatsSessionLog,
     store: SessionMetadataStore,
-    tap_context: async_nats::jetstream::Context,
-    controls: async_nats::Subscriber,
-    activations: async_nats::Subscriber,
+    mock: ServeSmokeOpenAi,
     _sandbox: TestConfigSandbox,
 }
 
 impl CompactionFixture {
     async fn new() -> Self {
         let sandbox = TestConfigSandbox::new();
-        sandbox.write_agent("plain", "Compact this session.");
+        let mock = start_serve_smoke_openai().await;
+        sandbox.write_mock_openai_client(&mock.api_base);
+        sandbox.write_agent_with_front_matter(
+            "plain",
+            "model: mock:test\ncompaction_agent: summarizer",
+            "Compact this session.",
+        );
+        sandbox.write_agent_with_front_matter(
+            "summarizer",
+            "model: mock:test\nstream: true\ncompaction_keep_recent_turns: 0",
+            "Summarize.",
+        );
         let config = sandbox.config();
         let session_id = "observed-manual-compaction";
         let log = seed_completed_session(&config, session_id).await;
         let store = SessionMetadataStore::ensure(log.jetstream(), 1)
             .await
             .unwrap();
-        let client = config.nats_client(LOCAL_CLUSTER_KEY).await.unwrap();
-        let tap_context = async_nats::jetstream::new(client.clone());
-        let controls = client
-            .subscribe(control_subject(log.storage_key()))
-            .await
-            .unwrap();
-        let activations = client
-            .subscribe(notify_subject(LOCAL_CLUSTER_KEY))
-            .await
-            .unwrap();
-        tap_context.query_account().await.unwrap();
         // SessionRegistry::new has no injected call_fn.
         let registry = SessionRegistry::new(config);
         let handle = registry.get_or_spawn(SessionKey::local("plain", session_id));
@@ -105,9 +101,7 @@ impl CompactionFixture {
             handle,
             log,
             store,
-            tap_context,
-            controls,
-            activations,
+            mock,
         }
     }
 
@@ -130,7 +124,30 @@ impl CompactionFixture {
         subscription
     }
 
-    async fn assert_submitted_request(&self, compaction_id: &str) -> Vec<(u64, SessionLogEntry)> {
+    /// The compaction's outcome, once a worker has written it.
+    async fn await_result(&self, compaction_id: &str) -> CompactOutcome {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let entries = self.log.load_events_latest_async().await.unwrap();
+                let outcome = entries.into_iter().find_map(|(_, entry)| match entry {
+                    SessionLogEntry::CompactResult {
+                        compaction_id: id,
+                        outcome,
+                        ..
+                    } if id == compaction_id => Some(outcome),
+                    _ => None,
+                });
+                if let Some(outcome) = outcome {
+                    return outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("no worker ran the compaction")
+    }
+
+    async fn assert_admitted_request(&self, compaction_id: &str) -> Vec<(u64, SessionLogEntry)> {
         let entries = self.log.load_events_latest_async().await.unwrap();
         assert_eq!(entries.len(), 4);
         assert!(
@@ -149,6 +166,23 @@ impl CompactionFixture {
         entries
     }
 
+    /// Compacting again reports the last outcome and requests nothing.
+    async fn assert_nothing_to_do(&self, outcome: CompactOutcome) {
+        assert_eq!(
+            compact(&self.handle).await,
+            CompactSubmit::NothingToDo { outcome }
+        );
+        let requests = self
+            .log
+            .load_events_latest_async()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, entry)| matches!(entry, SessionLogEntry::CompactRequest { .. }))
+            .count();
+        assert_eq!(requests, 1);
+    }
+
     async fn assert_admission_head(&self, compaction_id: &str) {
         assert_eq!(
             self.store
@@ -159,73 +193,10 @@ impl CompactionFixture {
             Some(compaction_id)
         );
     }
-
-    async fn assert_worker_announcements(&mut self, compaction_id: &str) {
-        let hint = tokio::time::timeout(Duration::from_secs(30), self.controls.next())
-            .await
-            .unwrap()
-            .expect("live worker hint");
-        assert!(
-            matches!(serde_json::from_slice::<ControlCommand>(&hint.payload).unwrap(),
-            ControlCommand::Compact { compaction_id: id } if id == compaction_id)
-        );
-        let activation = tokio::time::timeout(Duration::from_secs(30), self.activations.next())
-            .await
-            .unwrap()
-            .expect("worker activation");
-        let activation: SessionActivate = serde_json::from_slice(&activation.payload).unwrap();
-        assert_eq!(activation.session_id, self.log.storage_key());
-        assert_eq!(activation.requested_seq, Some(4));
-        assert_eq!(activation.target_worker_id, None);
-    }
-
-    async fn assert_skipped_requests(
-        &self,
-        compaction_id: &str,
-        entries: Vec<(u64, SessionLogEntry)>,
-    ) {
-        assert_eq!(
-            compact(&self.handle).await,
-            CompactSubmit::AlreadyInFlight {
-                compaction_id: compaction_id.to_owned()
-            }
-        );
-        assert_eq!(self.log.load_events_latest_async().await.unwrap(), entries);
-        for outcome in [
-            CompactOutcome::Compacted,
-            CompactOutcome::Unchanged(UnchangedReason::NothingEligible),
-        ] {
-            self.log
-                .append_event_async(&SessionLogEntry::compact_result(
-                    compaction_id,
-                    outcome.clone(),
-                ))
-                .await
-                .unwrap();
-            let before = self.log.load_events_latest_async().await.unwrap();
-            assert_eq!(
-                compact(&self.handle).await,
-                CompactSubmit::NothingToDo { outcome }
-            );
-            assert_eq!(self.log.load_events_latest_async().await.unwrap(), before);
-        }
-    }
-
-    async fn assert_no_further_announcements(&mut self) {
-        self.tap_context.query_account().await.unwrap();
-        assert!(
-            self.controls.next().now_or_never().is_none(),
-            "skips must not send worker hints"
-        );
-        assert!(
-            self.activations.next().now_or_never().is_none(),
-            "skips must not activate workers"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nats_actor_compact_submits_observed_request_with_admission_and_worker_announcements() {
+async fn nats_actor_compact_runs_an_admitted_request_on_the_local_worker() {
     harnx_core::require_nextest();
     let mut fixture = CompactionFixture::new().await;
     let _subscription = fixture.subscribe_pinned().await;
@@ -233,17 +204,46 @@ async fn nats_actor_compact_submits_observed_request_with_admission_and_worker_a
     let CompactSubmit::Submitted { compaction_id } = submitted else {
         panic!("expected submitted, got {submitted:?}");
     };
-    let entries = fixture.assert_submitted_request(&compaction_id).await;
-    fixture.assert_worker_announcements(&compaction_id).await;
-    fixture
-        .assert_skipped_requests(&compaction_id, entries)
-        .await;
+    let entries = fixture.assert_admitted_request(&compaction_id).await;
+
+    // The worker is waiting on the summarizer's model.
+    tokio::time::timeout(Duration::from_secs(60), &mut fixture.mock.first_request)
+        .await
+        .expect("no worker ran the compaction")
+        .unwrap();
+    assert_eq!(
+        compact(&fixture.handle).await,
+        CompactSubmit::AlreadyInFlight {
+            compaction_id: compaction_id.clone()
+        }
+    );
+    assert_eq!(
+        fixture.log.load_events_latest_async().await.unwrap(),
+        entries
+    );
     fixture.assert_admission_head(&compaction_id).await;
-    fixture.assert_no_further_announcements().await;
+
+    let _ = std::mem::replace(&mut fixture.mock.release_first, oneshot::channel().0).send(());
+    let outcome = fixture.await_result(&compaction_id).await;
+    assert_eq!(outcome, CompactOutcome::Compacted);
+    fixture
+        .assert_nothing_to_do(CompactOutcome::Compacted)
+        .await;
+    let unchanged = CompactOutcome::Unchanged(UnchangedReason::NothingEligible);
+    fixture
+        .log
+        .append_event_async(&SessionLogEntry::compact_result(
+            &compaction_id,
+            unchanged.clone(),
+        ))
+        .await
+        .unwrap();
+    fixture.assert_nothing_to_do(unchanged).await;
     fixture
         .handle
         .tx
         .send(SessionCommand::Unsubscribe)
         .await
         .unwrap();
+    fixture.mock.task.abort();
 }

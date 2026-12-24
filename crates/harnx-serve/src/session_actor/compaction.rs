@@ -38,6 +38,14 @@ impl SessionActor {
         let session = session
             .with_observer_reads_pinned(self.observer.as_ref().map(|read| read.replay.cut()))
             .await
+            .map_err(compaction_control_error)?
+            // Interrupts skip the worker lock on purpose; a compaction needs
+            // the worker, so it waits for one like a prompt does.
+            .with_worker_route(
+                &self.actor_config.local_worker,
+                harnx_runtime::utils::create_abort_signal(),
+            )
+            .await
             .map_err(compaction_control_error)?;
         session
             .with_external_admission()
@@ -51,5 +59,7 @@ fn compaction_control_error(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
+// Runs a real local worker, which is Unix-only like the other worker tests.
 #[cfg(test)]
+#[cfg(unix)]
 mod tests;
