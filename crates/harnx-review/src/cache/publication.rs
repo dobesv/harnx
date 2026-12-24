@@ -8,7 +8,7 @@ use super::{layout::BINDING, Binding, Cache};
 use crate::error::{Error, Result};
 use std::path::Path;
 
-pub(super) const TRACKING: &str = "refs/remotes/origin/";
+pub(crate) const TRACKING: &str = "refs/remotes/origin/";
 pub(super) const PUBLISHED: &str = "refs/harnx-review/published/";
 const LOOSE_REF_BYTES: u64 = 41;
 // update_refs disables creation of reflogs and fixes the committer identity. Existing

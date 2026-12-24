@@ -271,10 +271,10 @@ fragment.
 
 ---
 
-## Pushed-commit reviews
+## Pushed-branch reviews
 
 `tool_servers/reviews.yaml` runs `harnx-review` in local mode (no `--auth-config`) as the `reviews` tool server.
-Atlas and Sisyphus open a review page for a pushed commit with `reviews_link`; a submitted
+Atlas and Sisyphus open a review page for a pushed branch with `reviews_link`; a submitted
 review arrives in the session as a new message, and they answer it with `reviews_reply` and
 `reviews_resolve`. Use `reviews_feedback` to retrieve complete submitted feedback, including
 large reviews that need revision-pinned pages. The server needs `HARNX_REVIEW_GITHUB_TOKEN_FILE` in the worker's

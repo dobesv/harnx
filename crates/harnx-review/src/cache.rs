@@ -220,6 +220,7 @@ mod privacy;
 mod publication;
 mod writer;
 pub use local::normalize_origin;
+pub(crate) use publication::TRACKING;
 pub use writer::WriteLease;
 
 use crate::policy;

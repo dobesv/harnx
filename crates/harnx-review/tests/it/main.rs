@@ -10,6 +10,7 @@ mod fixtures;
 mod git_provenance;
 #[path = "../support/github_objects.rs"]
 mod github_objects;
+mod head_inference;
 mod installations;
 mod link;
 mod local_config;

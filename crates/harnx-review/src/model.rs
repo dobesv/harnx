@@ -247,4 +247,4 @@ pub struct Quote {
 }
 
 mod validation;
-pub use validation::{is_oid, validate_path, validate_ref};
+pub use validation::{is_oid, validate_branch_label, validate_path, validate_ref};

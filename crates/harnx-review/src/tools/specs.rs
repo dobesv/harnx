@@ -123,8 +123,8 @@ pub(super) fn all() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", "description": "GitHub owner/name"},
-                    "head": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Pushed branch name or full 40-character commit id to review"},
-                    "base": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Base branch or commit; defaults to the repository's default branch"}
+                    "head": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Pushed branch name to review. Pass the branch name, not its commit id: it lets the review page offer GitHub's pull request link. A full 40-character commit id is also accepted"},
+                    "base": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Omit to use the repository's default branch. Otherwise pass the name of the branch the pull request targets"}
                 },
                 "required": ["repo", "head"],
                 "additionalProperties": false

@@ -22,7 +22,7 @@ use crate::{
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-const TRACKING: &str = "refs/remotes/origin/";
+use super::publication::TRACKING;
 
 impl Cache {
     /// Refreshes branch heads when due (or `force`). Managed refreshes fetch in place; readers
@@ -123,7 +123,7 @@ impl Cache {
         };
         let references: Vec<_> = heads
             .keys()
-            .map(|branch| format!("{}{branch}", super::publication::TRACKING))
+            .map(|branch| format!("{}{branch}", TRACKING))
             .chain(
                 tips.iter()
                     .map(|oid| format!("{}{oid}", super::publication::PUBLISHED)),
