@@ -402,6 +402,7 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
   });
 
   it('holds snapshot publication until the final companion arrives (>50ms), publishes atomically, and never leaks __harnx_display on subsequent POSTs', async () => {
+    vi.useFakeTimers();
     const controllers: SseController[] = [];
     const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
       controllers[idx] = ctrl;
@@ -464,14 +465,18 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
       </ChatProvider>,
     );
 
-    await waitFor(() => expect(requests.length).toBe(1));
+    // Hydration starts after the 250ms refresh debounce.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(requests.length).toBe(1);
     expect(requests[0].headers['x-harnx-snapshot-features']).toBe(
       'history-reasoning, tool-coalesce, runtime-notes',
     );
 
     // Wait > 50ms (past legacy fallback window) BEFORE final companion arrives.
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 90));
+      await vi.advanceTimersByTimeAsync(90);
     });
 
     // Nothing from the snapshot has committed yet! (startRun may hold an empty running placeholder)
@@ -485,10 +490,10 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
     expect(screen.getByTestId('reasoning-support').textContent).toBe('false');
     expect(screen.getByTestId('coalesce-size').textContent).toBe('0');
 
-    // RuntimeSessionSubscriber must stay suppressed while transaction is open.
+    // RuntimeSessionSubscriber must hold this wakeup while the transaction is open.
     await act(async () => {
       ControllableMockEventSource.instances[0]?.emit('session-updated');
-      await new Promise((r) => setTimeout(r, 300));
+      await vi.advanceTimersByTimeAsync(300);
     });
     expect(requests.length).toBe(1);
 
@@ -501,9 +506,10 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
       });
       controllers[0].send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r1' });
       controllers[0].close();
+      await vi.advanceTimersByTimeAsync(50);
     });
 
-    await waitFor(() => expect(screen.getByTestId('message-count').textContent).toBe('3'));
+    expect(screen.getByTestId('message-count').textContent).toBe('3');
     // Note: tool message t1 merges into assistant a1 in assistant-ui ThreadMessage
     expect(screen.getByTestId('compaction-seq').textContent).toBe('11');
     expect(screen.getByTestId('reasoning-support').textContent).toBe('true');
@@ -512,19 +518,38 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
     expect(screen.getByTestId('messages-json').textContent).toContain('rn1:user:note=Runtime note');
     expect(screen.getByTestId('messages-json').textContent).toContain('a1:assistant:note=:r=1');
 
-    // Now start another run; outbound POST body must NOT leak __harnx_display.
+    // The commit releases the held wakeup as one refresh after a fresh 250ms debounce. Let it
+    // run to completion, so that it cannot overlap the manual run below.
+    expect(requests.length).toBe(1);
     await act(async () => {
-      void probeRef.current!.aui.thread().startRun({ parentId: null });
+      await vi.advanceTimersByTimeAsync(250);
     });
-    await waitFor(() => expect(requests.length).toBe(2));
-    expect(requests[1].rawBody).not.toContain('__harnx_display');
-
+    expect(requests.length).toBe(2);
     await act(async () => {
       controllers[1].send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r2' });
       controllers[1].send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r2' });
       controllers[1].close();
+      await vi.advanceTimersByTimeAsync(50);
     });
-    await waitFor(() => expect(probeRef.current?.isRunning).toBe(false));
+    expect(probeRef.current?.isRunning).toBe(false);
+
+    // Now start another run; neither outbound POST body may leak __harnx_display.
+    await act(async () => {
+      void probeRef.current!.aui.thread().startRun({ parentId: null });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(requests.length).toBe(3);
+    expect(requests[1].rawBody).not.toContain('__harnx_display');
+    expect(requests[2].rawBody).not.toContain('__harnx_display');
+
+    await act(async () => {
+      controllers[2].send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r3' });
+      controllers[2].send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r3' });
+      controllers[2].close();
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(probeRef.current?.isRunning).toBe(false);
+    expect(requests.length).toBe(3);
   });
 
   it('rolls back completely on strict controller import failure BEFORE recovery release, runs complete sterile 1-shot recovery, and preserves prior transcript on recovery exhaustion', async () => {
@@ -1304,6 +1329,7 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
   });
 
   it('notifies controller.subscribe exactly once for an explicit unit and preserves pinned getSnapshot() mid-reconciliation across head movement, nested tool completion, and announceRetained', async () => {
+    vi.useFakeTimers();
     const controllers: SseController[] = [];
     const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
       controllers[idx] = ctrl;
@@ -1338,15 +1364,19 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
       </ChatProvider>,
     );
 
-    await waitFor(() => expect(screen.getByTestId('message-count').textContent).toBe('1'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(screen.getByTestId('message-count').textContent).toBe('1');
     const mountedController = getMountedController();
     expect(mountedController).toBeDefined();
 
     // Start Run 1 with live streaming + subagent nested tool call + retained message
     await act(async () => {
       void probeRef.current!.aui.thread().startRun({ parentId: null });
+      await vi.advanceTimersByTimeAsync(50);
     });
-    await waitFor(() => expect(requests.length).toBe(2));
+    expect(requests.length).toBe(2);
 
     await act(async () => {
       controllers[1].send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r1' });
@@ -1365,21 +1395,21 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
       });
       controllers[1].send({ type: 'TOOL_CALL_END', toolCallId: 'tc_outer' });
       controllers[1].send({ type: 'TEXT_MESSAGE_END', messageId: 'a_live' });
-      await new Promise((r) => setTimeout(r, 30));
+      // Live updates notify from a zero-delay timer. Let the last one fire here, so that the
+      // count below sees only the snapshot unit.
+      await vi.advanceTimersByTimeAsync(50);
     });
 
-    await waitFor(() =>
-      expect(
-        mountedController
-          .getSnapshot()
-          .messageRepository.messages.some(
-            (item: { message: { role?: string; content?: Array<{ type?: string; text?: string }> } }) =>
-              item.message.role === 'assistant' &&
-              Array.isArray(item.message.content) &&
-              item.message.content.some((p) => p.type === 'text' && p.text?.includes('calling nested tool')),
-          ),
-      ).toBe(true),
-    );
+    expect(
+      mountedController
+        .getSnapshot()
+        .messageRepository.messages.some(
+          (item: { message: { role?: string; content?: Array<{ type?: string; text?: string }> } }) =>
+            item.message.role === 'assistant' &&
+            Array.isArray(item.message.content) &&
+            item.message.content.some((p) => p.type === 'text' && p.text?.includes('calling nested tool')),
+        ),
+    ).toBe(true);
 
     const pinnedBeforeTx = mountedController.getSnapshot();
     const midReconcileSnapshots: Array<{ phase: string; snap: unknown }> = [];
@@ -1438,7 +1468,7 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
         name: 'history_tool_coalesce',
         value: { tc_outer: 'grp_outer' },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await vi.advanceTimersByTimeAsync(50);
     });
 
     // Zero notifications before final companion
@@ -1447,9 +1477,10 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
 
     await act(async () => {
       controllers[1].send({ type: 'CUSTOM', name: 'history_runtime_notes', value: {} });
+      await vi.advanceTimersByTimeAsync(50);
     });
 
-    await waitFor(() => expect(screen.getByTestId('compaction-seq').textContent).toBe('14'));
+    expect(screen.getByTestId('compaction-seq').textContent).toBe('14');
     // Strictly 1 subscribe notification for the entire explicit snapshot unit!
     expect(notifyCount).toBe(1);
     unsubscribe();
@@ -1459,8 +1490,9 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
     await act(async () => {
       controllers[1].send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r1' });
       controllers[1].close();
+      await vi.advanceTimersByTimeAsync(50);
     });
-    await waitFor(() => expect(probeRef.current?.isRunning).toBe(false));
+    expect(probeRef.current?.isRunning).toBe(false);
     // Mid-reconciliation getSnapshot() across head movement, tool completion, and announceRetained
     // MUST remain equal to the pinned pre-transaction snapshot!
     expect(midReconcileSnapshots.some((e) => e.phase === 'afterApplyExternalMessages')).toBe(true);
