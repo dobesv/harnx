@@ -21,7 +21,7 @@ async fn busy_waiter_wake_claim_error_hands_delivery_back_and_deregisters() -> R
     };
     let prompt = seed_admitted_user(&jetstream, session_id, "wake into an error").await?;
     let foreign_lease =
-        acquire_worker_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
+        acquire_foreign_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
     publish_session_activate(
         &jetstream,
         "local",
@@ -33,27 +33,19 @@ async fn busy_waiter_wake_claim_error_hands_delivery_back_and_deregisters() -> R
     wait_delivered_sequence(&consumer, 1, CI_SAFE_TIMEOUT).await?;
     wait_until_parked(&probe, 1).await?;
 
-    // The parked waiter's wake claim fails: it must hand the delivery back
-    // (delayed claim-error NAK, well under the busy-NAK delay) and leave the
-    // registry.
+    // The parked waiter's next claim, on the one-second recheck timer, fails:
+    // it must hand the delivery back and leave the registry. The foreign
+    // lease stays held until then. `parked` is published before the waiter's
+    // immediate post-park claim, so that claim may already be past the fault
+    // check; a released lease would let it win, run the turn and leave
+    // nothing to redeliver.
     faults.fail_claims.store(true, Ordering::SeqCst);
-    foreign_lease.release().await?;
     wait_until_registry_empty(&probe).await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no turn may launch");
+    foreign_lease.release().await?;
     // The waiter hands the delivery back with a claim-error NAK (backoff
     // capped at 2s), so it redelivers and cycles while the fault is set.
-    // CI_SAFE_TIMEOUT, not a tight bound: under stress-test load the whole
-    // claim/NAK/redelivery cycle can take seconds of wall-clock, and the
-    // fault-clearing phase below is what proves the delivery was handed
-    // back exactly once.
-    tokio::time::timeout(CI_SAFE_TIMEOUT, async {
-        loop {
-            if consumer.get_info().await?.num_redelivered >= 1 {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
+    wait_delivered_sequence(&consumer, 2, NAK_REDELIVERY_TIMEOUT).await?;
 
     // The next claim through the normal path succeeds: the delivery is
     // handed back once, then claimed and settled.
@@ -107,7 +99,7 @@ async fn dead_heartbeat_delivery_is_handed_back_instead_of_parked() -> Result<()
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no turn may launch");
     // The handback is a busy NAK, so the delivery redelivers within the busy
     // delay; a parked delivery would still be held here.
-    wait_delivered_sequence(&consumer, 2, Duration::from_secs(25)).await?;
+    wait_delivered_sequence(&consumer, 2, NAK_REDELIVERY_TIMEOUT).await?;
     assert_eq!(probe.parked.load(Ordering::SeqCst), 0);
     foreign_lease.release().await?;
     drop(worker);
@@ -157,7 +149,7 @@ async fn dead_heartbeat_wake_hands_the_parked_delivery_back() -> Result<()> {
     );
     // The handback is a busy NAK: the delivery redelivers within the busy
     // delay instead of staying parked.
-    wait_delivered_sequence(&consumer, 2, Duration::from_secs(25)).await?;
+    wait_delivered_sequence(&consumer, 2, NAK_REDELIVERY_TIMEOUT).await?;
     foreign_lease.release().await?;
     drop(worker);
     Ok(())
@@ -223,7 +215,7 @@ async fn dead_heartbeat_mid_sleep_hands_the_parked_delivery_back() -> Result<()>
     );
     // The handback is a busy NAK: the delivery redelivers within the busy
     // delay instead of staying parked.
-    wait_delivered_sequence(&consumer, 2, Duration::from_secs(25)).await?;
+    wait_delivered_sequence(&consumer, 2, NAK_REDELIVERY_TIMEOUT).await?;
     foreign_lease.release().await?;
     drop(worker);
     Ok(())

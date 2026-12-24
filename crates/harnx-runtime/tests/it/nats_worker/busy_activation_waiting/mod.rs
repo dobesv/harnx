@@ -7,6 +7,7 @@
 
 use super::*;
 use futures_util::StreamExt;
+use harnx_runtime::nats_lease::{NatsLeaseAcquireParams, NatsSessionLease};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -89,6 +90,14 @@ async fn worker_consumer(
         .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
+/// Bound on waiting for a NAKed delivery to come back. It exceeds the longest
+/// busy-NAK delay (12s) and stays under the 30s activation ack wait, so a
+/// delivery that was dropped instead of NAKed cannot pass by expiring.
+const NAK_REDELIVERY_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Wait until the consumer has made at least `minimum` deliveries. The count
+/// only grows, so with every published activation delivered once, one more
+/// delivery proves a redelivery however late the poll runs.
 async fn wait_delivered_sequence(
     consumer: &async_nats::jetstream::consumer::PullConsumer,
     minimum: u64,
@@ -310,9 +319,38 @@ async fn publish_foreign_busy_activation(
     holder_id: &str,
 ) -> Result<Arc<harnx_runtime::nats_lease::NatsSessionLease>> {
     let foreign_lease =
-        acquire_worker_lease(jetstream, &storage_key(session_id), holder_id).await?;
+        acquire_foreign_lease(jetstream, &storage_key(session_id), holder_id).await?;
     publish_activation_for(jetstream, session_id, "park behind a foreign lease").await?;
     Ok(foreign_lease)
+}
+
+/// Hold a session's lease the way a live worker elsewhere would. The TTL
+/// outlasts any stall of a loaded test machine: a holder that misses its
+/// renewals for a whole TTL loses the lease, and the worker under test would
+/// then claim a session that is meant to stay busy. Renewals stay frequent so
+/// parked waiters still see them on their lease watch.
+async fn acquire_foreign_lease(
+    jetstream: &async_nats::jetstream::Context,
+    session_key: &str,
+    holder_id: &str,
+) -> Result<Arc<NatsSessionLease>> {
+    let lease = NatsSessionLease::acquire(NatsLeaseAcquireParams {
+        jetstream: jetstream.clone(),
+        session_id: session_key,
+        worker_id: holder_id.into(),
+        generation: 1,
+        config: NatsLeaseConfig {
+            ttl: Duration::from_secs(300),
+            renew_interval: Duration::from_millis(500),
+            replicas: 1,
+            ..Default::default()
+        },
+        session_metadata: None,
+    })
+    .await?;
+    lease
+        .map(Arc::new)
+        .ok_or_else(|| anyhow::anyhow!("another holder has the session's lease"))
 }
 
 /// Wait until the probe reports exactly this many parked waiters.

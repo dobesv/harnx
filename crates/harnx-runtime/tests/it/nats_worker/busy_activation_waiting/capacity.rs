@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 
 /// Past the per-session waiter capacity, busy deliveries fall back to the
 /// legacy delayed NAK: they keep cycling through the broker, but the parked
@@ -35,12 +36,9 @@ async fn busy_waiter_overflow_falls_back_to_delayed_nak() -> Result<()> {
     wait_delivered_sequence(&consumer, 3, CI_SAFE_TIMEOUT).await?;
     // The overflowed activation comes back through the broker (a transient
     // claim error can shorten a cycle, so any count proves the fallback).
-    tokio::time::sleep(Duration::from_secs(13)).await;
-    let info = consumer.get_info().await?;
-    assert!(
-        info.num_redelivered >= 1,
-        "the overflowed activation must fall back to broker redelivery"
-    );
+    wait_delivered_sequence(&consumer, 4, NAK_REDELIVERY_TIMEOUT)
+        .await
+        .context("the overflowed activation must fall back to broker redelivery")?;
 
     gate.release.cancel();
     // The parked activation must claim through the waiter's release
@@ -87,7 +85,7 @@ async fn busy_wait_budget_expiry_hands_delivery_back() -> Result<()> {
     let session_id = "busy-park-budget";
     let prompt = seed_admitted_user(&jetstream, session_id, "stuck session").await?;
     let foreign_lease =
-        acquire_worker_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
+        acquire_foreign_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
     let (gate, call_fn) = TurnGate::new();
     let worker = spawn_local_worker(server.url(), "busy-park-budget-worker", call_fn, |daemon| {
         daemon.with_busy_wait_limits_for_test(Duration::from_millis(300), 4)
@@ -144,7 +142,7 @@ async fn busy_waiter_slots_do_not_leak_across_finished_sessions() -> Result<()> 
     for index in 0..3 {
         let session_id = format!("busy-slot-leak-{index}");
         let prompt = seed_admitted_user(&jetstream, &session_id, "park then run").await?;
-        let foreign_lease = acquire_worker_lease(
+        let foreign_lease = acquire_foreign_lease(
             &jetstream,
             &storage_key(&session_id),
             &format!("foreign-holder-{index}"),
@@ -211,11 +209,9 @@ async fn busy_waiter_total_capacity_overflows_across_distinct_sessions() -> Resu
     // session is at its own cap.
     wait_until_parked(&probe, 8).await?;
     assert_eq!(probe.slots.load(Ordering::SeqCst), 8);
-    tokio::time::sleep(Duration::from_secs(13)).await;
-    assert!(
-        consumer.get_info().await?.num_redelivered >= 1,
-        "the ninth busy session must fall back to broker redelivery"
-    );
+    wait_delivered_sequence(&consumer, 10, NAK_REDELIVERY_TIMEOUT)
+        .await
+        .context("the ninth busy session must fall back to broker redelivery")?;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
