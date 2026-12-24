@@ -266,7 +266,7 @@ async fn middleware_interact_inner_bash_tool_fails_even_on_error_allow() {
     assert!(results[0]
         .output
         .to_string()
-        .contains("interaction required, can't be answered inside a script"));
+        .contains("needs user input: probe_run"));
     assert!(harness.fixture.calls().is_empty());
 }
 

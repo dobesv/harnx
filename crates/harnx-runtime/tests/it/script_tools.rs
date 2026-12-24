@@ -685,7 +685,7 @@ async fn inner_call_parity_with_bash_script_mode() -> Result<()> {
     let (bash, script) = parity_case(vec![confirm], "probe_run").await?;
     assert_eq!(bash.trim(), script.trim());
     assert!(
-        bash.contains("interaction required"),
+        bash.contains("needs approval: probe_run"),
         "the interaction denial must be visible: {bash}"
     );
     Ok(())

@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 mod state;
 mod types;
+use types::unanswerable_status;
 pub use types::{
     PendingToolInteraction, ToolCallCheckpoint, ToolCallCompletedFn, ToolInputRequiredError,
     ToolInteractionFn, ToolRoundFailure, ToolRoundOutcome, ToolRoundSuspension,
@@ -240,7 +241,7 @@ async fn finalize_dispatch(
                         "input_required": input.key,
                     }),
                 ),
-                InnerToolCallStatus::ToolError,
+                unanswerable_status(&input.kind),
             );
             finalize_materialized(evaluation, call, result).await
         }
@@ -257,12 +258,13 @@ async fn finalize_dispatch(
                     },
                 )))
             } else {
+                let status = unanswerable_status(&interaction.kind);
                 let result = MaterializedToolResult::new(
                     ToolResult::new(
                         call.call.clone(),
                         json!({"is_error": true, "error": "interaction not supported here"}),
                     ),
-                    InnerToolCallStatus::ToolError,
+                    status,
                 );
                 finalize_materialized(evaluation, call, result).await
             }

@@ -35,7 +35,10 @@ impl InnerExecutor for FakeExecutor {
                 json!({"content":[{"type":"text","text":"domain failure"}],"isError":true}),
             ),
             "fetch" => CallOutcome::Ok(json!({"content":[{"type":"text","text":"ok"}]})),
-            "approval" => CallOutcome::ApprovalRequired,
+            "approval" => CallOutcome::NeedsPerson {
+                need: PersonNeed::Approval,
+                direct: true,
+            },
             "broken" => CallOutcome::ToolError {
                 message: "tool failed".into(),
                 partial_result: Some(json!({"partial":42})),

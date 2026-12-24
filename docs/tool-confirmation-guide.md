@@ -381,10 +381,11 @@ request generation; a newer pending request is left untouched.
 ## Inner scripts and operator consent
 
 Middleware wraps model calls, inner calls from the model's Bash tool and operator
-calls. An inner-script call reaching `confirm` returns
-`interaction required, can't be answered inside a script`, even under
-`on_error: allow`. It doesn't suspend: replaying the whole model script could
-repeat earlier effects. Ask the model to call the protected tool directly.
+calls. An inner-script call reaching `confirm` fails with `needs approval`, even
+under `on_error: allow`. It doesn't suspend: replaying the whole model script
+could repeat earlier effects. The error tells the model to call the protected tool
+directly when the tool is in its `use_tools`; a tool only in `bash_tools` can't be
+approved, so list it in both if the model may ask for it.
 
 Operator **root** calls (`harnx call tool`, TUI `.call tool`) auto-approve confirm
 under explicit operator consent. Denial and argument/result rewriting still apply.

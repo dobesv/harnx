@@ -34,7 +34,12 @@ impl ResultSnapshot {
             execution_context: materialized.result.execution_context.clone(),
             status: match materialized.status {
                 InnerToolCallStatus::Ok => SnapshotStatus::Ok,
-                InnerToolCallStatus::ToolError => SnapshotStatus::ToolError,
+                // Only calls that can't suspend get the `Needs*` statuses, and
+                // those are never checkpointed. Saving them as an error keeps
+                // the stored format readable by every version.
+                InnerToolCallStatus::ToolError
+                | InnerToolCallStatus::NeedsApproval
+                | InnerToolCallStatus::NeedsInput => SnapshotStatus::ToolError,
                 InnerToolCallStatus::Blocked => SnapshotStatus::Blocked,
             },
         }

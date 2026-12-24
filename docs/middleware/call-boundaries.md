@@ -27,9 +27,9 @@ Python uses `tools.NAME(...)`, described [below](#calling-tools-from-python).
 Tool selectors don't grant host capabilities beyond the selected tool's own
 permissions.
 
-An inner-script call reaching `confirm` returns
-`interaction required, can't be answered inside a script`, even with
-`on_error: allow`. It cannot suspend and replay the model's whole script.
+An inner-script call reaching `confirm` fails with `needs approval`, and one
+reaching `interact` with `needs user input`, even with `on_error: allow` (see
+[Human approval and inner calls](../script-tools.md#human-approval-and-inner-calls)). It cannot suspend and replay the model's whole script.
 Operator root calls auto-approve `confirm` under scoped operator consent;
 `answer` can read that approval. Other interaction kinds still fail on
 operator calls — `interact` names the reason and points at `harnx interact

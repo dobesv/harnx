@@ -58,6 +58,29 @@ pub enum RejectionKind {
     Other,
 }
 
+/// What a call needed from a person. A script has no way to ask for either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersonNeed {
+    Approval,
+    Input,
+}
+
+impl PersonNeed {
+    /// The start of the message every language reports: `needs approval`.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Approval => "needs approval",
+            Self::Input => "needs user input",
+        }
+    }
+}
+
+/// The advice for a tool that needs a person when the model can't call it
+/// itself: suggesting a direct call would only cost it a failed one.
+pub fn script_only_hint(tool: &str) -> String {
+    format!("a script can't ask for it, and {tool} isn't one of your direct tools")
+}
+
 /// Success contains the raw provider payload (MCP CallToolResult or plain JSON),
 /// not a serialized runtime ToolResult envelope. Fatal always stops the run.
 #[derive(Clone, Debug)]
@@ -67,7 +90,11 @@ pub enum CallOutcome {
         message: String,
         partial_result: Option<Value>,
     },
-    ApprovalRequired,
+    NeedsPerson {
+        need: PersonNeed,
+        /// Whether the model can call the tool itself, where it can ask.
+        direct: bool,
+    },
     Blocked {
         reason: String,
     },
@@ -209,12 +236,9 @@ impl ToolCommand {
                 }
                 output
             }
-            CallOutcome::ApprovalRequired => failure(
+            CallOutcome::NeedsPerson { need, direct } => failure(
                 MAY_NOT_RUN_EXIT_CODE,
-                format!(
-                    "needs approval: {}; call it directly instead of from bash",
-                    self.tool.name
-                ),
+                needs_person(&self.tool.name, need, direct),
             ),
             CallOutcome::Blocked { reason } => {
                 failure(MAY_NOT_RUN_EXIT_CODE, prefixed("blocked: ", &reason))
@@ -238,6 +262,15 @@ impl ToolCommand {
             .and_then(OutputMapping::error_exit)
             .unwrap_or(TOOL_ERROR_EXIT_CODE)
     }
+}
+
+fn needs_person(tool: &str, need: PersonNeed, direct: bool) -> String {
+    let hint = if direct {
+        "call it directly instead of from bash".to_string()
+    } else {
+        script_only_hint(tool)
+    };
+    format!("{}: {tool}; {hint}", need.text())
 }
 
 fn prefixed(prefix: &str, reason: &str) -> String {

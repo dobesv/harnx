@@ -26,7 +26,7 @@ const ARGUMENTS_HEAD: &str = "Tool arguments/discovery:\n\
 
 const ARGUMENTS_TAIL: &str = "\
 - tools [quoted-glob] lists synopses; help <tool> [tool ...] or <tool> --help shows full schema-derived help without dispatch.\n\
-- Tool exits: 0 success, 1 tool error, 2 usage error or a tool's own error status, 126 needs approval (call directly instead), blocked or rejected, 127 unknown command. Run timeout: 124; cancellation: 130. A command's own timeout is 124 and one that could not start 125.\n\
+- Tool exits: 0 success, 1 tool error, 2 usage error or a tool's own error status, 126 needs approval or user input (stderr says whether to call directly instead), blocked or rejected, 127 unknown command. Run timeout: 124; cancellation: 130. A command's own timeout is 124 and one that could not start 125.\n\
 - To see a tool's image, print its exact [attachment: ...] line to stdout and exit 0. Redirecting or capturing the line (> /dev/null, $(...), -o json) hides the image.\n\n";
 
 const QUOTING: &str = "Passing text:\n\

@@ -506,7 +506,7 @@ mod tests {
             .find("exit 127 (command not found): 3")
             .expect("exit 127 label");
         let cannot_run = out
-            .find("exit 126 (an inner call needed approval, was blocked or was rejected): 1")
+            .find("exit 126 (an inner call needed approval or user input, was blocked or was rejected): 1")
             .expect("exit 126 label");
         assert!(non_zero < not_found && not_found < cannot_run, "{out}");
     }

@@ -47,7 +47,7 @@ impl InnerExecutor for ScriptInnerExecutor {
                 message,
                 partial_result,
             },
-            InnerOutcome::ApprovalRequired { .. } => CallOutcome::ApprovalRequired,
+            InnerOutcome::NeedsPerson { need, direct } => CallOutcome::NeedsPerson { need, direct },
             InnerOutcome::Blocked { reason } => CallOutcome::Blocked { reason },
             InnerOutcome::Rejected { reason } => CallOutcome::Rejected {
                 reason,

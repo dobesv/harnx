@@ -181,21 +181,6 @@ async fn a_blocked_call_says_why() {
     assert_eq!(output.value["stdout"], "plain: blocked: denied by policy\n");
 }
 
-#[test]
-fn a_call_that_needs_approval_names_the_direct_call() {
-    let outcome = crate::bash_inner::InnerOutcome::ApprovalRequired {
-        tool: "fs_write".into(),
-        reason: None,
-    };
-    match super::super::python_tools::map_outcome("fs_write", outcome) {
-        super::super::python_tools::Mapped::Raise(message) => assert_eq!(
-            message,
-            "fs_write: needs approval; call fs_write directly, outside the script"
-        ),
-        _ => panic!("expected a raised error"),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fatal_outcome_ends_the_run_despite_except_exception() {
     let (bash, _slot, _ctx) = py_harness();

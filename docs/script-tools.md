@@ -196,9 +196,8 @@ same CLI flags, output and exit codes as in the `bash` tool's script mode:
   omits content blocks not addressed to the assistant.
 - Commands exit `0` on success; `1` on a tool error; `2` on a usage or flag
   error, or when a tool reports its own error status; `126` when the call needs
-  approval (stderr reads `needs approval: <tool>; call it directly instead of
-  from bash`, since an inner call can never prompt), is blocked (`blocked:
-  <reason>`) or is rejected (`rejected: <reason>`), such as when the run's call
+  a person (see [Human approval and inner calls](#human-approval-and-inner-calls)),
+  is blocked (`blocked: <reason>`) or is rejected (`rejected: <reason>`), such as when the run's call
   budget is exhausted; and `127` if the tool is unknown or not allowlisted. On
   exit `1`, any `partial_result` is rendered to stdout with the same output
   format as a successful result.
@@ -246,9 +245,10 @@ Bash command is: `tools.fs_read(path="file.txt")`. The call returns the tool's
 direct-call result, the same value a model calling the tool gets, so a text
 result is read as `result["content"][0]["text"]`. A tool error raises
 `RuntimeError` with the message `<tool> failed: ...`; so do a middleware denial
-and an exhausted call budget. A call that needs approval is a tool error too:
-the message is `<tool> failed: tool error: interaction not supported here`, and
-the tool has to be called directly. A body can catch these:
+and an exhausted call budget. A call that needs approval or user input raises
+`<tool> failed: needs approval; <hint>` or `<tool> failed: needs user input;
+<hint>` (see [Human approval and inner calls](#human-approval-and-inner-calls)).
+A body can catch these:
 
 ```python
 try:
@@ -321,10 +321,9 @@ because this Python has no separate stderr (`print(..., file=sys.stderr)` goes
 to stdout).
 
 A tool failure raises `RuntimeError` whose message starts with the tool's name:
-`fs_read: <the tool's message>`. A call that needs approval comes back as a
-tool error, so it raises `RuntimeError` with `fs_write: interaction not supported
-here`. A Bash tool command prints that error and exits 1. In both the tool has to
-be called directly, outside the script. A blocked call raises
+`fs_read: <the tool's message>`. A call that needs approval raises `RuntimeError`
+with `fs_write: needs approval; call fs_write directly, outside the script`, and
+one that needs user input says `needs user input` instead. A blocked call raises
 `<tool>: blocked: <reason>` and a rejected one `<tool>: <reason>`. A fatal
 outcome, such as a cancellation or a resource limit, ends the run and cannot be
 caught. Calls run one at a time and count against the same call limit as Bash
@@ -755,15 +754,19 @@ Script tools interact with tool confirmation and middleware as follows:
 - **Top-level approval**: A script tool can be confirmed or intercepted by
   middleware using its own declared name (e.g. `match: '^gh_issue_brief$'`).
 - **Inner-call approval**: Inner calls made from inside a script cannot prompt
-  for interactive human-in-the-loop (HITL) approval. If an allowlisted tool or
-  its middleware requires confirmation, the inner call is denied immediately:
-  - In Bash, a tool requiring approval exits `3` with stderr
-    `needs approval: <tool>; call it directly instead of from bash`. A
-    middleware interaction that cannot be answered inside a script exits `4`
-    with stderr `interaction required, can't be answered inside a script`.
-  - In Python, the call raises a `RuntimeError`. In a script tool's body the
-    message is `<tool> failed: tool error: interaction not supported here`; in
-    the `bash` tool it is `<tool>: interaction not supported here`.
+  for interactive human-in-the-loop (HITL) approval, so a call that needs a
+  person fails immediately. A confirmation, from a middleware `confirm` or from
+  the tool itself, counts as needing approval. A form or a link, from a
+  middleware `interact` or from the tool, counts as needing user input:
+  - In Bash, the command exits `126` with stderr
+    `needs approval: <tool>; call it directly instead of from bash` or
+    `needs user input: <tool>; call it directly instead of from bash`.
+  - In Python, the call raises a `RuntimeError`. In the `bash` tool the message
+    is `<tool>: needs approval; call <tool> directly, outside the script` (or
+    `needs user input`); in a script tool's body it starts `<tool> failed: `.
+  - When the model can't call the tool directly, because only scripts are
+    allowed to use it, the advice in both languages is instead
+    `a script can't ask for it, and <tool> isn't one of your direct tools`.
 - **Agent middleware**: Configured tool middleware applies to inner calls. A
   middleware denial causes the inner command to exit non-zero (Bash) or raise
   `RuntimeError` (Python).

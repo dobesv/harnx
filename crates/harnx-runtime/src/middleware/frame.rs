@@ -1,7 +1,9 @@
 use super::{effects::Effects, envelope::Snapshots};
 use anyhow::{anyhow, ensure, Result};
 use harnx_core::tool::ToolError;
-use harnx_engine::tool::{PreparedToolCall, ToolMiddlewareFuture, ToolMiddlewareOutcome};
+use harnx_engine::tool::{
+    InnerToolCallStatus, PreparedToolCall, ToolMiddlewareFuture, ToolMiddlewareOutcome,
+};
 use harnx_script::ScriptHostContext;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -67,6 +69,24 @@ impl Frame {
             "output": {"is_error": true, "error": reason, "blocked_by_middleware": self.name},
             "is_error": true,
         }))
+    }
+
+    /// End a script-originated call whose middleware asked for a person: the
+    /// calling script can't suspend, so nothing could ever answer. `status`
+    /// tells the script what was missing.
+    pub(super) fn refuse_interaction(
+        &self,
+        status: InnerToolCallStatus,
+        host: &ScriptHostContext,
+    ) -> anyhow::Error {
+        const REASON: &str = "interaction required, can't be answered inside a script";
+        self.terminal.lock().get_or_insert_with(|| {
+            let mut refused = super::envelope::denial(&self.prepared.call, &self.name, REASON);
+            refused.status = status;
+            Ok(ToolMiddlewareOutcome::Completed(refused))
+        });
+        host.control.stop();
+        anyhow!(REASON)
     }
 
     pub fn begin(self: &Arc<Self>) -> Result<OperationGuard> {
