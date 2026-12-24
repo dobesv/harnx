@@ -9,7 +9,7 @@
 
 use crate::common;
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use async_nats::jetstream::{
     self,
     context::{PublishError, PublishErrorKind},
@@ -23,6 +23,7 @@ use harnx_core::require_nextest;
 use harnx_test_bins::NatsServerHandle as ClusterServer;
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
+use std::time::Duration;
 
 const STREAM: &str = "CONTRACT";
 
@@ -48,6 +49,7 @@ async fn contract_broker() -> Result<Option<(NatsServerHandle, jetstream::Contex
 
 /// A three-server cluster, a JetStream context on its first server and the
 /// contract stream with three replicas, the count production clusters use.
+/// Every server can already route a publish to the stream.
 async fn replicated_contract_broker(
 ) -> Result<Option<(Vec<ClusterServer>, jetstream::Context, Stream)>> {
     require_nextest();
@@ -56,7 +58,42 @@ async fn replicated_contract_broker(
     };
     let jetstream = jetstream::new(async_nats::connect(cluster[0].url()).await?);
     let stream = create_contract_stream(&jetstream, cluster.len()).await?;
+    for server in &cluster {
+        wait_until_publishes_reach_the_stream(server).await?;
+    }
     Ok(Some((cluster, jetstream, stream)))
+}
+
+/// Wait until a publish through `server` reaches the contract stream.
+///
+/// The stream's leader answers the create request once it subscribes to the
+/// stream's subjects, but the other servers learn of that subscription over
+/// their routes, in their own time. Until one has, a publish through it finds
+/// no stream. The probe expects another stream, so the leader refuses it and
+/// stores nothing.
+async fn wait_until_publishes_reach_the_stream(server: &ClusterServer) -> Result<()> {
+    let jetstream = jetstream::new(async_nats::connect(server.url()).await?);
+    let probes = async {
+        loop {
+            let probe = PublishMessage::build().expected_stream("ANOTHER_STREAM");
+            match publish(&jetstream, "slog.d.a.probe.i1.1", probe).await {
+                Err(error) if error.kind() == PublishErrorKind::StreamNotFound => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => {
+                    assert_eq!(
+                        server_error_code(&error, "probe"),
+                        ErrorCode::STREAM_NOT_MATCH
+                    );
+                    return Ok(());
+                }
+                Ok(ack) => bail!("the stream stored the probe: {ack:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), probes)
+        .await
+        .with_context(|| format!("no publish through {} reached the stream", server.url()))?
 }
 
 async fn create_contract_stream(jetstream: &jetstream::Context, replicas: usize) -> Result<Stream> {
@@ -277,7 +314,9 @@ async fn a_retried_append_on_a_replicated_stream_is_a_duplicate() -> Result<()> 
     };
 
     let append = || fenced(0, K1_PREFIX).message_id("k1:i:m");
-    let first = publish(&jetstream, "slog.d.a.k1.i1.1", append()).await?;
+    let first = publish(&jetstream, "slog.d.a.k1.i1.1", append())
+        .await
+        .context("a replicated stream stores the first append")?;
     assert!(!first.duplicate);
     let retried = publish(&jetstream, "slog.d.a.k1.i1.1", append())
         .await

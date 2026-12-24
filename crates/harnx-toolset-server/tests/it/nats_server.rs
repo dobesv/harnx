@@ -630,63 +630,48 @@ async fn graceful_shutdown_leaves_registration_for_ttl() -> Result<()> {
 /// after shutdown completes (default Expire policy).
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_drains_in_flight_requests() -> Result<()> {
+    const HANG_GUARD: Duration = Duration::from_secs(60);
     harnx_core::require_nextest();
     let Some(mut harness) = TestHarness::start().await? else {
         return Ok(());
     };
     assert_registration(&harness).await?;
 
-    let request = ToolRequest {
-        user_id: None,
-        input_responses: None,
-        request_state: None,
-        run_context: None,
-        replay: None,
-        operation_id: "call-drain".to_string(),
-        call_id: "call-drain".to_string(),
-        tool: "echo".to_string(),
-        args: json!({"delay_ms": 500}),
-        parent_session_id: None,
-        parent_agent: None,
-        parent_local_session_id: None,
-        tool_call_id: None,
-        capabilities: Default::default(),
-        tool_round: None,
-    };
-    let delayed_request = harness.client.request_with_headers(
-        harness.instance_id.tool_subject("____test", "echo"),
-        request_headers(&request.call_id, "logical-drain"),
-        serde_json::to_vec(&request)?.into(),
+    // Hold the call in its handler until the test releases it, so shutdown
+    // can't finish first however slowly the test itself runs.
+    let request = make_test_tool_request("echo", "call-drain", json!({"park_result": true}));
+    let held_request = harness.client.send_request(
+        harness.echo_subject(),
+        async_nats::Request::new()
+            .headers(request_headers(&request.call_id, "logical-drain"))
+            .payload(serde_json::to_vec(&request)?.into())
+            .timeout(None),
     );
-    tokio::pin!(delayed_request);
-
-    // Wait for the handler to have started (and thus be counted as
-    // in-flight) without waiting for its delay to elapse.
-    let started_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if harness.toolset.echo_invocations.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        if Instant::now() >= started_deadline {
-            anyhow::bail!("timed out waiting for the delayed echo request to start");
-        }
-        tokio::select! {
-            result = &mut delayed_request => {
-                anyhow::bail!("delayed request completed before it should have: {result:?}")
-            }
-            () = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
+    tokio::pin!(held_request);
+    tokio::select! {
+        () = harness.toolset.slow_started.notified() => {}
+        result = &mut held_request => anyhow::bail!("call completed before release: {result:?}"),
+        () = tokio::time::sleep(HANG_GUARD) => anyhow::bail!("the call never started"),
     }
 
-    // The request is now in flight, sleeping out its delay. Trigger shutdown
-    // and confirm the registration remains while the request is still running.
     harness.shutdown.cancel();
-    let server_task = harness
+    tokio::time::timeout(HANG_GUARD, async {
+        while harness.readiness.is_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("shutdown did not begin")?;
+    let mut server_task = harness
         .server_task
         .take()
         .expect("server task should still be present");
+    // Readiness changes before the drain begins. Give shutdown time to get
+    // there, so a drain that doesn't wait is observable.
     assert!(
-        !server_task.is_finished(),
+        tokio::time::timeout(Duration::from_millis(250), &mut server_task)
+            .await
+            .is_err(),
         "shutdown must wait for the in-flight request, not abort it"
     );
 
@@ -697,16 +682,17 @@ async fn shutdown_drains_in_flight_requests() -> Result<()> {
         "registration must still be present while the request is in flight"
     );
 
-    // The caller waiting on the delayed request must still get a reply.
-    let message = tokio::time::timeout(Duration::from_secs(2), &mut delayed_request).await??;
+    // The caller waiting on the held request must still get a reply.
+    harness.toolset.allow_cleanup.notify_one();
+    let message = tokio::time::timeout(HANG_GUARD, &mut held_request)
+        .await
+        .context("the in-flight request got no reply")??;
     let reply: ToolReply = serde_json::from_slice(&message.payload)?;
     assert!(reply.result.is_ok(), "got: {reply:?}");
 
-    // Now that the in-flight request finished, shutdown should proceed
-    // promptly rather than waiting out the full drain deadline.
-    tokio::time::timeout(Duration::from_secs(2), server_task)
+    tokio::time::timeout(HANG_GUARD, server_task)
         .await
-        .context("shutdown did not complete promptly after the in-flight request finished")?
+        .context("shutdown did not complete after the in-flight request finished")?
         .context("join server task")??;
     // Default policy is Expire, so registration must still be present
     assert!(

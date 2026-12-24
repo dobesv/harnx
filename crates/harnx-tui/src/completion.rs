@@ -1,6 +1,16 @@
 //! Completion candidates for the `.`-prefixed commands.
 
 use std::collections::HashSet;
+use std::time::Duration;
+
+/// How long completing a tool name waits for the session's worker before it
+/// offers nothing, so a slow broker can't hold up typing.
+#[cfg(not(test))]
+const TOOL_COMPLETION_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tests check what a worker's reply turns into, not how fast it arrives, so
+/// here the timeout only ends a hung test.
+#[cfg(test)]
+const TOOL_COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Completions for a partial first word such as `.inf`.
 ///
@@ -37,8 +47,7 @@ pub(crate) async fn session_tool_completions(
         true,
         worker,
     );
-    let Ok(Ok(reply)) = tokio::time::timeout(std::time::Duration::from_secs(2), request).await
-    else {
+    let Ok(Ok(reply)) = tokio::time::timeout(TOOL_COMPLETION_TIMEOUT, request).await else {
         abort.set_ctrlc();
         return Vec::new();
     };

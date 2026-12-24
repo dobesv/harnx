@@ -88,3 +88,33 @@ pub(crate) async fn drain(mut active_request_count: watch::Receiver<usize>) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_ends_as_soon_as_the_last_request_finishes() {
+        let (requests, active) = InFlightRequests::new();
+        let started = Instant::now();
+        for seconds in [1, 3] {
+            let guard = requests.enter();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                drop(guard);
+            });
+        }
+        drain(active).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_gives_up_on_a_stuck_request() {
+        let (requests, active) = InFlightRequests::new();
+        let _stuck = requests.enter();
+        let started = Instant::now();
+        drain(active).await;
+        assert_eq!(started.elapsed(), DRAIN_TIMEOUT);
+    }
+}
