@@ -2,9 +2,8 @@
 //! outline entry down to a value the outline did not index.
 use crate::json_scan::{key_text, members, stream_values, value_kind, value_start, Member};
 use crate::segments::{segment, Segment};
-use crate::{Entry, Format, PARSE_BUDGET};
+use crate::{parse_deadline, Entry, Format};
 use std::ops::Range;
-use std::time::Instant;
 
 pub(crate) const AMBIGUOUS: &str = "Ambiguous data path: an ancestor has duplicate keys. Request an outline and select the desired entry ID.";
 
@@ -59,10 +58,7 @@ fn stream_member(source: &str, format: Format, n: usize) -> Option<(Range<usize>
         let values = stream_values(source.as_bytes(), source.len());
         return values.into_iter().nth(n).map(|span| (span, "json"));
     }
-    match segment(source, Instant::now() + PARSE_BUDGET)?
-        .into_iter()
-        .nth(n)?
-    {
+    match segment(source, parse_deadline())?.into_iter().nth(n)? {
         Segment::Text(span) => Some((span, "text")),
         Segment::Json(span) => Some((span, "json")),
     }

@@ -284,12 +284,18 @@ pub async fn call_tool_request_with_identity(
     headers.insert(HDR_CALL_ID, request.call_id.as_str());
     headers.insert(HDR_IDEMPOTENCY_KEY, request.call_id.as_str());
     let subject = scope.tool_subject(identity_token, &request.tool);
-    let message = tokio::time::timeout(
-        Duration::from_secs(90),
-        client.request_with_headers(subject, headers, serde_json::to_vec(&request)?.into()),
-    )
-    .await
-    .context("tool request timed out")??;
+    // The client's own 10 s request timeout is too short for a server on a
+    // loaded machine; this one only guards against a hang.
+    let message = client
+        .send_request(
+            subject,
+            async_nats::Request::new()
+                .headers(headers)
+                .payload(serde_json::to_vec(&request)?.into())
+                .timeout(Some(Duration::from_secs(90))),
+        )
+        .await
+        .context("tool request failed")?;
     Ok(serde_json::from_slice(&message.payload)?)
 }
 

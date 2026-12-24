@@ -213,3 +213,24 @@ fn mixed_index_past_its_deadline_is_partial() {
     assert!(!idx.complete, "{:?}", idx.notes);
     assert!(idx.notes.iter().any(|n| n.contains("time budget")));
 }
+
+/// Running out of time says nothing about the source, so the next read of the
+/// same source has to parse it again.
+#[test]
+fn an_index_cut_short_by_the_time_budget_is_not_reused() {
+    harnx_core::require_nextest();
+    let source = "log start\n{\"a\":1}\nmiddle\n{\"b\":2}\n";
+    let index = || crate::overflow::index_blocking(Format::Mixed, source).unwrap();
+
+    crate::set_parse_budget_for_tests(std::time::Duration::ZERO);
+    let cut_short = index();
+    assert!(!cut_short.complete, "{:?}", cut_short.notes);
+
+    crate::set_parse_budget_for_tests(std::time::Duration::from_secs(600));
+    let complete = index();
+    assert!(complete.complete, "{:?}", complete.notes);
+    assert!(
+        std::sync::Arc::ptr_eq(&complete, &index()),
+        "a complete index is reused"
+    );
+}

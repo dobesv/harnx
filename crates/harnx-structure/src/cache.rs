@@ -20,7 +20,13 @@ impl IndexCache {
         Some(index)
     }
 
+    /// Keep `index` for later reads of the same source. An index cut short by
+    /// the time budget is not kept: whether it is partial depends on how busy
+    /// the machine was, and the next read may get all of it.
     pub fn insert(&mut self, index: Arc<Index>) {
+        if index.timed_out {
+            return;
+        }
         // Concurrent cold requests may independently parse the same snapshot.
         if self.get(&index.snapshot).is_some() {
             return;

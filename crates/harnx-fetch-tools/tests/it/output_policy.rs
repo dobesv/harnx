@@ -107,6 +107,9 @@ async fn read(js: &async_nats::jetstream::Context, args: Value) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_json_is_outlined_retained_and_selectable() {
     harnx_core::require_nextest();
+    // This checks what the outline holds, not how fast it is built, and a
+    // loaded machine can need more than the default budget for 3 MB.
+    harnx_structure::set_parse_budget_for_tests(std::time::Duration::from_secs(120));
     let broker = harnx_test_bins::spawn_nats_server()
         .await
         .unwrap()
