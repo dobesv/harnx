@@ -86,7 +86,7 @@ pub async fn accept_interaction_response(
 
     // Existing response checked first: idempotent identical retries remain AlreadyApplied
     // even if a subsequent manifest changed or reprompted, until round is complete.
-    if let Some(existing) = existing_response(round_entries, interaction_id, request_seq) {
+    if let Some((_, existing)) = existing_response(round_entries, interaction_id, request_seq) {
         return Ok(if existing == *response {
             InteractionDecisionOutcome::AlreadyApplied
         } else {
@@ -214,7 +214,7 @@ async fn resolve_cas_loss(
     let reloaded: Vec<(u64, SessionLogEntry)> = backend.load_events_latest_async().await?;
     let effective = apply_log_mutations_nats(&reloaded)?;
     let round_entries = entries_for_round(&effective, round_seq);
-    if let Some(existing) = existing_response(round_entries, interaction_id, request_seq) {
+    if let Some((_, existing)) = existing_response(round_entries, interaction_id, request_seq) {
         Ok(if existing == *response {
             InteractionDecisionOutcome::AlreadyApplied
         } else {

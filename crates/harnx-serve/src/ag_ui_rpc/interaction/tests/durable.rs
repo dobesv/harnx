@@ -14,7 +14,13 @@ use harnx_runtime::{
     SessionInitializer,
 };
 use http::Method;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio_stream::StreamExt;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -34,12 +40,43 @@ async fn remote_config(sandbox: &TestConfigSandbox) -> Config {
     sandbox.config()
 }
 
+/// Apply one interaction command as the lease holder does and reply to it.
+async fn answer_control(
+    client: &async_nats::Client,
+    backend: &NatsSessionLogBackend,
+    lease: &Arc<NatsSessionLease>,
+    message: async_nats::Message,
+) {
+    let ControlCommand::InteractionResponse {
+        interaction_id,
+        request_seq,
+        response,
+    } = ControlCommand::from_bytes(&message.payload).unwrap()
+    else {
+        panic!("unexpected command");
+    };
+    let result =
+        accept_interaction_response(backend, lease, &interaction_id, request_seq, &response)
+            .await
+            .unwrap();
+    client
+        .publish(
+            message.reply.unwrap(),
+            serde_json::to_vec(&result).unwrap().into(),
+        )
+        .await
+        .unwrap();
+}
+
 struct Fixture {
     config: Config,
     registry: SessionRegistry,
     log: NatsSessionLog,
     lease: Arc<NatsSessionLease>,
     agent_ref: &'static str,
+    /// Leaves the next command unanswered until its sender has given up on
+    /// the reply and sent it again, like a worker on an overloaded machine.
+    answer_after_resend: Arc<AtomicBool>,
     _control: AbortOnDropHandle<()>,
 }
 
@@ -84,32 +121,18 @@ impl Fixture {
         let mut commands = client.subscribe(control_subject(&key)).await.unwrap();
         client.flush().await.unwrap();
         let held = lease.clone();
+        let answer_after_resend = Arc::new(AtomicBool::new(false));
+        let wait_for_resend = answer_after_resend.clone();
         let control = tokio::spawn(async move {
             while let Some(message) = commands.next().await {
-                let ControlCommand::InteractionResponse {
-                    interaction_id,
-                    request_seq,
-                    response,
-                } = ControlCommand::from_bytes(&message.payload).unwrap()
-                else {
-                    panic!("unexpected command");
+                let resend = if wait_for_resend.swap(false, Ordering::SeqCst) {
+                    commands.next().await
+                } else {
+                    None
                 };
-                let result = accept_interaction_response(
-                    &backend,
-                    &held,
-                    &interaction_id,
-                    request_seq,
-                    &response,
-                )
-                .await
-                .unwrap();
-                client
-                    .publish(
-                        message.reply.unwrap(),
-                        serde_json::to_vec(&result).unwrap().into(),
-                    )
-                    .await
-                    .unwrap();
+                for message in std::iter::once(message).chain(resend) {
+                    answer_control(&client, &backend, &held, message).await;
+                }
             }
         });
         let registry = SessionRegistry::new(config.clone());
@@ -123,6 +146,7 @@ impl Fixture {
             } else {
                 "plain@shared"
             },
+            answer_after_resend,
             _control: AbortOnDropHandle::new(control),
         }
     }
@@ -359,5 +383,25 @@ async fn local_interaction_conflict_reports_source_failure_instead_of_missing_re
     let failed = fixture.respond("first", 3, "deny").await;
     assert_eq!(failed["error"]["code"], -32003, "source failures must use the existing routing-failure error, not a shortened conflict: {failed}");
     assert!(failed["error"]["data"].is_null());
+    fixture.lease.release().await.unwrap();
+}
+
+/// The worker answers the first send only after the server has sent the
+/// command again. The answer is still this request's own, not a duplicate.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_interaction_answer_is_applied_when_the_worker_is_slow_to_reply() {
+    let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
+    let sandbox = TestConfigSandbox::new();
+    let fixture = Fixture::with_cluster(&sandbox, harnx_runtime::config::LOCAL_CLUSTER_KEY).await;
+    fixture
+        .log
+        .append_event_async(&ag_ui_interactions::tests::ready())
+        .await
+        .unwrap();
+    for outcome in ["applied", "already_applied"] {
+        fixture.answer_after_resend.store(true, Ordering::SeqCst);
+        let answered = fixture.respond("first", 3, "approve").await;
+        assert_eq!(answered["result"]["outcome"], outcome, "{answered}");
+    }
     fixture.lease.release().await.unwrap();
 }
