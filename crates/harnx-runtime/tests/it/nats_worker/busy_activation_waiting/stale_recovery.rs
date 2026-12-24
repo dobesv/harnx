@@ -110,14 +110,13 @@ async fn a_malformed_lease_record_settles_without_parking_or_launching() -> Resu
         .await?;
 
     let consumer = worker_consumer(&jetstream).await?;
-    // Sample before publishing: num_redelivered includes messages already in
-    // redelivery state, so a post-publish baseline can include this delivery
-    // before the error path NAKs it.
-    let before_redeliveries = consumer.get_info().await?.num_redelivered;
     publish_activation_for(&jetstream, session_id, "run after the corrupt lease clears").await?;
-    // The delayed preflight NAK hands the delivery back; give it at least
-    // two cycles so a claim that wrongly parked or launched would show.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // The delayed preflight NAK hands the delivery back. A third delivery
+    // means two whole cycles settled, so a claim that wrongly parked or
+    // launched would show.
+    wait_delivered_sequence(&consumer, 3, NAK_REDELIVERY_TIMEOUT)
+        .await
+        .context("the settled delivery must come back through the broker")?;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
@@ -127,10 +126,6 @@ async fn a_malformed_lease_record_settles_without_parking_or_launching() -> Resu
         probe.parked_total.load(Ordering::SeqCst),
         0,
         "a malformed lease must not park a busy waiter"
-    );
-    assert!(
-        consumer.get_info().await?.num_redelivered > before_redeliveries,
-        "the settled delivery must come back through the broker"
     );
 
     // Once the corrupt record is purged, the next redelivery claims

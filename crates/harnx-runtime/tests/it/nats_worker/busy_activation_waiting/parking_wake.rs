@@ -75,7 +75,7 @@ async fn busy_activation_for_foreign_holder_parks_and_claims_on_release() -> Res
     let session_id = "busy-foreign-park";
     let prompt = seed_admitted_user(&jetstream, session_id, "wait for holder").await?;
     let foreign_lease =
-        acquire_worker_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
+        acquire_foreign_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
     let (gate, call_fn) = TurnGate::new();
     let worker = spawn_local_worker(
         server.url(),
@@ -136,7 +136,7 @@ async fn busy_waiter_survives_a_dropped_watch_on_the_recheck_timer() -> Result<(
     let session_id = "busy-dropped-watch";
     let prompt = seed_admitted_user(&jetstream, session_id, "wait without a watch").await?;
     let foreign_lease =
-        acquire_worker_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
+        acquire_foreign_lease(&jetstream, &storage_key(session_id), "foreign-holder").await?;
     publish_session_activate(
         &jetstream,
         "local",
@@ -201,8 +201,8 @@ async fn busy_waiter_keeps_its_lease_watch_across_holder_renewals() -> Result<()
     // The recheck interval is the lease TTL: a full recheck costs 30s, so a
     // release-to-claim bound well under it can only pass through the watch.
 
-    // The foreign lease renews every 500ms against a 2s TTL, so several
-    // renewal Puts land while the delivery is parked.
+    // The foreign lease renews every 500ms, so several renewal Puts land while
+    // the delivery is parked.
     let foreign_lease =
         publish_foreign_busy_activation(&jetstream, session_id, "foreign-holder").await?;
     let consumer = worker_consumer(&jetstream).await?;
