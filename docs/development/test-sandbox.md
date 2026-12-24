@@ -35,6 +35,13 @@ macOS gets no masks, network namespace or private `/tmp`, and `HOME` is real
 there too, so code that builds harnx paths from `HOME` instead of the
 variables reaches your real directories.
 
+nextest reports `LEAK` when a test's output pipes stay open after the runner
+exits. Under bubblewrap the kernel kills everything in the sandbox, so what
+holds them is the sandbox's own init process while its namespaces are torn
+down, which can take over a second on a loaded machine. `leak-timeout` in
+`.config/nextest.toml` allows for that. In light mode and on macOS a `LEAK`
+means a process outlived the test.
+
 The macOS sandbox is also Linux's light mode, `HARNX_TEST_SANDBOX=light`: a
 private home, the filtered environment and a process group, without
 bubblewrap. harnx's own sandbox (`harnx-sandbox-exec`, which runs the bash

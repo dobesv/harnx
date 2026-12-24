@@ -1,6 +1,9 @@
 //! Exact interaction recovery reads only the matching response payload.
 
-use crate::nats_session::{interaction_decision::matching_answer, NatsSession};
+use crate::nats_session::{
+    interaction_decision::{logged_outcome, RecordedAnswer},
+    NatsSession,
+};
 use crate::observer_replay::{EntryKind, ReplayPlan};
 use crate::{
     interactions::{pending::selection, InteractionDecisionOutcome},
@@ -40,14 +43,9 @@ impl NatsSession {
         if requested.source.sequence() != request_seq {
             return Ok((found, Some(InteractionDecisionOutcome::WrongSequence)));
         }
-        if effective
-            .iter()
-            .any(|row| round_terminal(row, tool_round_seq))
-        {
-            return Ok((found, Some(InteractionDecisionOutcome::AfterComplete)));
-        }
         let range = selection::round_range(&effective, tool_round_seq);
         let mut reader = plan.reader();
+        let mut recorded = None;
         for row in &effective[range] {
             if !matches!(&row.kind, EntryKind::InteractionResponse { interaction_id: id } if id == interaction_id)
             {
@@ -60,18 +58,18 @@ impl NatsSession {
             } = reader.read_descriptor(row).await?
             {
                 if seq == request_seq {
-                    return Ok((
-                        found,
-                        Some(if existing == *response {
-                            matching_answer(row.source.sequence(), log_tail)
-                        } else {
-                            InteractionDecisionOutcome::Conflicting
-                        }),
-                    ));
+                    recorded = Some(RecordedAnswer {
+                        seq: row.source.sequence(),
+                        matches: existing == *response,
+                    });
+                    break;
                 }
             }
         }
-        Ok((found, None))
+        let round_ended = effective
+            .iter()
+            .any(|row| round_terminal(row, tool_round_seq));
+        Ok((found, logged_outcome(recorded, round_ended, log_tail)))
     }
 }
 

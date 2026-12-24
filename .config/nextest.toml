@@ -32,6 +32,12 @@ broker-e2e-local = { max-threads = 16 }
 
 [profile.default]
 retries = 0
+# nextest reports a test as LEAK when its output pipes stay open this long
+# after the runner exits. Under bubblewrap that says nothing about the test:
+# the sandbox's own init process holds the pipes until the kernel has torn its
+# namespaces down, which takes over a second on a loaded machine, against
+# nextest's default of 200ms. Nothing waits this long unless a pipe is open.
+leak-timeout = "10s"
 
 # Async timeout futures cannot stop a blocking VM or a runtime's Drop. Kill the
 # isolated test process if a cancellation regression strands either one.

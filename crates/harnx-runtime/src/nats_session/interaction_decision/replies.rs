@@ -14,12 +14,18 @@ pub(super) struct DecisionReply {
 }
 
 impl DecisionReply {
-    /// Whether an "already applied" may mean this call's own answer. The
-    /// worker handles sends in order, so an earlier send may have recorded the
-    /// answer without its reply arriving, for example because the worker was
+    /// Whether an "already applied" or "after complete" may be about this
+    /// call's own answer. The worker handles sends in order, so an earlier
+    /// send may have recorded the answer, and the round may even have ended on
+    /// it, without its reply arriving, for example because the worker was
     /// replaced in between.
     pub(super) fn may_name_own_answer(&self) -> bool {
-        self.to_resend && self.outcome == InteractionDecisionOutcome::AlreadyApplied
+        self.to_resend
+            && matches!(
+                self.outcome,
+                InteractionDecisionOutcome::AlreadyApplied
+                    | InteractionDecisionOutcome::AfterComplete
+            )
     }
 }
 
