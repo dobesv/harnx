@@ -14,7 +14,9 @@
 //! and the decision re-evaluated. `compressing` flag serialization in the worker prevents
 //! overlap with automatic compaction.
 
-use super::NatsSession;
+use super::interrupt::bound_ownership_read;
+use super::{InterruptOutcome, NatsSession};
+use crate::local_orchestrator::{activation_route_for_cluster, LocalWorkerSupervisor};
 use crate::nats_session_log::{FencedAppend, NatsSessionLog};
 use crate::nats_worker::{
     publish_control_command, publish_session_activate, publish_targeted_session_activate,
@@ -44,7 +46,7 @@ pub enum CompactSubmit {
 }
 
 /// Request parameters for a compaction submission.
-pub struct CompactionRequest {
+pub(super) struct CompactionRequest {
     /// Storage key of the session (`session_key(agent, id)`).
     pub session_id: String,
     /// Cluster key used for a cluster-shared activation route.
@@ -57,6 +59,21 @@ pub struct CompactionRequest {
 }
 
 impl NatsSession {
+    /// Address this session's activations the way a prompt's are: to the
+    /// frontend's own worker (started here if it isn't running) for a local
+    /// session, to the cluster's shared subject otherwise. Nothing consumes
+    /// the shared subject of the local cluster, so a request announced there
+    /// holds the session's admission and never runs.
+    pub async fn with_worker_route(
+        mut self,
+        local_worker: &tokio::sync::Mutex<Option<LocalWorkerSupervisor>>,
+        abort_signal: harnx_core::abort::AbortSignal,
+    ) -> Result<Self> {
+        self.config.activation_route =
+            activation_route_for_cluster(&self.config.cluster, local_worker, abort_signal).await?;
+        Ok(self)
+    }
+
     /// Request manual compaction of this session's transcript.
     ///
     /// This is the frontend entry point for triggering compaction on an idle
@@ -73,6 +90,8 @@ impl NatsSession {
         }
         let entries = self.load_durable_entries().await?;
         if let Some(skip) = decide_compact_submit(&entries) {
+            let tail = entries.last().map_or(0, |(seq, _)| *seq);
+            self.revive_unowned_compaction(&skip, tail).await?;
             return Ok(skip);
         }
         let request = CompactionRequest {
@@ -97,6 +116,65 @@ impl NatsSession {
         .await
         .context("timed out appending compaction request; retry")?
     }
+
+    /// Announce a pending request again when no worker is on it. Its
+    /// activation is lost if the worker it named exits first, and until it
+    /// runs its admission refuses every prompt. A request that doesn't hold
+    /// the admission blocks nothing, and one whose session has a lease holder
+    /// is already being worked on.
+    async fn revive_unowned_compaction(
+        &self,
+        skip: &CompactSubmit,
+        request_seq: u64,
+    ) -> Result<()> {
+        let CompactSubmit::AlreadyInFlight { compaction_id } = skip else {
+            return Ok(());
+        };
+        let head = self
+            .metadata_store
+            .admission_head(&self.storage_key)
+            .await?;
+        if head.as_deref() != Some(compaction_id)
+            || crate::nats_lease::session_has_active_lease(&self.jetstream, &self.storage_key)
+                .await?
+        {
+            return Ok(());
+        }
+        log::info!(
+            "nats session: announcing pending compaction again session_id={} compaction_id={compaction_id}",
+            self.storage_key
+        );
+        announce_compaction(
+            &self.jetstream,
+            &self.client,
+            &self.config.activation_route,
+            AcceptedCompaction {
+                session_id: self.storage_key.clone(),
+                cluster: self.config.cluster.clone(),
+                replicas: self.attachment_replicas,
+                compaction_id: compaction_id.clone(),
+                request_seq,
+            },
+        );
+        Ok(())
+    }
+
+    /// End the run a compaction request was admitted as, for a frontend about
+    /// to stop the only worker that could finish it. The request stays in the
+    /// log for the session's next worker, but no longer refuses prompts. A
+    /// request that joined another run's admission is left alone.
+    pub async fn release_compaction(&self, compaction_id: &str) -> Result<InterruptOutcome> {
+        let head =
+            bound_ownership_read(self.metadata_store.admission_head(&self.storage_key)).await?;
+        if head.as_deref() != Some(compaction_id) {
+            return Ok(InterruptOutcome::Idle);
+        }
+        let mut admitted = self.clone();
+        admitted.invocation_id = Some(compaction_id.to_owned());
+        admitted
+            .interrupt_admitted_invocation("compaction client exited")
+            .await
+    }
 }
 
 /// Read the log's tail, decide whether to append, and append exactly one
@@ -109,7 +187,7 @@ impl NatsSession {
 ///
 /// A conflict brings back newer entries, and the decision is re-evaluated.
 /// The worker (T4) is the authoritative dedupe backstop for racers.
-pub async fn request_compaction_session(
+pub(super) async fn request_compaction_session(
     js: &async_nats::jetstream::Context,
     client: &async_nats::Client,
     route: &SessionActivationRoute,

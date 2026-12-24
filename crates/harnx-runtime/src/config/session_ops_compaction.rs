@@ -66,6 +66,7 @@ enum CompactionClaim {
 pub(crate) async fn handle_compact_session_command(
     config: &GlobalConfig,
     abort_signal: &AbortSignal,
+    local_worker: &tokio::sync::Mutex<Option<crate::local_orchestrator::LocalWorkerSupervisor>>,
     output: &mut (dyn Write + Send),
 ) -> Result<()> {
     // Determine if this is a NATS-backed session by checking if remote_agent is set
@@ -78,7 +79,7 @@ pub(crate) async fn handle_compact_session_command(
     if is_nats_session {
         // For NATS-backed sessions, route through remote_nats_session.
         // If that fails (e.g., NATS connection error), emit the error.
-        match remote_session_ops::remote_nats_session(config, abort_signal).await {
+        match remote_session_ops::worker_nats_session(config, local_worker, abort_signal).await {
             Ok(session) => emit_compaction_submit_result(
                 session
                     .with_external_admission()

@@ -126,6 +126,8 @@ Submits a manual compaction request for a session and blocks until it completes,
 
 If compaction is already in progress, the command attaches to the existing operation and waits for its outcome.
 
+A local session is compacted by a worker that this command starts and stops. If you interrupt the command or it times out first, you can still prompt the session, and its next worker runs the unfinished compaction before that prompt.
+
 Options:
 - `--timeout <seconds>`: Maximum seconds to wait for compaction completion (default: `60`, pass `0` to wait indefinitely).
 

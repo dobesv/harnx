@@ -164,10 +164,7 @@ async fn follow_compaction(
 }
 
 async fn run_compact_session(args: &CompactSessionArgs, stop: &CommandInterrupt) -> Result<u8> {
-    use harnx_runtime::nats_session::{
-        request_compaction_session, CompactSubmit, CompactionRequest,
-    };
-    use harnx_runtime::nats_worker::SessionActivationRoute;
+    use harnx_runtime::nats_session::CompactSubmit;
 
     let config = init_frontend_config(WorkingMode::Cmd, true).await?;
     let (_, cluster) = config.resolve_session_agent(&args.agent)?;
@@ -176,31 +173,25 @@ async fn run_compact_session(args: &CompactSessionArgs, stop: &CommandInterrupt)
             .await?;
     let client = config.nats_client(&cluster).await?;
 
+    // A local session is compacted by a worker this command owns, which has to
+    // outlive the wait below.
+    let local_worker = tokio::sync::Mutex::new(None);
+    let session = crate::session_attach::attach_session(config, &args.agent, &args.session)
+        .await?
+        .with_worker_route(&local_worker, harnx_core::abort::create_abort_signal())
+        .await?
+        .with_external_admission();
+
     // Attach stream BEFORE submitting request (subscribe-before-submit closes race)
     let mut stream = harnx_runtime::nats_event_sink::SessionEventStream::attach(
-        jetstream.clone(),
-        client.clone(),
+        jetstream,
+        client,
         &metadata.storage_key(),
     )
     .await?;
 
-    let compaction_id = uuid::Uuid::new_v4().to_string();
-    let request = CompactionRequest {
-        session_id: metadata.storage_key(),
-        cluster: cluster.clone(),
-        replicas: 1,
-        compaction_id: compaction_id.clone(),
-        requested_by: None,
-    };
-
-    // Submit compaction request directly
-    let submit_result = request_compaction_session(
-        &jetstream,
-        &client,
-        &SessionActivationRoute::ClusterShared,
-        request,
-    )
-    .await?;
+    let submit_result = session.request_compaction(None).await?;
+    let own_request = matches!(submit_result, CompactSubmit::Submitted { .. });
 
     let abort = stop.handle_in_command();
     // Determine target compaction_id and initial message
@@ -235,7 +226,16 @@ async fn run_compact_session(args: &CompactSessionArgs, stop: &CommandInterrupt)
         }
     };
 
-    follow_compaction(&mut stream, &target_id, args.timeout, abort).await
+    let result = follow_compaction(&mut stream, &target_id, args.timeout, abort).await;
+    let finished = matches!(result, Ok(0 | 1));
+    if own_request && !finished && local_worker.lock().await.is_some() {
+        // The worker stops with this command, so nothing would end the
+        // request's admission and the session would refuse every prompt.
+        if let Err(error) = session.release_compaction(&target_id).await {
+            log::warn!("failed to release pending compaction {target_id}: {error:#}");
+        }
+    }
+    result
 }
 
 #[cfg(test)]

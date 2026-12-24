@@ -307,6 +307,21 @@ pub(crate) async fn rewind_remote_session(
     Ok(())
 }
 
+/// The active session for a command that needs a worker to act on it.
+pub(crate) async fn worker_nats_session(
+    config: &GlobalConfig,
+    local_worker: &tokio::sync::Mutex<Option<crate::local_orchestrator::LocalWorkerSupervisor>>,
+    abort_signal: &AbortSignal,
+) -> Result<NatsSession> {
+    remote_nats_session(config, abort_signal)
+        .await?
+        .with_worker_route(local_worker, abort_signal.clone())
+        .await
+}
+
+/// The active session for commands that only read or append to its log. Its
+/// activations reach no worker when the session is local; use
+/// [`worker_nats_session`] to activate one.
 pub(crate) async fn remote_nats_session(
     config: &GlobalConfig,
     abort_signal: &AbortSignal,

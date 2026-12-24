@@ -269,16 +269,16 @@ async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
     }
 }
 
-struct ServeSmokeOpenAi {
-    api_base: String,
-    first_request: tokio::sync::oneshot::Receiver<Vec<u8>>,
-    release_first: tokio::sync::oneshot::Sender<()>,
+pub(in crate::session_actor) struct ServeSmokeOpenAi {
+    pub(in crate::session_actor) api_base: String,
+    pub(in crate::session_actor) first_request: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    pub(in crate::session_actor) release_first: tokio::sync::oneshot::Sender<()>,
     second_request: tokio::sync::oneshot::Receiver<Vec<u8>>,
     release_second: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    pub(in crate::session_actor) task: tokio::task::JoinHandle<()>,
 }
 
-async fn start_serve_smoke_openai() -> ServeSmokeOpenAi {
+pub(in crate::session_actor) async fn start_serve_smoke_openai() -> ServeSmokeOpenAi {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
