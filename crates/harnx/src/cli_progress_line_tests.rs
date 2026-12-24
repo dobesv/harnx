@@ -25,23 +25,26 @@ fn sink(stderr_terminal: bool, stdout_terminal: bool) -> CliAgentEventSink {
     sink
 }
 
-/// Register an in-flight tool call that started `elapsed_ms` ago.
-fn start_tool(sink: &CliAgentEventSink, id: &str, name: &str, elapsed_ms: u64) {
+/// Register an in-flight tool call and return its start time.
+fn start_tool(sink: &CliAgentEventSink, id: &str, name: &str) -> Instant {
+    let started = Instant::now();
     sink.state.lock().unwrap().tool_timers.in_flight.insert(
         id.to_string(),
         ToolCallTimerEntry {
             tool_name: name.to_string(),
-            started: Instant::now() - Duration::from_millis(elapsed_ms),
+            started,
             last_reported_bucket: 0,
         },
     );
+    started
 }
 
-/// Move a tool call's start time back so the next tick sees `ms` more elapsed.
-fn age_tool(sink: &CliAgentEventSink, id: &str, ms: u64) {
-    let mut state = sink.state.lock().unwrap();
-    let entry = state.tool_timers.in_flight.get_mut(id).unwrap();
-    entry.started -= Duration::from_millis(ms);
+/// Tick as if exactly `seconds` had passed since `started`. The notices print
+/// the elapsed seconds, so reading the real clock here would let a stalled
+/// test process change the expected text.
+fn tick_at(sink: &CliAgentEventSink, started: Instant, seconds: u64) {
+    let now = started + Duration::from_secs(seconds);
+    sink.state.lock().unwrap().tool_timer_tick(now);
 }
 
 fn still_running(name: &str, seconds: u64) -> String {
@@ -103,14 +106,28 @@ fn notice(text: &str) -> AgentEvent {
 
 /// Three ticks of one tool call, 10s apart.
 fn tick_three_times(sink: &CliAgentEventSink) -> String {
-    start_tool(sink, "call-1", "bash_wait_for_pr_stable", 10_500);
+    let started = start_tool(sink, "call-1", "bash_wait_for_pr_stable");
     capture_output(|| {
-        sink.tool_timer_tick();
-        age_tool(sink, "call-1", 10_000);
-        sink.tool_timer_tick();
-        age_tool(sink, "call-1", 10_000);
-        sink.tool_timer_tick();
+        tick_at(sink, started, 10);
+        tick_at(sink, started, 20);
+        tick_at(sink, started, 30);
     })
+}
+
+#[test]
+fn sink_tick_measures_elapsed_time_from_the_real_clock() {
+    let sink = sink(true, true);
+    sink.state.lock().unwrap().tool_timers.in_flight.insert(
+        "call-1".into(),
+        ToolCallTimerEntry {
+            tool_name: "bash_exec".into(),
+            started: Instant::now() - Duration::from_secs(10),
+            last_reported_bucket: 0,
+        },
+    );
+    let output = capture_output(|| sink.tool_timer_tick());
+    // Real time has passed since the start was set, so don't pin the seconds.
+    assert!(output.contains("bash_exec still running ("), "{output:?}");
 }
 
 #[test]
@@ -147,11 +164,10 @@ fn tool_timer_notices_print_every_line_when_stderr_is_not_a_terminal() {
 fn wrapped_progress_line_moves_up_every_row() {
     let sink = sink(true, true);
     sink.state.lock().unwrap().progress_lines = ProgressLines::fixed(true, || Some(10));
-    start_tool(&sink, "call-1", "bash_exec", 10_500);
+    let started = start_tool(&sink, "call-1", "bash_exec");
     let output = capture_output(|| {
-        sink.tool_timer_tick();
-        age_tool(&sink, "call-1", 10_000);
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 10);
+        tick_at(&sink, started, 20);
     });
     // "⋯ bash_exec still running (10s)" is 31 columns: 4 rows of 10.
     assert_eq!(
@@ -167,19 +183,17 @@ fn wrapped_progress_line_moves_up_every_row() {
 #[test]
 fn intervening_output_breaks_the_rewrite_chain() {
     let sink = sink(true, true);
-    start_tool(&sink, "call-1", "bash_exec", 10_500);
+    let started = start_tool(&sink, "call-1", "bash_exec");
     let output = capture_output(|| {
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 10);
         sink.emit(notice("heads up"));
-        age_tool(&sink, "call-1", 10_000);
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 20);
         // Events that print nothing keep the chain.
         sink.emit(AgentEvent::Tool(ToolEvent::Progress {
             id: "call-1".into(),
             text: "half way".into(),
         }));
-        age_tool(&sink, "call-1", 10_000);
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 30);
     });
     assert_eq!(
         output,
@@ -196,14 +210,13 @@ fn intervening_output_breaks_the_rewrite_chain() {
 #[test]
 fn streamed_stdout_breaks_the_chain_and_partial_line_is_closed() {
     let sink = sink(true, true);
-    start_tool(&sink, "call-1", "bash_exec", 10_500);
+    let started = start_tool(&sink, "call-1", "bash_exec");
     let output = capture_output(|| {
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 10);
         sink.emit(AgentEvent::Model(ModelEvent::MessageChunk {
             blocks: vec![ContentBlock::Text("partial answer".into())],
         }));
-        age_tool(&sink, "call-1", 10_000);
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 20);
     });
     assert_eq!(
         output,
@@ -229,8 +242,8 @@ fn printed_tool_update_breaks_the_chain() {
             locations: vec![],
             coalesce_key: None,
         }));
-        age_tool(&sink, "call-1", 10_500);
-        sink.tool_timer_tick();
+        let started = sink.state.lock().unwrap().tool_timers.in_flight["call-1"].started;
+        tick_at(&sink, started, 10);
         sink.emit(AgentEvent::Tool(ToolEvent::Update {
             id: "call-1".into(),
             markdown: None,
@@ -241,8 +254,7 @@ fn printed_tool_update_breaks_the_chain() {
             locations: None,
             usage: None,
         }));
-        age_tool(&sink, "call-1", 10_000);
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 20);
     });
     assert!(
         output.ends_with(&format!(
@@ -338,12 +350,12 @@ fn redirected_stdout_keeps_its_partial_line_open() {
     // stderr is a terminal but stdout is not: they don't share a screen, so a
     // progress line must not inject a newline into the redirected stdout.
     let sink = sink(true, false);
-    start_tool(&sink, "call-1", "bash_exec", 10_500);
+    let started = start_tool(&sink, "call-1", "bash_exec");
     let output = capture_output(|| {
         sink.emit(AgentEvent::Model(ModelEvent::MessageChunk {
             blocks: vec![ContentBlock::Text("partial answer".into())],
         }));
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 10);
     });
     assert_eq!(
         output,
@@ -401,13 +413,12 @@ fn external_stderr_write_breaks_the_rewrite_chain() {
     let sink = sink(true, true);
     sink.state.lock().unwrap().progress_lines =
         ProgressLines::fixed_with_external(true, || Some(200), &EXTERNAL);
-    start_tool(&sink, "call-1", "bash_exec", 10_500);
+    let started = start_tool(&sink, "call-1", "bash_exec");
     let output = capture_output(|| {
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 10);
         // Like a broker notice written by `broker_notice_stderr`.
         EXTERNAL.write(|| eprintln!("broker notice"));
-        age_tool(&sink, "call-1", 10_000);
-        sink.tool_timer_tick();
+        tick_at(&sink, started, 20);
     });
     assert_eq!(
         output,
