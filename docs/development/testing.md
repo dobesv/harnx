@@ -169,11 +169,12 @@ before blaming the test. If the whole block is slow, the margin is the bug.
 
 rmcp's Streamable HTTP session idle timer (`SessionConfig::keep_alive`)
 restarts only when the session receives a message, not while it is still
-handling a request. A test that shortens it to watch a session expire has to
-keep the session busy until the moment it wants the timer to run, as
-`keep_session_active` in `crates/harnx-mcp-server/tests/it/transports.rs`
-does. Otherwise a slow `list_tools` loses its session mid-request, and the
-rmcp client waits forever for the reply.
+handling a request. Don't shorten it to watch a session expire: a stalled
+machine then loses the session in the middle of a request, and the rmcp client
+gets "session was re-initialized" or waits forever for the reply. Pinging the
+session doesn't help, because the stall delays the pings too. Keep the idle
+period longer than any stall and jump Tokio's clock past it, as `jump_clock` in
+`crates/harnx-mcp-server/tests/it/transports.rs` does.
 
 `harnx-mcp-remote`'s shared and native connectors use
 `ClientLifecycleMode::Auto` (`negotiation_ladder()` in

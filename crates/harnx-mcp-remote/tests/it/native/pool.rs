@@ -13,6 +13,7 @@ use harnx_mcp_remote::native::pool::{
 use harnx_toolset::ToolInvokeError;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
 
 use super::fixture::*;
 use crate::native_common::*;
@@ -134,8 +135,7 @@ async fn a_stalled_upstream_connect_does_not_block_other_principals() {
         let credential = token_record("conn-1", ALICE_TOKEN);
         tokio::spawn(async move { pool.client(alice, &credential).await })
     };
-    // Give the stalled connect time to reach (and park at) the handshake.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.wait_until_parked().await;
     assert!(
         !stalled.is_finished(),
         "alice's connect should still be parked at the gate"
@@ -143,7 +143,6 @@ async fn a_stalled_upstream_connect_does_not_block_other_principals() {
 
     // Bob connects, lists tools and is served while alice's handshake is
     // still parked.
-    let start = Instant::now();
     let bob = Principal::User("bob".into());
     let bob_client = alice_pool
         .client(bob, &token_record("conn-b", BOB_TOKEN))
@@ -153,10 +152,11 @@ async fn a_stalled_upstream_connect_does_not_block_other_principals() {
         .await
         .expect("bob lists tools");
     assert_eq!(tools.len(), 2);
+    // Nobody has released the gate, so if bob had been queued behind alice,
+    // only the end of alice's connect could have let bob through.
     assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "bob was blocked by alice's stalled connect for {:?}",
-        start.elapsed()
+        !stalled.is_finished(),
+        "bob was served only after alice's stalled connect ended"
     );
 
     // Release the stall; alice's connect finishes normally.
@@ -348,31 +348,36 @@ async fn echoed_upstream_credentials_never_reach_results_or_flow_messages() {
     let _ = upstream.shutdown().await;
 }
 
-struct SlowRefreshFactory {
-    delay: Duration,
-    /// Set once the modeled rotation completes — the store save a caller must
-    /// never cut off.
-    finished: Arc<AtomicBool>,
+/// A credential refresh the test holds open, so it decides when the modeled
+/// rotation completes.
+#[derive(Default)]
+struct HeldRefresh {
+    started: Notify,
+    release: Notify,
+    /// Signalled once the modeled rotation completes: the store save a caller
+    /// must never cut off.
+    finished: Notify,
+    is_finished: AtomicBool,
 }
 
-struct SlowRefreshAuth {
-    delay: Duration,
-    finished: Arc<AtomicBool>,
+struct HeldRefreshFactory(Arc<HeldRefresh>);
+
+struct HeldRefreshAuth {
+    refresh: Arc<HeldRefresh>,
     /// The transport's header hook calls `ensure_fresh` on every request, so
     /// the modeled rotation must fire only on the first call.
-    slept: AtomicBool,
+    refreshed: AtomicBool,
     value: reqwest::header::HeaderValue,
 }
 
-impl UpstreamAuthFactory for SlowRefreshFactory {
+impl UpstreamAuthFactory for HeldRefreshFactory {
     fn build(
         &self,
         _record: &harnx_credentials::Versioned<harnx_credentials::CredentialRecord>,
     ) -> anyhow::Result<Arc<dyn UpstreamAuth>> {
-        Ok(Arc::new(SlowRefreshAuth {
-            delay: self.delay,
-            finished: Arc::clone(&self.finished),
-            slept: AtomicBool::new(false),
+        Ok(Arc::new(HeldRefreshAuth {
+            refresh: Arc::clone(&self.0),
+            refreshed: AtomicBool::new(false),
             value: reqwest::header::HeaderValue::from_str(ALICE_TOKEN)
                 .expect("token is a valid header value"),
         }))
@@ -380,7 +385,7 @@ impl UpstreamAuthFactory for SlowRefreshFactory {
 }
 
 #[async_trait::async_trait]
-impl UpstreamAuth for SlowRefreshAuth {
+impl UpstreamAuth for HeldRefreshAuth {
     fn apply(&self, config: &mut StreamableHttpClientTransportConfig) {
         config
             .custom_headers
@@ -388,22 +393,24 @@ impl UpstreamAuth for SlowRefreshAuth {
     }
 
     async fn ensure_fresh(&self) -> anyhow::Result<()> {
-        if self.slept.swap(true, Ordering::SeqCst) {
+        if self.refreshed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        tokio::time::sleep(self.delay).await;
-        self.finished.store(true, Ordering::SeqCst);
+        self.refresh.started.notify_one();
+        self.refresh.release.notified().await;
+        self.refresh.is_finished.store(true, Ordering::SeqCst);
+        self.refresh.finished.notify_one();
         Ok(())
     }
 }
 
-/// A token pool whose refresh waits `factory.delay` before succeeding, so
-/// the pool's refresh handling is observable without an OAuth provider.
-fn slow_refresh_pool(url: &str, delay: Duration, finished: Arc<AtomicBool>) -> UpstreamPool {
+/// A token pool whose refresh waits for the test to release it, so the pool's
+/// refresh handling is observable without an OAuth provider.
+fn held_refresh_pool(url: &str, refresh: &Arc<HeldRefresh>) -> UpstreamPool {
     let http = reqwest::Client::builder().build().expect("http client");
     let (pool, _list_changed) = UpstreamPool::new(
         Arc::new(HttpUpstreamConnector::new(url, http, false)),
-        Arc::new(SlowRefreshFactory { delay, finished }),
+        Arc::new(HeldRefreshFactory(Arc::clone(refresh))),
     );
     let _ = _list_changed;
     pool
@@ -471,7 +478,7 @@ async fn a_stale_connect_cannot_replace_a_newer_connections_entry() {
         let stale_credential = token_record_revised("conn-1", ALICE_TOKEN, 1);
         tokio::spawn(async move { pool.client(principal, &stale_credential).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.wait_until_parked().await;
     assert!(
         !stale.is_finished(),
         "stale connect should still be parked at the gate"
@@ -603,17 +610,22 @@ async fn a_refresh_outlasting_the_handshake_deadline_still_completes() {
     let upstream = spawn_per_user_upstream("authorization", false)
         .await
         .expect("upstream");
-    let finished = Arc::new(AtomicBool::new(false));
-    let mut pool = slow_refresh_pool(
-        &upstream.url,
-        Duration::from_millis(1200),
-        Arc::clone(&finished),
-    );
+    let refresh = Arc::new(HeldRefresh::default());
+    let mut pool = held_refresh_pool(&upstream.url, &refresh);
     pool.set_timeouts(
         Duration::from_secs(600),
         Duration::from_secs(1),
         Duration::from_secs(30),
     );
+    tokio::spawn({
+        let refresh = Arc::clone(&refresh);
+        async move {
+            refresh.started.notified().await;
+            // Longer than the handshake deadline.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            refresh.release.notify_one();
+        }
+    });
     let client = pool
         .client(
             Principal::User("alice".into()),
@@ -626,7 +638,7 @@ async fn a_refresh_outlasting_the_handshake_deadline_still_completes() {
         .expect("list tools");
     assert_eq!(tools.len(), 2);
     assert!(
-        finished.load(Ordering::SeqCst),
+        refresh.is_finished.load(Ordering::SeqCst),
         "the refresh ran to completion"
     );
     let _ = upstream.shutdown().await;
@@ -641,18 +653,14 @@ async fn a_timed_out_refresh_runs_to_completion_detached() {
     let upstream = spawn_per_user_upstream("authorization", false)
         .await
         .expect("upstream");
-    let finished = Arc::new(AtomicBool::new(false));
-    let mut pool = slow_refresh_pool(
-        &upstream.url,
-        Duration::from_millis(500),
-        Arc::clone(&finished),
-    );
+    let refresh = Arc::new(HeldRefresh::default());
+    let mut pool = held_refresh_pool(&upstream.url, &refresh);
     pool.set_timeouts(
         Duration::from_secs(600),
         Duration::from_secs(30),
         Duration::from_millis(150),
     );
-    let start = Instant::now();
+    // The refresh stays held, so only the refresh budget can end this call.
     let error = pool
         .client(
             Principal::User("alice".into()),
@@ -667,20 +675,13 @@ async fn a_timed_out_refresh_runs_to_completion_detached() {
         "timeout error, got: {message}"
     );
     assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "the caller was bounded"
-    );
-    assert!(
-        !finished.load(Ordering::SeqCst),
+        !refresh.is_finished.load(Ordering::SeqCst),
         "the caller gave up before the rotation finished"
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !finished.load(Ordering::SeqCst) {
-        assert!(
-            Instant::now() < deadline,
-            "detached refresh never completed"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // A refresh cancelled along with its caller would never see the release.
+    refresh.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), refresh.finished.notified())
+        .await
+        .expect("detached refresh never completed");
     let _ = upstream.shutdown().await;
 }

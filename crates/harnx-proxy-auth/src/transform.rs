@@ -168,6 +168,12 @@ mod tests {
     #[cfg(unix)]
     use tempfile::NamedTempFile;
 
+    /// Exec timeout for tests whose hook always answers, so it only ends a
+    /// hang. The timeout includes starting python, which takes seconds on a
+    /// busy machine, and a hook that misses it is skipped without an error.
+    #[cfg(unix)]
+    const HANG_GUARD_SECS: u64 = 60;
+
     #[test]
     fn stage_kind_distinguishes_jaq_inline_and_path_exec_hooks() {
         assert_eq!(
@@ -294,17 +300,20 @@ while IFS= read -r line; do printf '%s
             abs_script.display().to_string(),
             "../parent-hook.py".to_string(),
         ];
-        let stages = build_stages(&hooks, &vars, 1).unwrap();
-        std::env::set_current_dir(cwd).unwrap();
+        let stages = build_stages(&hooks, &vars, HANG_GUARD_SECS).unwrap();
 
         assert_eq!(stages.len(), 3);
         assert!(stages.iter().all(|stage| matches!(stage, Stage::Exec(..))));
 
+        // A hook process starts at its first request, and a relative path is
+        // resolved then, so the working directory has to stay put until here.
         let pipeline = TransformPipeline::new(stages);
         let result = pipeline
             .apply(json!({"headers": {}, "host": "example.com", "method": "GET", "path": "/start"}))
             .await;
+        std::env::set_current_dir(cwd).unwrap();
         assert_eq!(result["headers"]["x-exec"], "ok");
+        assert_eq!(result["path"], "/start-exec-exec-exec");
     }
 
     #[cfg(unix)]
@@ -394,8 +403,9 @@ while IFS= read -r line; do printf '%s
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exec_stage_isolated_between_requests() {
-        let exec =
-            Arc::new(ExecHookProcess::spawn_inline(&python_exec_script("mutate"), 1).unwrap());
+        let exec = Arc::new(
+            ExecHookProcess::spawn_inline(&python_exec_script("mutate"), HANG_GUARD_SECS).unwrap(),
+        );
         let pipeline = TransformPipeline::new(vec![Stage::Exec(exec)]);
 
         let first = pipeline
@@ -413,8 +423,9 @@ while IFS= read -r line; do printf '%s
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mixed_jaq_and_exec_pipeline_applies_in_declared_order() {
         let vars = test_vars();
-        let exec =
-            Arc::new(ExecHookProcess::spawn_inline(&python_exec_script("mutate"), 1).unwrap());
+        let exec = Arc::new(
+            ExecHookProcess::spawn_inline(&python_exec_script("mutate"), HANG_GUARD_SECS).unwrap(),
+        );
         let pipeline = TransformPipeline::new(vec![
             jaq_stage(
                 r#".headers["x-order"] = "jaq-1" | .path = .path + "-jaq1""#,
@@ -463,16 +474,27 @@ while IFS= read -r line; do printf '%s
         let pipeline = TransformPipeline::new(vec![
             jaq_stage(r#".headers["x-ignore"] = "jaq""#, &vars),
             Stage::Exec(Arc::new(
-                ExecHookProcess::spawn_inline(&python_exec_script("startup-first"), 1).unwrap(),
+                ExecHookProcess::spawn_inline(
+                    &python_exec_script("startup-first"),
+                    HANG_GUARD_SECS,
+                )
+                .unwrap(),
             )),
             Stage::Exec(Arc::new(
-                ExecHookProcess::spawn_inline(&python_exec_script("startup-second"), 1).unwrap(),
+                ExecHookProcess::spawn_inline(
+                    &python_exec_script("startup-second"),
+                    HANG_GUARD_SECS,
+                )
+                .unwrap(),
             )),
             jaq_stage(r#".headers["x-ignore-2"] = "jaq""#, &vars),
         ]);
 
         let env = pipeline
-            .run_startup(json!({"proxy_port": 1234}), Duration::from_secs(1))
+            .run_startup(
+                json!({"proxy_port": 1234}),
+                Duration::from_secs(HANG_GUARD_SECS),
+            )
             .await;
 
         assert_eq!(env["STAGE"], "earlier");

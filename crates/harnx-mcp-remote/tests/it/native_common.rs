@@ -182,6 +182,7 @@ struct PerUserUpstream {
 /// synchronized without sleeps.
 pub struct HandshakeGate {
     armed: AtomicBool,
+    parked: tokio::sync::Notify,
     barrier: tokio::sync::Barrier,
 }
 
@@ -189,6 +190,7 @@ impl HandshakeGate {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             armed: AtomicBool::new(false),
+            parked: tokio::sync::Notify::new(),
             barrier: tokio::sync::Barrier::new(2),
         })
     }
@@ -200,8 +202,17 @@ impl HandshakeGate {
 
     async fn wait_if_armed(&self) {
         if self.armed.swap(false, Ordering::SeqCst) {
+            self.parked.notify_one();
             self.barrier.wait().await;
         }
+    }
+
+    /// Wait until the armed handshake is blocked at the gate. A test that
+    /// starts another connect earlier may send that one into the gate instead.
+    pub async fn wait_until_parked(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.parked.notified())
+            .await
+            .expect("no handshake reached the armed gate");
     }
 
     /// Let the armed handshake through.

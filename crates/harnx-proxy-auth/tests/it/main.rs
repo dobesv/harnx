@@ -11,6 +11,7 @@ mod gcp_auth_e2e;
 mod gcp_hook_script;
 mod github_app_hook_script;
 mod hook_pipeline_integration;
+mod hook_process;
 mod https_connect;
 mod integration;
 mod tool_server;

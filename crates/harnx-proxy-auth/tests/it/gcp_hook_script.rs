@@ -1,121 +1,12 @@
 #![cfg(unix)]
 
+use crate::hook_process::HookProcess;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct HookProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl HookProcess {
-    fn spawn(token_cmd: &str) -> Option<Self> {
-        let script_path = script_path();
-        let python = match find_python3() {
-            Some(python) => python,
-            None => {
-                eprintln!("skipping gcp hook script test: python3 not present");
-                return None;
-            }
-        };
-
-        let mut child = Command::new(python)
-            .arg(script_path)
-            .env("HARNX_GCP_TOKEN_CMD", token_cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn gcp auth hook script");
-
-        let stdin = child.stdin.take().expect("hook stdin");
-        let stdout = child.stdout.take().expect("hook stdout");
-        let mut process = Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        };
-
-        let ready = process.read_line_with_timeout(Duration::from_secs(2));
-        assert_eq!(ready.as_deref(), Some("READY"));
-        Some(process)
-    }
-
-    fn request(&mut self, request: Value) -> Value {
-        writeln!(
-            self.stdin,
-            "{}",
-            serde_json::to_string(&request).expect("serialize request")
-        )
-        .expect("write request");
-        self.stdin.flush().expect("flush request");
-
-        let line = self
-            .read_line_with_timeout(Duration::from_secs(2))
-            .expect("hook response line");
-        serde_json::from_str(&line).expect("parse hook response")
-    }
-
-    fn read_line_with_timeout(&mut self, timeout: Duration) -> Option<String> {
-        let reader = &mut self.stdout;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let mut line = String::new();
-                let result = reader.read_line(&mut line);
-                let _ = tx.send((result, line));
-            });
-
-            match rx.recv_timeout(timeout) {
-                Ok((Ok(0), _)) => None,
-                Ok((Ok(_), line)) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
-                Ok((Err(err), _)) => panic!("read hook output: {err}"),
-                Err(_) => panic!("timed out waiting for hook output"),
-            }
-        })
-    }
-}
-
-impl Drop for HookProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn script_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../example_config/gcp-auth-hook.py")
-        .canonicalize()
-        .expect("canonicalize gcp auth hook path")
-}
-
-fn find_python3() -> Option<&'static str> {
-    for candidate in ["python3", "/usr/bin/env"] {
-        let mut command = Command::new(candidate);
-        if candidate == "/usr/bin/env" {
-            command.arg("python3");
-        }
-        if command
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok()
-            .is_some_and(|status| status.success())
-        {
-            return Some(candidate);
-        }
-    }
-    None
-}
 
 fn unique_temp_dir(name: &str) -> PathBuf {
     let millis = SystemTime::now()
@@ -130,7 +21,10 @@ fn unique_temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn resident_gcp_hook_handles_metadata_and_auth_injection() {
-    let mut process = match HookProcess::spawn("printf 'test-token\n'") {
+    let mut process = match HookProcess::spawn(
+        "gcp-auth-hook.py",
+        &[("HARNX_GCP_TOKEN_CMD", "printf 'test-token\n'")],
+    ) {
         Some(process) => process,
         None => return,
     };
@@ -197,10 +91,11 @@ fn resident_gcp_hook_mints_once_and_reuses_cached_token() {
         shell_single_quote(&counter_path.display().to_string())
     );
 
-    let mut process = match HookProcess::spawn(&token_cmd) {
-        Some(process) => process,
-        None => return,
-    };
+    let mut process =
+        match HookProcess::spawn("gcp-auth-hook.py", &[("HARNX_GCP_TOKEN_CMD", &token_cmd)]) {
+            Some(process) => process,
+            None => return,
+        };
 
     for id in ["evt-11", "evt-12", "evt-13"] {
         let response = process.request(json!({
