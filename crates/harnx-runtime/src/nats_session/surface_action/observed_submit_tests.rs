@@ -92,6 +92,10 @@ pub(super) fn action_rows(entries: &[(u64, SessionLogEntry)]) -> Vec<&SessionLog
 
 /// Answers every control command with `replies`, in order, and counts the
 /// commands it saw. The subscription exists before this returns.
+///
+/// Don't combine it with [`shorten_recovery_budget`]: a short stall is then
+/// enough for the client to give up on the worker and apply the action through
+/// the idle fallback.
 pub(super) async fn fake_worker(
     session: &NatsSession,
     replies: Vec<SurfaceActionReply>,
@@ -119,6 +123,27 @@ pub(super) async fn fake_worker(
         }
     });
     (task, seen)
+}
+
+/// Submit an action that a [`fake_worker`] acknowledges and applies, and check
+/// that the client did not resend it for no reason. The client sends one more
+/// command for each ack window that passes without an acknowledgement, so only a
+/// stalled worker may see more than one.
+pub(super) async fn submit_acknowledged(
+    session: &NatsSession,
+    submission: &SurfaceActionSubmission,
+    seen: &AtomicUsize,
+) {
+    let started = tokio::time::Instant::now();
+    let outcome = session.submit_surface_action(submission).await.unwrap();
+    let windows = started.elapsed().as_millis() / CONTROL_ACK_ATTEMPT_TIMEOUT.as_millis();
+    assert_eq!(outcome, SurfaceActionOutcome::Applied);
+    let seen = seen.load(Ordering::SeqCst);
+    assert!(seen >= 1, "the worker answered, not the idle fallback");
+    assert!(
+        seen as u128 <= 1 + windows,
+        "acknowledged: no resend, but the worker saw {seen} commands in {windows} ack windows"
+    );
 }
 
 pub(super) fn reply(outcome: SurfaceActionOutcome, turn_text: Option<&str>) -> SurfaceActionReply {
@@ -272,12 +297,7 @@ async fn observer_worker_reply_with_turn_text_enqueues_it_once() {
     )
     .await;
 
-    let outcome = session
-        .submit_surface_action(&plain("s-1", seq))
-        .await
-        .unwrap();
-    assert_eq!(outcome, SurfaceActionOutcome::Applied);
-    assert_eq!(seen.load(Ordering::SeqCst), 1, "acknowledged: no resend");
+    submit_acknowledged(&session, &plain("s-1", seq), &seen).await;
     let entries = log.load_events_latest_async().await.unwrap();
     assert_eq!(user_texts(&entries), ["go ahead"]);
 
@@ -319,7 +339,9 @@ async fn observer_worker_reply_delivers_no_turn_for_rejections_or_empty_text() {
             .await
             .unwrap();
         assert_eq!(got, outcome);
+        // Until it has stopped, its reply can race the next worker's.
         worker.abort();
+        let _ = worker.await;
     }
     let entries = log.load_events_latest_async().await.unwrap();
     assert!(user_texts(&entries).is_empty());

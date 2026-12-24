@@ -5216,6 +5216,7 @@ dependencies = [
  "harnx-http-auth",
  "harnx-jaq-patch",
  "harnx-nats-common",
+ "harnx-structure",
  "harnx-test-bins",
  "harnx-toolset",
  "harnx-toolset-server",

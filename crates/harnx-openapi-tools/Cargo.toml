@@ -37,6 +37,7 @@ uuid.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 harnx-attachment-tools = { path = "../harnx-attachment-tools" }
+harnx-structure = { path = "../harnx-structure" }
 harnx-test-bins = { path = "../harnx-test-bins" }
 libc.workspace = true
 rcgen.workspace = true

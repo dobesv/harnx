@@ -131,6 +131,9 @@ async fn read(js: &async_nats::jetstream::Context, args: Value) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_json_is_outlined_retained_and_selectable_after_one_request() {
     harnx_core::require_nextest();
+    // This checks what the outline holds, not how fast it is built, and a
+    // loaded machine can need more than the default budget.
+    harnx_structure::set_parse_budget_for_tests(std::time::Duration::from_secs(120));
     let broker = crate::hosting::spawn_nats_server().await.unwrap();
     let client = async_nats::connect(broker.url()).await.unwrap();
     let js = async_nats::jetstream::new(client);

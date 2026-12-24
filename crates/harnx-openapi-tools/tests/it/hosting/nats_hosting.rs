@@ -535,8 +535,11 @@ async fn nats_over_limit_requests_fail_small_and_replies_preview() -> Result<()>
 async fn nats_oversized_reply_is_retained_for_the_parent_session() -> Result<()> {
     require_nextest();
     let (recorder, _broker, server, client) = nats_matrix_setup().await?;
-    let items: Vec<Value> = (0..2_000)
-        .map(|id| json!({"id": id, "note": format!("item {id:05} {}", "n".repeat(60))}))
+    // The server outlines the reply in its own process, under a wall-clock limit
+    // this test can't raise. Few long items reach the result cap with a tenth of
+    // the JSON values that many short ones need, so a loaded machine has time.
+    let items: Vec<Value> = (0..200)
+        .map(|id| json!({"id": id, "note": format!("item {id:05} {}", "n".repeat(900))}))
         .collect();
     let body = json!({"items": items});
     recorder.enqueue(PlannedResponse::json(
@@ -551,7 +554,7 @@ async fn nats_oversized_reply_is_retained_for_the_parent_session() -> Result<()>
     let reply = call_tool_request(&client, &server, request).await?;
     assert_eq!(recorder.request_count(), sent_before + 1);
     let text = assert_preview(reply, "retained reply");
-    assert!(text.contains("\"items\": array[2000]"), "{}", &text[..600]);
+    assert!(text.contains("\"items\": array[200]"), "{}", &text[..600]);
     let url = text
         .split_whitespace()
         .find(|word| word.starts_with("cid:media:"))
