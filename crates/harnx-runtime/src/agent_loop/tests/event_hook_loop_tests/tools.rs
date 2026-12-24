@@ -6,12 +6,18 @@ use std::{
     time::Duration,
 };
 
+/// Time limit for each hook. It includes starting the script interpreter, so it
+/// is long enough that only a clock moved on purpose reaches it.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct MetadataLog {
     log: PromptLog,
     calls: AtomicUsize,
     cancelled: AtomicUsize,
     hang_first: bool,
+    /// Signalled once the first read is hanging.
+    hanging: tokio::sync::Notify,
 }
 
 struct Pending<'a>(&'a AtomicUsize);
@@ -39,6 +45,7 @@ impl SessionAppendSink for MetadataLog {
             let index = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.hang_first && index == 0 {
                 let _pending = Pending(&self.cancelled);
+                self.hanging.notify_one();
                 std::future::pending::<()>().await;
             }
             Ok(None)
@@ -54,7 +61,7 @@ fn metadata_hook(name: &str, python: &str) -> EventHookEntry {
         },
         tools: vec![crate::session_meta_tool::READ_TOOL_NAME.into()],
         fetch: vec![],
-        timeout: Duration::from_secs(1),
+        timeout: HOOK_TIMEOUT,
         on_error: EventHookOnError::Allow,
     })
 }
@@ -93,16 +100,24 @@ async fn event_hook_tool_timeout_allows_next_hook_and_model_turn() {
         no_op_tool_round(),
     );
     let input = crate::config::input::from_str(&ctx.config, "continue after hook timeout", None);
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
-        harnx_core::sink::with_agent_event_sink(
-            Arc::new(CollectingSink::default()),
-            run_agent_loop(&ctx, input),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let turn = harnx_core::sink::with_agent_event_sink(
+        Arc::new(CollectingSink::default()),
+        run_agent_loop(&ctx, input),
+    );
+    tokio::pin!(turn);
+    tokio::select! {
+        _ = &mut turn => panic!("the turn ended before the first hook's tool call hung"),
+        () = log.hanging.notified() => {}
+    }
+    // Only now let the first hook run out of time. The second hook starts after
+    // the jump, so it has its whole limit left.
+    tokio::time::pause();
+    tokio::time::advance(HOOK_TIMEOUT).await;
+    tokio::time::resume();
+    let result = tokio::time::timeout(HOOK_TIMEOUT * 2, turn)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(result, LoopResult::Completed));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(log.calls.load(Ordering::SeqCst), 2);
