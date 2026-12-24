@@ -207,17 +207,26 @@ async fn check_interaction(
             action: action.into(),
             ..response.clone()
         };
-        let actual = NatsSession::observed_interaction_outcome(&plan, "interaction", 3, &response)
+        for log_tail in [0, plan.cut().upper_sequence()] {
+            let actual = NatsSession::observed_interaction_outcome(
+                &plan,
+                "interaction",
+                3,
+                &response,
+                log_tail,
+            )
             .await
             .unwrap()
             .1;
-        let expected = crate::nats_session::interaction_decision::evaluate_interaction_outcome(
-            &effective,
-            "interaction",
-            3,
-            &response,
-        );
-        assert_eq!(actual, expected);
+            let expected = crate::nats_session::interaction_decision::evaluate_interaction_outcome(
+                &effective,
+                "interaction",
+                3,
+                &response,
+                log_tail,
+            );
+            assert_eq!(actual, expected);
+        }
     }
 }
 

@@ -7,11 +7,51 @@ use crate::interactions::pending::{
     entries_for_round, existing_response, find_request_by_id, round_is_terminal,
 };
 use crate::interactions::InteractionDecisionOutcome;
+use crate::nats_session_log::NatsSessionLog;
 use crate::nats_worker::{control_subject, ControlCommand};
 use anyhow::Result;
 use harnx_core::interaction::InteractionResponse;
 use harnx_core::session::SessionLogEntry;
 use harnx_core::session_reconstruct::apply_log_mutations_nats;
+
+mod replies;
+use replies::DecisionReplies;
+
+/// The decision being submitted, and the log's newest entry before its first
+/// send.
+struct Submission<'a> {
+    interaction_id: &'a str,
+    request_seq: u64,
+    response: &'a InteractionResponse,
+    log_tail: u64,
+}
+
+/// The outcome of an answer found recorded as entry `recorded_seq` and equal
+/// to the submitted one. An entry that was in the log before the first send
+/// is someone else's; a later one was recorded by one of this call's sends.
+///
+/// Another caller's identical answer recorded during this call reads as this
+/// call's own. That takes two identical answers at once and a reply that is
+/// late or lost: the worker's reply to the first send tells them apart.
+pub(super) fn matching_answer(recorded_seq: u64, log_tail: u64) -> InteractionDecisionOutcome {
+    if recorded_seq > log_tail {
+        InteractionDecisionOutcome::Applied
+    } else {
+        InteractionDecisionOutcome::AlreadyApplied
+    }
+}
+
+/// The outcome of a resend the worker answered "already applied", from what
+/// the log says about the recorded answer. The worker's word stands unless the
+/// log shows that an earlier send of this call recorded it.
+fn resend_outcome(
+    recorded: Result<(bool, Option<InteractionDecisionOutcome>)>,
+) -> InteractionDecisionOutcome {
+    match recorded {
+        Ok((_, Some(InteractionDecisionOutcome::Applied))) => InteractionDecisionOutcome::Applied,
+        _ => InteractionDecisionOutcome::AlreadyApplied,
+    }
+}
 
 impl NatsSession {
     /// Submit an exact interaction decision over the control subject and await confirmation.
@@ -46,22 +86,28 @@ impl NatsSession {
         } else {
             None
         };
+        let submission = Submission {
+            interaction_id,
+            request_seq,
+            response,
+            log_tail: self.tail_before_decision(observer.as_ref()).await,
+        };
+        let mut replies = DecisionReplies::subscribe(&self.client).await?;
         loop {
             // A fast resumed call can finish before the client reads its receipt.
             // Return the lease holder's decision, not a later terminal projection.
-            if let Ok(Ok(reply)) = tokio::time::timeout(
-                CONTROL_ACK_ATTEMPT_TIMEOUT,
-                self.client.request(subject.clone(), payload.clone()),
-            )
-            .await
-            {
-                if let Ok(outcome) = serde_json::from_slice(&reply.payload) {
-                    return Ok(outcome);
+            if let Some(reply) = replies.send(subject.clone(), payload.clone()).await {
+                if !reply.may_name_own_answer() {
+                    return Ok(reply.outcome);
                 }
+                let recorded = self
+                    .recover_interaction_outcome(&mut observer, &submission)
+                    .await;
+                return Ok(resend_outcome(recorded));
             }
 
             let (found, outcome) = self
-                .recover_interaction_outcome(&mut observer, interaction_id, request_seq, response)
+                .recover_interaction_outcome(&mut observer, &submission)
                 .await?;
             if let Some(outcome) = outcome {
                 return Ok(outcome);
@@ -78,23 +124,58 @@ impl NatsSession {
             tokio::time::sleep(CONTROL_ACK_RETRY_DELAY).await;
         }
     }
+
+    /// The newest entry before the first send. If it can't be read, every
+    /// matching answer counts as this call's own rather than refusing to
+    /// submit the decision.
+    async fn tail_before_decision(
+        &self,
+        observer: Option<&crate::observer_replay::ReplayPlan>,
+    ) -> u64 {
+        if let Some(plan) = observer {
+            return plan.cut().upper_sequence();
+        }
+        let log = NatsSessionLog::new(self.jetstream.clone(), self.storage_key.clone());
+        log.tail_number_async().await.unwrap_or_else(|error| {
+            log::debug!("cannot read the log tail before an interaction decision: {error:#}");
+            0
+        })
+    }
+
     // qual:allow(iosp) — Reader mode selects targeted observer recovery or the standalone materialized compatibility oracle.
     async fn recover_interaction_outcome(
         &self,
         observer: &mut Option<crate::observer_replay::ReplayPlan>,
-        interaction_id: &str,
-        request_seq: u64,
-        response: &InteractionResponse,
+        submission: &Submission<'_>,
     ) -> Result<(bool, Option<InteractionDecisionOutcome>)> {
+        let &Submission {
+            interaction_id,
+            request_seq,
+            response,
+            log_tail,
+        } = submission;
         let result = if let Some(plan) = observer {
             self.advance_observer_plan(plan).await?;
-            Self::observed_interaction_outcome(plan, interaction_id, request_seq, response).await?
+            Self::observed_interaction_outcome(
+                plan,
+                interaction_id,
+                request_seq,
+                response,
+                log_tail,
+            )
+            .await?
         } else {
             let entries = self.load_durable_entries().await?;
             let effective = apply_log_mutations_nats(&entries)?;
             (
                 find_request_by_id(&effective, interaction_id).is_some(),
-                evaluate_interaction_outcome(&effective, interaction_id, request_seq, response),
+                evaluate_interaction_outcome(
+                    &effective,
+                    interaction_id,
+                    request_seq,
+                    response,
+                    log_tail,
+                ),
             )
         };
         Ok(result)
@@ -106,6 +187,7 @@ pub(super) fn evaluate_interaction_outcome(
     interaction_id: &str,
     request_seq: u64,
     response: &InteractionResponse,
+    log_tail: u64,
 ) -> Option<InteractionDecisionOutcome> {
     let effective = apply_log_mutations_nats(entries).ok()?;
     let requested = find_request_by_id(&effective, interaction_id)?;
@@ -117,15 +199,20 @@ pub(super) fn evaluate_interaction_outcome(
         return Some(InteractionDecisionOutcome::AfterComplete);
     }
     let round_entries = entries_for_round(&effective, round_seq);
-    if let Some(existing) = existing_response(round_entries, interaction_id, request_seq) {
+    if let Some((recorded_seq, existing)) =
+        existing_response(round_entries, interaction_id, request_seq)
+    {
         return Some(if existing == *response {
-            InteractionDecisionOutcome::Applied
+            matching_answer(recorded_seq, log_tail)
         } else {
             InteractionDecisionOutcome::Conflicting
         });
     }
     None
 }
+
+#[cfg(test)]
+mod reply_tests;
 
 #[cfg(test)]
 mod tests {
@@ -166,12 +253,15 @@ mod tests {
         };
 
         // Unknown interaction -> None (keep polling)
-        assert_eq!(evaluate_interaction_outcome(&[], "int-1", 2, &resp), None);
+        assert_eq!(
+            evaluate_interaction_outcome(&[], "int-1", 2, &resp, 2),
+            None
+        );
 
         // Wrong sequence -> WrongSequence immediately
         let entries = vec![test_req(2, 1, "int-1")];
         assert_eq!(
-            evaluate_interaction_outcome(&entries, "int-1", 999, &resp),
+            evaluate_interaction_outcome(&entries, "int-1", 999, &resp, 2),
             Some(InteractionDecisionOutcome::WrongSequence)
         );
 
@@ -198,7 +288,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            evaluate_interaction_outcome(&term_entries, "int-1", 2, &resp),
+            evaluate_interaction_outcome(&term_entries, "int-1", 2, &resp, 2),
             Some(InteractionDecisionOutcome::AfterComplete)
         );
 
@@ -217,7 +307,7 @@ mod tests {
             test_req(2, 1, "int-1"),
         ];
         assert_eq!(
-            evaluate_interaction_outcome(&open_entries, "int-1", 2, &resp),
+            evaluate_interaction_outcome(&open_entries, "int-1", 2, &resp, 2),
             None
         );
 
@@ -237,8 +327,14 @@ mod tests {
             ),
         ];
         assert_eq!(
-            evaluate_interaction_outcome(&applied_entries, "int-1", 2, &resp),
+            evaluate_interaction_outcome(&applied_entries, "int-1", 2, &resp, 2),
             Some(InteractionDecisionOutcome::Applied)
+        );
+
+        // Recorded before the first send -> someone else's
+        assert_eq!(
+            evaluate_interaction_outcome(&applied_entries, "int-1", 2, &resp, 3),
+            Some(InteractionDecisionOutcome::AlreadyApplied)
         );
 
         // Conflicting response -> Conflicting
@@ -248,7 +344,7 @@ mod tests {
             note: None,
         };
         assert_eq!(
-            evaluate_interaction_outcome(&applied_entries, "int-1", 2, &diff_resp),
+            evaluate_interaction_outcome(&applied_entries, "int-1", 2, &diff_resp, 2),
             Some(InteractionDecisionOutcome::Conflicting)
         );
     }

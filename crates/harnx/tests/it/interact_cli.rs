@@ -18,7 +18,14 @@ use harnx_runtime::{
 };
 use harnx_test_bins::NatsServerHandle;
 use serde_json::{json, Value};
-use std::{process::Output, sync::Arc, time::Duration};
+use std::{
+    process::Output,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use crate::cli_runner::run_harnx;
 
@@ -113,6 +120,9 @@ struct Fixture {
     log: NatsSessionLog,
     lease: Arc<NatsSessionLease>,
     force_outcomes: tokio::sync::mpsc::UnboundedSender<InteractionDecisionOutcome>,
+    /// Leaves the next command unanswered until its sender has given up on
+    /// the reply and sent it again, like a worker on an overloaded machine.
+    answer_after_resend: Arc<AtomicBool>,
     // Holds the spawned nats-server open for the fixture's lifetime; dropping
     // the handle kills the server and every connection to it.
     _server: NatsServerHandle,
@@ -126,13 +136,21 @@ impl Fixture {
             return Ok(None);
         };
         let (log, lease, backend, storage_key) = create_fixture_session(&client).await?;
-        let force_outcomes =
-            install_control_responder(client, storage_key, backend, lease.clone()).await?;
+        let answer_after_resend = Arc::new(AtomicBool::new(false));
+        let force_outcomes = install_control_responder(
+            client,
+            storage_key,
+            backend,
+            lease.clone(),
+            answer_after_resend.clone(),
+        )
+        .await?;
         Ok(Some(Self {
             root,
             log,
             lease,
             force_outcomes,
+            answer_after_resend,
             _server: server,
         }))
     }
@@ -270,28 +288,37 @@ async fn install_control_responder(
     storage_key: String,
     backend: NatsSessionLogBackend,
     lease: Arc<NatsSessionLease>,
+    answer_after_resend: Arc<AtomicBool>,
 ) -> Result<tokio::sync::mpsc::UnboundedSender<InteractionDecisionOutcome>> {
     let commands = client.subscribe(control_subject(&storage_key)).await?;
     client.flush().await?;
     let (force_outcomes, forced) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(control_responder(client, backend, lease, commands, forced));
+    tokio::spawn(async move {
+        let context = ControlReplyContext {
+            client: &client,
+            backend: &backend,
+            lease: &lease,
+        };
+        control_responder(context, commands, forced, &answer_after_resend).await;
+    });
     Ok(force_outcomes)
 }
 
 async fn control_responder(
-    client: async_nats::Client,
-    backend: NatsSessionLogBackend,
-    lease: Arc<NatsSessionLease>,
+    context: ControlReplyContext<'_>,
     mut commands: async_nats::Subscriber,
     mut forced: tokio::sync::mpsc::UnboundedReceiver<InteractionDecisionOutcome>,
+    answer_after_resend: &AtomicBool,
 ) {
-    let context = ControlReplyContext {
-        client: &client,
-        backend: &backend,
-        lease: &lease,
-    };
     while let Some(message) = commands.next().await {
-        handle_control_message(context, &mut forced, message).await;
+        let resend = if answer_after_resend.swap(false, Ordering::SeqCst) {
+            commands.next().await
+        } else {
+            None
+        };
+        for message in std::iter::once(message).chain(resend) {
+            handle_control_message(context, &mut forced, message).await;
+        }
     }
 }
 
@@ -758,6 +785,34 @@ async fn interact_answer_accepts_data_and_is_idempotent() -> Result<()> {
     );
     let responses = count_responses(&f, "int-form").await?;
     assert_eq!(responses, 1, "identical retry must not append");
+    Ok(())
+}
+
+/// The worker answers the first send only after the CLI has sent the command
+/// again. The answer is still this command's own, not a duplicate of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interact_answer_is_accepted_when_the_worker_is_slow_to_reply() -> Result<()> {
+    let Some(f) = form_fixture().await? else {
+        return Ok(());
+    };
+    f.answer_after_resend.store(true, Ordering::SeqCst);
+    let first = answer(&f, "int-form", "deploy", &["choice=Staging"], None)?;
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    assert!(
+        stdout(&first).contains("Accepted"),
+        "stdout: {}",
+        stdout(&first)
+    );
+
+    f.answer_after_resend.store(true, Ordering::SeqCst);
+    let second = answer(&f, "int-form", "deploy", &["choice=Staging"], None)?;
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    assert!(
+        stdout(&second).contains("Already applied"),
+        "stdout: {}",
+        stdout(&second)
+    );
+    assert_eq!(count_responses(&f, "int-form").await?, 1);
     Ok(())
 }
 

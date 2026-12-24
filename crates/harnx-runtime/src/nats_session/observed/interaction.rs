@@ -1,6 +1,6 @@
 //! Exact interaction recovery reads only the matching response payload.
 
-use crate::nats_session::NatsSession;
+use crate::nats_session::{interaction_decision::matching_answer, NatsSession};
 use crate::observer_replay::{EntryKind, ReplayPlan};
 use crate::{
     interactions::{pending::selection, InteractionDecisionOutcome},
@@ -16,6 +16,7 @@ impl NatsSession {
         interaction_id: &str,
         request_seq: u64,
         response: &InteractionResponse,
+        log_tail: u64,
     ) -> Result<(bool, Option<InteractionDecisionOutcome>)> {
         let found = plan.effective().iter().any(|row| {
             matches!(&row.kind,
@@ -62,7 +63,7 @@ impl NatsSession {
                     return Ok((
                         found,
                         Some(if existing == *response {
-                            InteractionDecisionOutcome::Applied
+                            matching_answer(row.source.sequence(), log_tail)
                         } else {
                             InteractionDecisionOutcome::Conflicting
                         }),

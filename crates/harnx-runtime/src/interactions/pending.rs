@@ -162,18 +162,19 @@ pub(crate) fn round_is_terminal(entries: &[(u64, SessionLogEntry)], round_seq: u
     })
 }
 
+/// The answer recorded for this request, with its entry number.
 pub(crate) fn existing_response(
     round_entries: &[(u64, SessionLogEntry)],
     interaction_id: &str,
     request_seq: u64,
-) -> Option<harnx_core::interaction::InteractionResponse> {
-    round_entries.iter().find_map(|(_, entry)| match entry {
+) -> Option<(u64, harnx_core::interaction::InteractionResponse)> {
+    round_entries.iter().find_map(|(seq, entry)| match entry {
         SessionLogEntry::InteractionResponse {
             interaction_id: id,
             request_seq: req_seq,
             response,
             ..
-        } if id == interaction_id && *req_seq == request_seq => Some(response.clone()),
+        } if id == interaction_id && *req_seq == request_seq => Some((*seq, response.clone())),
         _ => None,
     })
 }

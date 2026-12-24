@@ -152,9 +152,10 @@ async fn interaction_recovery_reads_only_matching_generation_and_keeps_double_pa
                 "interaction",
                 seq,
                 &response,
+                0,
             );
             assert_eq!(
-                NatsSession::observed_interaction_outcome(&plan, "interaction", seq, &response)
+                NatsSession::observed_interaction_outcome(&plan, "interaction", seq, &response, 0)
                     .await
                     .unwrap()
                     .1,
