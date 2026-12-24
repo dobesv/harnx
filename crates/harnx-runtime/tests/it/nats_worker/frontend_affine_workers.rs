@@ -199,7 +199,7 @@ impl TargetedFixture {
             ),
         )
         .await?;
-        wait_for_targeted_delivery(&self.jetstream, WORKER_B, 1).await?;
+        wait_for_targeted_delivery(&self.jetstream, WORKER_B, 1, CI_SAFE_TIMEOUT).await?;
         let before = self.counter_b.load(Ordering::SeqCst);
         // While the foreign holder keeps the session, the activation parks on
         // the worker instead of cycling through the broker, and its turn
@@ -409,15 +409,16 @@ async fn wait_for_consumer_idle(
 }
 
 /// Wait until the targeted worker's consumer has dispatched `minimum`
-/// deliveries.
+/// deliveries. The count only grows, so a late poll cannot miss one.
 async fn wait_for_targeted_delivery(
     jetstream: &async_nats::jetstream::Context,
     worker_id: &str,
     minimum: u64,
+    timeout: Duration,
 ) -> Result<()> {
     let stream = jetstream.get_stream("LOCAL_WORK_NOTIFY_V2").await?;
     let consumer = targeted_consumer(&stream, worker_id).await?;
-    tokio::time::timeout(CI_SAFE_TIMEOUT, async {
+    tokio::time::timeout(timeout, async {
         loop {
             if consumer.get_info().await?.delivered.consumer_sequence >= minimum {
                 return Ok::<_, anyhow::Error>(());
@@ -471,6 +472,11 @@ async fn targeted_local_transport_rejects_an_incompatible_existing_stream() -> R
     );
     Ok(())
 }
+
+/// Bound on waiting for the settled redeliveries. Their NAK delays add up to
+/// about 3s; the bound stays under the 30s activation ack wait, so a delivery
+/// that was dropped instead of NAKed cannot pass by expiring.
+const SETTLED_REDELIVERY_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// A targeted worker with fault seams and a busy-waiter probe wired in, so
 /// the two targeted error-path regressions below can inject failures
@@ -565,10 +571,19 @@ impl TargetedFaultFixture {
         Ok(())
     }
 
-    async fn redeliveries(&self) -> Result<usize> {
-        let stream = self.jetstream.get_stream("LOCAL_WORK_NOTIFY_V2").await?;
-        let consumer = targeted_consumer(&stream, "targeted-fault-worker").await?;
-        Ok(consumer.get_info().await?.num_redelivered as usize)
+    /// Wait until the one published activation has come back through the broker
+    /// five times. The worker NAKs it with a delay that doubles from 100ms,
+    /// so the sixth delivery is over 3s after the first: long enough for a claim
+    /// that wrongly continued past its NAK to have parked or launched by then.
+    async fn wait_for_settled_redeliveries(&self) -> Result<()> {
+        wait_for_targeted_delivery(
+            &self.jetstream,
+            "targeted-fault-worker",
+            6,
+            SETTLED_REDELIVERY_TIMEOUT,
+        )
+        .await
+        .context("the settled delivery must come back through the broker")
     }
 }
 
@@ -590,17 +605,14 @@ async fn targeted_lease_holder_read_error_settles_without_parking_or_launching()
         .seed_prompt(session_id, "run after read error")
         .await?;
     fixture.publish(session_id, prompt).await?;
-    let before_redeliveries = fixture.redeliveries().await?;
-    // The NAK is delayed (100ms doubling to 2s); give it at least two cycles
-    // so a claim that wrongly continued would have launched by now.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    fixture.wait_for_settled_redeliveries().await?;
     assert_eq!(
         fixture.calls.load(Ordering::SeqCst),
         0,
         "a settled delivery must not launch a turn"
     );
     assert_eq!(
-        fixture.probe.parked.load(Ordering::SeqCst),
+        fixture.probe.parked_total.load(Ordering::SeqCst),
         0,
         "a settled delivery must not park a busy waiter"
     );
@@ -608,10 +620,6 @@ async fn targeted_lease_holder_read_error_settles_without_parking_or_launching()
         fixture.probe.slots.load(Ordering::SeqCst),
         0,
         "a settled delivery must not leave a waiter slot"
-    );
-    assert!(
-        fixture.redeliveries().await? > before_redeliveries,
-        "the settled delivery must come back through the broker"
     );
     // Recovering the fault lets the next redelivery claim cleanly: exactly
     // one turn ever runs for this session.
@@ -652,18 +660,15 @@ async fn targeted_malformed_lease_record_settles_without_parking_or_launching() 
     bucket
         .create(&key, b"not a lease record".to_vec().into())
         .await?;
-    // Capture before publishing: num_redelivered counts messages already in
-    // redelivery state, so the delivered activation can affect a later baseline.
-    let before_redeliveries = fixture.redeliveries().await?;
     fixture.publish(session_id, prompt).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    fixture.wait_for_settled_redeliveries().await?;
     assert_eq!(
         fixture.calls.load(Ordering::SeqCst),
         0,
         "a settled delivery must not launch a turn"
     );
     assert_eq!(
-        fixture.probe.parked.load(Ordering::SeqCst),
+        fixture.probe.parked_total.load(Ordering::SeqCst),
         0,
         "a malformed lease must not park a busy waiter"
     );
@@ -671,10 +676,6 @@ async fn targeted_malformed_lease_record_settles_without_parking_or_launching() 
         fixture.probe.slots.load(Ordering::SeqCst),
         0,
         "a malformed lease must not leave a waiter slot"
-    );
-    assert!(
-        fixture.redeliveries().await? > before_redeliveries,
-        "the settled delivery must come back through the broker"
     );
     // Once the corrupt record is purged, the next redelivery claims
     // cleanly: exactly one turn ever runs for this session.
@@ -685,7 +686,7 @@ async fn targeted_malformed_lease_record_settles_without_parking_or_launching() 
     .await?;
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        fixture.probe.parked.load(Ordering::SeqCst),
+        fixture.probe.parked_total.load(Ordering::SeqCst),
         0,
         "the recovery claim must not park either"
     );
@@ -712,15 +713,14 @@ async fn targeted_lease_acquire_error_settles_without_parking_or_launching() -> 
         .seed_prompt(session_id, "run after acquire error")
         .await?;
     fixture.publish(session_id, prompt).await?;
-    let before_redeliveries = fixture.redeliveries().await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    fixture.wait_for_settled_redeliveries().await?;
     assert_eq!(
         fixture.calls.load(Ordering::SeqCst),
         0,
         "a settled delivery must not launch a turn"
     );
     assert_eq!(
-        fixture.probe.parked.load(Ordering::SeqCst),
+        fixture.probe.parked_total.load(Ordering::SeqCst),
         0,
         "a NAKed delivery must not park a busy waiter"
     );
@@ -728,10 +728,6 @@ async fn targeted_lease_acquire_error_settles_without_parking_or_launching() -> 
         fixture.probe.slots.load(Ordering::SeqCst),
         0,
         "a NAKed delivery must not leave a waiter slot"
-    );
-    assert!(
-        fixture.redeliveries().await? > before_redeliveries,
-        "the settled delivery must come back through the broker"
     );
     fixture
         .faults

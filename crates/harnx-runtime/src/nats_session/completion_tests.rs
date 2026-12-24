@@ -20,11 +20,10 @@ async fn test_server() -> Option<(Server, async_nats::Client)> {
         child,
         _directory: directory,
     };
-    let client = async_nats::ConnectOptions::new()
-        .request_timeout(Some(Duration::from_millis(250)))
-        .connect(url)
-        .await
-        .unwrap();
+    // Keep the client's default request timeout: every stream create and read
+    // here waits on the broker, which a loaded machine can stall for a while.
+    // Tests that want a request to time out set that on their own context.
+    let client = async_nats::connect(url).await.unwrap();
     Some((server, client))
 }
 
