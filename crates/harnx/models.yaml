@@ -168,88 +168,6 @@
       input_price: 0.15
       output_price: 0.6
       supports_tool_use: true
-    - name: gpt-4o-mini-search-preview
-      max_input_tokens: 128000
-      max_output_tokens: 16384
-      input_price: 0.15
-      output_price: 0.6
-      cache_read_price: 0.075
-      supports_vision: true
-      supports_tool_use: true
-    - name: gpt-4o-search-preview
-      max_input_tokens: 128000
-      max_output_tokens: 16384
-      input_price: 2.5
-      output_price: 10
-      cache_read_price: 1.25
-      supports_vision: true
-      supports_tool_use: true
-    - name: gpt-5
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 1.25
-      output_price: 10
-      cache_read_price: 0.125
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-2025-08-07
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 1.25
-      output_price: 10
-      cache_read_price: 0.125
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-mini
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.25
-      output_price: 2
-      cache_read_price: 0.025
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-mini-2025-08-07
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.25
-      output_price: 2
-      cache_read_price: 0.025
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-nano
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.05
-      output_price: 0.4
-      cache_read_price: 0.005
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-nano-2025-08-07
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.05
-      output_price: 0.4
-      cache_read_price: 0.005
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
     - name: gpt-5-search-api
       max_input_tokens: 272000
       max_output_tokens: 128000
@@ -763,6 +681,30 @@
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.reasoning = {"effort":"max","summary":"auto"}
       endpoint: responses
+    - name: gpt-6.3-astra
+      max_input_tokens: 922000
+      max_output_tokens: 128000
+      input_price: 8
+      output_price: 40
+      cache_read_price: 0.4
+      cache_write_price: 10
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.reasoning = {"summary":"auto"}
+      endpoint: responses
+    - name: gpt-6.3-astra-law
+      max_input_tokens: 922000
+      max_output_tokens: 128000
+      input_price: 8
+      output_price: 40
+      cache_read_price: 0.4
+      cache_write_price: 10
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.reasoning = {"summary":"auto"}
+      endpoint: responses
     - name: gpt-audio
       max_input_tokens: 128000
       max_output_tokens: 16384
@@ -810,28 +752,6 @@
       input_price: 5
       output_price: 25
       cache_read_price: 0.5
-    - name: o3
-      max_input_tokens: 200000
-      max_output_tokens: 100000
-      input_price: 2
-      output_price: 8
-      cache_read_price: 0.5
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: o3-2025-04-16
-      max_input_tokens: 200000
-      max_output_tokens: 100000
-      input_price: 2
-      output_price: 8
-      cache_read_price: 0.5
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
     - name: text-embedding-3-large
       max_input_tokens: 8191
       input_price: 0.13
@@ -1129,6 +1049,13 @@
       output_price: 0
       supports_vision: true
       supports_tool_use: true
+    - name: lyria-4
+      max_input_tokens: 1048576
+      max_output_tokens: 65536
+      input_price: 0
+      output_price: 0
+      supports_vision: false
+      supports_tool_use: false
 
 # Links:
 #  - https://docs.anthropic.com/en/docs/about-claude/models/all-models
@@ -2149,6 +2076,57 @@
       supports_tool_use: true
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized"} | .body.output_config = {"effort":"xhigh"}
+    - name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6:max
+      real_name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"max"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6:thinking
+      real_name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6:xhigh
+      real_name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"xhigh"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
 
 # Links:
 #  - https://docs.mistral.ai/getting-started/models/models_overview/
@@ -2192,8 +2170,17 @@
       cache_read_price: 0.007
       supports_vision: true
       supports_tool_use: true
+    - name: deepseek-v4-1-flash-1214
+      max_input_tokens: 1048576
+      max_output_tokens: 131072
+      input_price: 0.3
+      output_price: 1.2
+      cache_read_price: 0.007
+      supports_vision: true
+      supports_tool_use: true
     - name: glm-5-latest
       max_input_tokens: 1048576
+      max_output_tokens: 131072
       input_price: 1.4
       output_price: 4.4
       cache_read_price: 0.14
@@ -2275,6 +2262,38 @@
       input_price: 0.15
       output_price: 0.15
       cache_read_price: 0.015
+      supports_vision: true
+      supports_tool_use: true
+    - name: mistral-5-0-flash
+      max_input_tokens: 1048576
+      max_output_tokens: 256000
+      input_price: 0.21
+      output_price: 0.6
+      cache_read_price: 0.025
+      supports_vision: true
+      supports_tool_use: true
+    - name: mistral-5-0-nano
+      max_input_tokens: 1048576
+      max_output_tokens: 256000
+      input_price: 0.105
+      output_price: 0.3
+      cache_read_price: 0.0125
+      supports_vision: true
+      supports_tool_use: true
+    - name: mistral-5-flash
+      max_input_tokens: 1048576
+      max_output_tokens: 256000
+      input_price: 0.21
+      output_price: 0.6
+      cache_read_price: 0.025
+      supports_vision: true
+      supports_tool_use: true
+    - name: mistral-5-nano
+      max_input_tokens: 1048576
+      max_output_tokens: 256000
+      input_price: 0.105
+      output_price: 0.3
+      cache_read_price: 0.0125
       supports_vision: true
       supports_tool_use: true
     - name: mistral-code-agent-latest
@@ -2490,7 +2509,7 @@
       max_output_tokens: 128000
       input_price: 1.4
       output_price: 4.4
-      cache_read_price: 0.14
+      cache_read_price: 0.18
       supports_vision: true
       supports_tool_use: true
     - name: zai-glm-latest
@@ -4228,6 +4247,108 @@
       supports_tool_use: true
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized"} | .body.output_config = {"effort":"xhigh"}
+    - name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6:max
+      real_name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"max"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6:thinking
+      real_name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6:xhigh
+      real_name: claude-opus-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"xhigh"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6@default:max
+      real_name: claude-opus-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"max"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6@default:thinking
+      real_name: claude-opus-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-opus-5-6@default:xhigh
+      real_name: claude-opus-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"xhigh"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
     - name: claude-opus-5@default
       max_input_tokens: 1000000
       max_output_tokens: 128000
@@ -4504,6 +4625,108 @@
       supports_tool_use: true
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized"} | .body.output_config = {"effort":"xhigh"}
+    - name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6:max
+      real_name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"max"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6:thinking
+      real_name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6:xhigh
+      real_name: claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"xhigh"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6@default:max
+      real_name: claude-sonnet-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"max"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6@default:thinking
+      real_name: claude-sonnet-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
+    - name: claude-sonnet-5-6@default:xhigh
+      real_name: claude-sonnet-5-6@default
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      require_max_tokens: true
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.1
+      cache_write_price: 2.5
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}} | .body.output_config = {"effort":"xhigh"} | .headers += {"anthropic-beta":([.headers["anthropic-beta"] // empty, "thinking-binding-controls-2026-08-01"] | join(","))}
     - name: claude-sonnet-5@default
       max_input_tokens: 1000000
       max_output_tokens: 128000
@@ -4827,6 +5050,14 @@
       supports_tool_use: true
       patches:
       - .body.generationConfig = ((.body.generationConfig // {}) | del(.temperature) | del(.topP) | del(.topK) | del(.candidateCount)) | .body.generationConfig.thinkingConfig = ((.body.generationConfig.thinkingConfig // {}) + {"includeThoughts":true}) | .body.generationConfig.maxOutputTokens = ([.body.generationConfig.maxOutputTokens // 65536, 65536] | min)
+    - name: gemini-helium-cyber-permissive
+      max_input_tokens: 1048576
+      max_output_tokens: 1048576
+      input_price: 1.5
+      output_price: 7.5
+      cache_read_price: 0.075
+      supports_vision: true
+      supports_tool_use: true
     - name: gemini-omni-1.1-flash
       input_price: 1.5
       output_price: 9
@@ -5139,6 +5370,24 @@
       output_price: 0.08
       supports_vision: true
       supports_tool_use: true
+    - name: in.anthropic.claude-haiku-4-5-20251001-v1:0
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+      input_price: 1.1
+      output_price: 5.5
+      cache_read_price: 0.11
+      cache_write_price: 1.375
+      supports_vision: true
+      supports_tool_use: true
+    - name: in.anthropic.claude-haiku-5-5
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 0.11
+      output_price: 0.55
+      cache_read_price: 0.011
+      cache_write_price: 0.1375
+      supports_vision: true
+      supports_tool_use: true
     - name: in.anthropic.claude-opus-5
       max_input_tokens: 1000000
       max_output_tokens: 128000
@@ -5157,9 +5406,18 @@
       cache_write_price: 2.75
       supports_vision: true
       supports_tool_use: true
+    - name: in.anthropic.claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 2.2
+      output_price: 11
+      cache_read_price: 0.11
+      cache_write_price: 2.75
+      supports_vision: true
+      supports_tool_use: true
     - name: in.moonshotai.kimi-k3
       max_input_tokens: 1000000
-      max_output_tokens: 131072
+      max_output_tokens: 128000
       input_price: 3.3
       output_price: 16.5
       cache_read_price: 0.33
@@ -5977,6 +6235,28 @@
       supports_tool_use: true
       patches:
       - .body.inferenceConfig = ((.body.inferenceConfig // {}) | del(.temperature) | del(.topP)) | .body.additionalModelRequestFields = {"thinking":{"type":"adaptive","display":"summarized"}}
+    - name: us.anthropic.claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 2.2
+      output_price: 11
+      cache_read_price: 0.11
+      cache_write_price: 2.75
+      supports_vision: true
+      supports_tool_use: true
+    - name: us.anthropic.claude-sonnet-5-6:thinking
+      real_name: us.anthropic.claude-sonnet-5-6
+      max_input_tokens: 1000000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 2.2
+      output_price: 11
+      cache_read_price: 0.11
+      cache_write_price: 2.75
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.inferenceConfig = ((.body.inferenceConfig // {}) | del(.temperature) | del(.topP)) | .body.additionalModelRequestFields = {"thinking":{"type":"adaptive","display":"summarized"}}
     - name: us.cohere.embed-v4:0
       max_input_tokens: 128000
       input_price: 0.12
@@ -5986,6 +6266,7 @@
       max_output_tokens: 8192
       input_price: 1.35
       output_price: 5.4
+      supports_vision: false
       supports_tool_use: false
     - name: us.deepseek.v3.2
       max_input_tokens: 163840
@@ -6037,7 +6318,7 @@
       supports_tool_use: true
     - name: us.moonshotai.kimi-k3
       max_input_tokens: 1000000
-      max_output_tokens: 131072
+      max_output_tokens: 128000
       input_price: 3.3
       output_price: 16.5
       cache_read_price: 0.33
@@ -6121,7 +6402,7 @@
       output_price: 110
       cache_read_price: 2.2
       cache_write_price: 27.5
-      supports_vision: true
+      supports_vision: false
       supports_tool_use: true
     - name: us.openai.gpt-6-luna
       max_input_tokens: 922000
@@ -6168,6 +6449,15 @@
       cache_write_price: 11
       supports_vision: true
       supports_tool_use: true
+    - name: us.openai.gpt-6.2-cyber
+      max_input_tokens: 922000
+      max_output_tokens: 128000
+      input_price: 44
+      output_price: 220
+      cache_read_price: 2.2
+      cache_write_price: 55
+      supports_vision: false
+      supports_tool_use: true
     - name: us.openai.gpt-6.2-sol
       max_input_tokens: 922000
       max_output_tokens: 128000
@@ -6175,6 +6465,15 @@
       output_price: 11
       cache_read_price: 0.11
       cache_write_price: 2.75
+      supports_vision: true
+      supports_tool_use: true
+    - name: us.openai.gpt-6.3-astra
+      max_input_tokens: 920000
+      max_output_tokens: 130000
+      input_price: 8.8
+      output_price: 44
+      cache_read_price: 0.44
+      cache_write_price: 11
       supports_vision: true
       supports_tool_use: true
     - name: us.openai.gpt-daybreak-blue-5.6-sol
@@ -6242,7 +6541,7 @@
       supports_vision: true
       supports_tool_use: true
     - name: us.zai.glm-5.3
-      max_input_tokens: 1000000
+      max_input_tokens: 872000
       max_output_tokens: 128000
       input_price: 1.848
       output_price: 5.808
@@ -6252,6 +6551,15 @@
       supports_tool_use: true
       patches:
       - if (.body | has("inferenceConfig")) then .body.additionalModelRequestFields = ((.body.additionalModelRequestFields // {}) + {"reasoning_effort":"high"}) else .body.reasoning_effort = "high" end
+    - name: us.zai.glm-5.4
+      max_input_tokens: 872000
+      max_output_tokens: 128000
+      input_price: 1.54
+      output_price: 4.84
+      cache_read_price: 0.286
+      cache_write_price: 1.925
+      supports_vision: true
+      supports_tool_use: true
     - name: writer.palmyra-vision-7b
       max_input_tokens: 4096
       max_output_tokens: 4096
@@ -6615,6 +6923,117 @@
 #  - https://cloud.tencent.com/document/product/1729/111007
 - provider: hunyuan
   models:
+    - name: ap-guangzhou/deepseek-v3.2
+      max_input_tokens: 96000
+      max_output_tokens: 32000
+      input_price: 0.28
+      output_price: 0.42
+      cache_read_price: 0.056
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.2
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.12
+      output_price: 3.92
+      cache_read_price: 0.28
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.3
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.1116
+      output_price: 3.8907
+      cache_read_price: 0.2779
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.3-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 0.11116
+      output_price: 0.38907
+      cache_read_price: 0.03196
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.3-flashx
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 0.28
+      output_price: 0.97
+      cache_read_price: 0.079
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.4
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.1116
+      output_price: 3.8907
+      cache_read_price: 0.2779
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k2.5
+      max_input_tokens: 224000
+      max_output_tokens: 16000
+      input_price: 0.56
+      output_price: 2.94
+      cache_read_price: 0.098
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k3
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 2.731
+      output_price: 13.653
+      cache_read_price: 0.2731
+      cache_write_price: 2.731
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k3.1-pro
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 1.775
+      output_price: 9.284
+      cache_read_price: 0.177
+      cache_write_price: 1.775
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k3.1-pro-highspeed
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 3.55
+      output_price: 18.567
+      cache_read_price: 0.177
+      cache_write_price: 3.55
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/minimax-m3.1-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 512000
+      input_price: 0.139
+      output_price: 0.556
+      cache_read_price: 0.014
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/minimax-m4
+      max_input_tokens: 1000000
+      max_output_tokens: 256000
+      input_price: 0.695
+      output_price: 2.779
+      cache_read_price: 0.042
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: deepseek-v3.2
+      max_input_tokens: 96000
+      max_output_tokens: 32000
+      input_price: 0.57
+      output_price: 1.71
+      cache_read_price: 0.114
+      cache_write_price: 0
+      supports_tool_use: true
     - name: deepseek-v4-flash
       max_input_tokens: 1000000
       max_output_tokens: 384000
@@ -6623,6 +7042,14 @@
       cache_read_price: 0.0028
       cache_write_price: 0
       supports_vision: false
+      supports_tool_use: true
+    - name: deepseek-v4-flash-202605
+      max_input_tokens: 1000000
+      max_output_tokens: 384000
+      input_price: 0.3
+      output_price: 1.2
+      cache_read_price: 0.006
+      cache_write_price: 0
       supports_tool_use: true
     - name: deepseek-v4-pro
       max_input_tokens: 1000000
@@ -6642,7 +7069,24 @@
       cache_write_price: 0
       supports_vision: false
       supports_tool_use: true
+    - name: deepseek-v4-pro-202606
+      max_input_tokens: 1000000
+      max_output_tokens: 384000
+      input_price: 1.32
+      output_price: 3.96
+      cache_read_price: 0.044
+      cache_write_price: 0
+      supports_tool_use: true
     - name: deepseek-v4.1-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 384000
+      input_price: 0.3
+      output_price: 1.2
+      cache_read_price: 0.006
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: deepseek-v4.1-flash-1017
       max_input_tokens: 1000000
       max_output_tokens: 384000
       input_price: 0.3
@@ -6687,12 +7131,28 @@
       cache_write_price: 0
       supports_vision: true
       supports_tool_use: true
+    - name: glm-5.4
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.4
+      output_price: 4.4
+      cache_read_price: 0.26
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
     - name: hunyuan-embedding
       input_price: 0.01
       type: embedding
       max_tokens_per_chunk: 1024
       default_chunk_size: 1000
       max_batch_size: 100
+    - name: hy3
+      max_input_tokens: 192000
+      max_output_tokens: 128000
+      input_price: 0.132
+      output_price: 0.528
+      cache_read_price: 0.033
+      supports_tool_use: true
     - name: hy4
       max_input_tokens: 960000
       max_output_tokens: 64000
@@ -6701,12 +7161,36 @@
       cache_read_price: 0.021
       supports_vision: true
       supports_tool_use: true
+    - name: hy4-flash
+      max_input_tokens: 960000
+      max_output_tokens: 64000
+      input_price: 0.07
+      output_price: 0.281
+      cache_read_price: 0.003
+      supports_vision: true
+      supports_tool_use: true
     - name: hy4-preview
       max_input_tokens: 960000
       max_output_tokens: 64000
       input_price: 0.417
       output_price: 1.2505
       cache_read_price: 0.021
+      supports_tool_use: true
+    - name: kimi-k2.5
+      max_input_tokens: 224000
+      max_output_tokens: 16000
+      input_price: 0.6
+      output_price: 3
+      cache_read_price: 0.1
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: kimi-k2.6
+      max_input_tokens: 256000
+      max_output_tokens: 256000
+      input_price: 0.858
+      output_price: 3.566
+      cache_read_price: 0.145
+      cache_write_price: 0
       supports_tool_use: true
     - name: kimi-k2.7-code
       max_input_tokens: 256000
@@ -6741,8 +7225,26 @@
       input_price: 3
       output_price: 15
       cache_read_price: 0.3
-      cache_write_price: 0
+      cache_write_price: 3
       supports_vision: false
+      supports_tool_use: true
+    - name: kimi-k3.1-pro
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.2
+      cache_write_price: 2
+      supports_vision: true
+      supports_tool_use: true
+    - name: kimi-k3.1-pro-highspeed
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 4
+      supports_vision: true
       supports_tool_use: true
     - name: minimax-m3
       max_input_tokens: 1000000
@@ -6751,6 +7253,24 @@
       cache_read_price: 0.06
       cache_write_price: 0
       supports_vision: false
+      supports_tool_use: true
+    - name: minimax-m3.1-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 512000
+      input_price: 0.15
+      output_price: 0.6
+      cache_read_price: 0.015
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: minimax-m4
+      max_input_tokens: 1000000
+      max_output_tokens: 256000
+      input_price: 0.8
+      output_price: 3.1
+      cache_read_price: 0.05
+      cache_write_price: 0
+      supports_vision: true
       supports_tool_use: true
 
 # Links:
@@ -6844,24 +7364,6 @@
       input_price: 0.28
       output_price: 0.4
       cache_read_price: 0.028
-      supports_tool_use: true
-    - name: deepseek-v4-flash
-      max_input_tokens: 1000000
-      max_output_tokens: 393216
-      input_price: 0.3
-      output_price: 1.2
-      cache_read_price: 0.006
-      cache_write_price: 0
-      supports_vision: true
-      supports_tool_use: true
-    - name: deepseek-v4-flash-vision-exp
-      max_input_tokens: 1000000
-      max_output_tokens: 393216
-      input_price: 0.3
-      output_price: 1.2
-      cache_read_price: 0.006
-      cache_write_price: 0
-      supports_vision: true
       supports_tool_use: true
     - name: deepseek-v4-pro
       max_input_tokens: 1000000
@@ -12335,6 +12837,15 @@
       input_price: 0.15
       output_price: 0.5
       cache_read_price: 0.03
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: glm-5.4
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.4
+      output_price: 4.4
+      cache_read_price: 0.26
       cache_write_price: 0
       supports_vision: true
       supports_tool_use: true
