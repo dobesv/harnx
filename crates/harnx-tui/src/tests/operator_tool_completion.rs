@@ -82,7 +82,7 @@ impl CompletionWorker {
         error: Option<&str>,
     ) -> Vec<(String, Option<String>)> {
         let response = async {
-            let request = tokio::time::timeout(Duration::from_secs(5), self.requests.next())
+            let request = tokio::time::timeout(Duration::from_secs(60), self.requests.next())
                 .await
                 .expect("TUI must query the active worker")
                 .unwrap();

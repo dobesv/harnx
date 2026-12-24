@@ -39,56 +39,26 @@ pub(super) fn copy_dir(source: &Path, target: &Path) {
 
 /// Check `root` with its tool servers started, treating `ignore_tools` as
 /// valid tool names.
+///
+/// The shipped configs bridge third-party MCP servers through `npx` and
+/// `uvx`. Run for real, they wait out the listing timeout where there is no
+/// network, and where there is one the result depends on the network and on
+/// what the upstream server lists today. An empty directory as the whole
+/// `PATH` makes every bridged server a `tool-unverified` warning at once, on
+/// every platform. Native servers are found next to the test binary, so they
+/// still run, with the whole default timeout to start on a slow machine.
 async fn check_with_tools(root: &Path, ignore_tools: &[&str]) -> Report {
     let _config_dir = EnvVarGuard::set("HARNX_CONFIG_DIR", root);
-    let stubs = tempfile::tempdir().unwrap();
-    let _path = stub_bridged_runtimes(stubs.path());
+    let no_programs = tempfile::tempdir().unwrap();
+    let _path = EnvVarGuard::set("PATH", no_programs.path());
     let mut options = CheckOptions::new(root.to_path_buf());
     options.check_tools = true;
     options.ignore_tools = ignore_tools.iter().map(|glob| glob.to_string()).collect();
-    #[cfg(not(unix))]
-    {
-        // No stubs here (see stub_bridged_runtimes), so a bridged server's
-        // `npx` would hold its listing for the whole default timeout or
-        // reach the network. A short timeout makes it a quick warning; a
-        // native server that misses it is a warning too, not a failure.
-        options.list_timeout = std::time::Duration::from_secs(5);
-    }
     check_config_dir(&options).await.unwrap()
 }
 
-/// The shipped configs bridge third-party MCP servers through `npx` and
-/// `uvx`. Run for real, they wait out the 30 s listing timeout where there
-/// is no network, and where there is one the result depends on the network
-/// and on what the upstream server lists today. Stubs first on `PATH` that
-/// exit 1 make every bridged server a `tool-unverified` warning at once;
-/// native servers are found next to the test binary and still run.
-#[cfg(unix)]
-fn stub_bridged_runtimes(dir: &Path) -> Option<EnvVarGuard> {
-    use std::os::unix::fs::PermissionsExt;
-    for name in ["npx", "uvx"] {
-        let stub = dir.join(name);
-        fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&inherited)),
-    )
-    .unwrap();
-    Some(EnvVarGuard::set("PATH", Path::new(&path)))
-}
-
-/// Windows resolves `npx` through `PATHEXT` to `.cmd` and `.exe` files, which
-/// a shell-script stub can't stand in for; the caller shortens the listing
-/// timeout instead.
-#[cfg(not(unix))]
-fn stub_bridged_runtimes(_dir: &Path) -> Option<EnvVarGuard> {
-    None
-}
-
 /// Servers the check can't list from a test, whatever is built: a bridge
-/// whose `npx` or `uvx` is stubbed out, and servers that need credentials or
+/// whose `npx` or `uvx` isn't on `PATH`, and servers that need credentials or
 /// a cluster.
 const UNLISTABLE_HERE: [&str; 3] = [
     "harnx-mcp-bridge",
