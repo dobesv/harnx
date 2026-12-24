@@ -199,13 +199,25 @@ userns_may_be_blocked() {
     return 1
 }
 
+# Whether a test of this nextest run has already found that bwrap can start
+# here. Trying it costs as much as the test's own sandbox, and the kernel does
+# most of that work under locks all sandboxes share, so on a loaded machine a
+# try per test doubles the time every test waits to start. The empty marker file
+# is named by the run, so a later run, perhaps under other settings, tries
+# again. Only success is recorded. Sets run_linux's `started_marker`.
+sandbox_started_before() {
+    [ -n "${NEXTEST_RUN_ID:-}" ] || return 1
+    started_marker=${TMPDIR:-/tmp}/harnx-test-sandbox-$NEXTEST_RUN_ID
+    [ -e "$started_marker" ]
+}
+
 run_linux() {
     if ! command -v bwrap >/dev/null 2>&1; then
         echo "harnx test sandbox: bubblewrap is required on Linux. Install it (e.g. \`sudo apt install bubblewrap\`) or set HARNX_TEST_SANDBOX=off to run unsandboxed." >&2
         exit 127
     fi
 
-    local home=/tmp/harnx-test pair error ambient=("${pairs[@]}")
+    local home=/tmp/harnx-test pair error started_marker= ambient=("${pairs[@]}")
     local args=(
         --die-with-parent
         --unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts
@@ -235,11 +247,12 @@ run_linux() {
     args+=(--chdir "$PWD")
 
     # Where the host may block the namespaces bwrap needs, try the sandbox
-    # once, so that a failure says what to do instead of every test failing
+    # first, so that a failure says what to do instead of every test failing
     # with bwrap's own error. Claude Code's sandbox, which sets
     # SANDBOX_RUNTIME, blocks them unless its sandbox.allowNestedUserNamespaces
     # setting is on, and there the test gets light mode instead.
     if { [ -n "${SANDBOX_RUNTIME:-}" ] || userns_may_be_blocked; } &&
+        ! sandbox_started_before &&
         ! error=$(bwrap "${args[@]}" true 2>&1 >/dev/null); then
         if [ -n "${SANDBOX_RUNTIME:-}" ]; then
             mode=light
@@ -251,6 +264,7 @@ run_linux() {
         # there but can't run the test. A missing bwrap gets 127 above.
         exit 126
     fi
+    [ -z "$started_marker" ] || : 2>/dev/null >>"$started_marker"
     exec bwrap "${args[@]}" "$@"
 }
 

@@ -40,10 +40,16 @@ retries = 0
 leak-timeout = "10s"
 
 # Async timeout futures cannot stop a blocking VM or a runtime's Drop. Kill the
-# isolated test process if a cancellation regression strands either one.
+# isolated test process if a cancellation regression strands either one. This
+# only ends a hang, so it says nothing about how long a test should take: nearly
+# all of these finish in milliseconds, but the clock also runs while the test
+# waits for its sandbox. The kernel does much of that setup one sandbox at
+# a time, and at a load average of 300 on 24 cores healthy tests here took up to
+# 35 seconds. Four minutes is about 7 times that, and it is what the ci profile
+# below gives every test.
 [[profile.default.overrides]]
 filter = 'package(harnx-script) | test(/^bash_provider::tests::python::/)'
-slow-timeout = { period = "10s", terminate-after = 2 }
+slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
 filter = 'test(/^tmux_e2e::/) | test(/^interrupt_e2e::/)'
@@ -60,13 +66,10 @@ retries = { backoff = "exponential", count = 3, delay = "2s", jitter = true }
 fail-fast = false
 # Report (not kill) slow tests early, but allow generous headroom for the
 # broker/worker/e2e tests under CI load before terminating a truly hung test.
+# This is also what kills a stranded script VM (see the default profile).
 slow-timeout = { period = "60s", terminate-after = 4 }
 # Keep CI output readable: show final status for retried/failed tests.
 final-status-level = "flaky"
-
-[[profile.ci.overrides]]
-filter = 'package(harnx-script) | test(/^bash_provider::tests::python::/)'
-slow-timeout = { period = "10s", terminate-after = 2 }
 
 [[profile.ci.overrides]]
 filter = 'test(/^tmux_e2e::/) | test(/^interrupt_e2e::/)'

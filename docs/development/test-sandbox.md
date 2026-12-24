@@ -84,6 +84,15 @@ inside Claude Code's sandbox, described above.
 This sandbox is unrelated to the bash tool's `--no-sandbox` (see [Bridged tool
 servers in tests](testing.md#bridged-tool-servers-in-tests)).
 
+Starting bubblewrap takes much longer than most unit tests, and the kernel does
+the work under locks that all sandboxes share, so on a loaded machine tests
+queue for it and nextest counts the wait in their duration. If trivial tests
+take seconds, compare a run with `HARNX_TEST_SANDBOX=off` before looking for the
+cause in the tests. Where namespaces may be blocked, the runner tries bubblewrap
+before running a test in it; the first success leaves an empty
+`harnx-test-sandbox-<run id>` file in `$TMPDIR`, and the run's later tests skip
+the try.
+
 `HARNX_TEST_SANDBOX=off` runs tests unsandboxed, which is the first thing to
 try when a test fails only under the sandbox. The test then gets your real
 environment, harnx directories and broker. On Linux, a test that needs the

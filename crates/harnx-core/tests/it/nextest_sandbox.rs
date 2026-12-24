@@ -787,6 +787,55 @@ fn falls_back_to_light_mode_inside_claude_codes_sandbox() {
     }
 }
 
+/// Trying bubblewrap before a test costs as much as the test's own sandbox, so
+/// once it has started, the run's other tests skip the try. A `bwrap` that logs
+/// the command it is given stands in for the real one.
+#[cfg(target_os = "linux")]
+#[test]
+fn tries_bubblewrap_once_per_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = fake_home();
+    let bin = fake_home();
+    let log = bin.path().join("log");
+    let blocked = bin.path().join("blocked");
+    let bwrap = bin.path().join("bwrap");
+    std::fs::write(
+        &bwrap,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\necho \"$last\" >>'{}'\n! [ -e '{}' ]\n",
+            log.display(),
+            blocked.display()
+        ),
+    )
+    .expect("write a logging bwrap");
+    std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755))
+        .expect("make the logging bwrap executable");
+    let path = std::env::var("PATH").expect("PATH is set");
+    // The commands `bwrap` got for one test of the nextest run `run`; `true` is
+    // the try.
+    let commands_for = |run: &str| {
+        let _ = std::fs::remove_file(&log);
+        Shell::test_run(home.path())
+            .remove("HARNX_TEST_SANDBOX")
+            .set("SANDBOX_RUNTIME", "1")
+            .set("TMPDIR", bin.path().to_str().expect("UTF-8 path"))
+            .set("PATH", &format!("{}:{path}", bin.path().display()))
+            .set("NEXTEST_RUN_ID", run)
+            .run(&["echo", "the-test"]);
+        std::fs::read_to_string(&log).expect("bwrap was called")
+    };
+    std::fs::write(&blocked, "").expect("block bwrap");
+    assert_eq!(commands_for("first"), "true\n");
+    std::fs::remove_file(&blocked).expect("unblock bwrap");
+    let after_failure = commands_for("first");
+    assert_eq!(
+        after_failure, "true\nthe-test\n",
+        "a failure isn't recorded"
+    );
+    assert_eq!(commands_for("first"), "the-test\n");
+    assert_eq!(commands_for("second"), "true\nthe-test\n");
+}
+
 /// Claude Code's sandbox makes `/tmp` read-only and leaves only its own
 /// TMPDIR writable, so light mode puts the private home there. Where `/tmp`
 /// is writable, bubblewrap makes it read-only for the runner.
