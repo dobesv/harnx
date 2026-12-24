@@ -104,6 +104,7 @@ impl NatsSession {
             execution_id,
             events: None,
             live: None,
+            lease_baseline: Default::default(),
         }))
     }
 }

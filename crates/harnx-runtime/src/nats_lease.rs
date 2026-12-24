@@ -4,6 +4,7 @@ mod holder_liveness;
 mod lease_ttl;
 mod scope;
 mod slot;
+mod trail;
 use crate::config::DEFAULT_BUCKET_REPLICAS;
 use crate::nats_metrics;
 use crate::nats_session_metadata::SessionMetadataStore;
@@ -23,6 +24,7 @@ use std::time::Duration;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time;
+pub(crate) use trail::{sight_lease, AdmissionBaseline, LeaseBaseline, LeaseSighting, LeaseTrail};
 
 pub(crate) use acquisition::{
     assess_lease, AcquisitionPolicy, HeldAge, LeaseAssessment, ReclaimReason,
@@ -463,17 +465,10 @@ pub async fn lease_holder_in(
     config: &NatsLeaseConfig,
     session_id: &str,
 ) -> Result<Option<LeaseRecord>> {
-    let key = config.key_for_session(session_id);
-    let Some(entry) = harnx_metrics::time_nats_operation("lease_get", bucket.get(&key))
-        .await
-        .map_err(anyhow::Error::from)
-        .with_context(|| format!("Failed to read NATS lease for session '{session_id}'"))?
-    else {
-        return Ok(None);
-    };
-    serde_json::from_slice(&entry)
-        .map(Some)
-        .with_context(|| format!("Failed to decode NATS lease record for session '{session_id}'"))
+    Ok(match sight_lease(bucket, config, session_id).await? {
+        LeaseSighting::Held { record, .. } => Some(record),
+        LeaseSighting::Free { .. } => None,
+    })
 }
 
 /// Check whether a worker currently holds the session lease without acquiring

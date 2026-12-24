@@ -71,6 +71,22 @@ impl Intake {
         }
     }
 
+    /// Watches for a worker to take the prompt, when none had it at attach.
+    async fn claim_watchdog(&self) -> Option<SessionLeaseWatchdog> {
+        if self.initial.worker_active {
+            return None;
+        }
+        let timeout = std::time::Duration::from_secs(
+            self.run.config.data.nats_lease_acquisition_timeout_secs,
+        );
+        let watchdog = SessionLeaseWatchdog::with_acquisition_timeout(timeout);
+        Some(
+            watchdog
+                .join_turn(&self.js, &self.run.key.storage_key())
+                .await,
+        )
+    }
+
     // qual:allow(complexity, max_function_lines=67) reason: "One select owns intake and terminal selection; splitting arbitration risks committing after terminal cutoff."
     async fn ordinary(&mut self) -> Result<Settlement> {
         let store = crate::session_access::open_session_metadata_readonly(
@@ -79,11 +95,7 @@ impl Intake {
         )
         .await?
         .ok_or_else(|| anyhow::anyhow!("Session metadata missing"))?;
-        let mut watchdog = (!self.initial.worker_active).then(|| {
-            SessionLeaseWatchdog::with_acquisition_timeout(std::time::Duration::from_secs(
-                self.run.config.data.nats_lease_acquisition_timeout_secs,
-            ))
-        });
+        let mut watchdog = self.claim_watchdog().await;
         let mut absent = 0;
         let mut tick = tokio::time::interval(LEASE_POLL_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

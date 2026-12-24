@@ -85,6 +85,8 @@ pub use interrupt::{interrupt_session, InterruptOutcome, InterruptRequest};
 #[cfg(test)]
 mod cohort_layout_support;
 #[cfg(test)]
+mod lease_watchdog_tests;
+#[cfg(test)]
 mod replay_tests;
 
 /// Generate a client-side message ID (UUID v4).
@@ -125,6 +127,7 @@ const CONTROL_ACK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_m
 const CONTROL_RECOVERY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(crate::nats_lease::DEFAULT_LEASE_TTL.as_secs() + 10);
 
+use crate::nats_lease::LeaseSighting;
 use harnx_core::cid_url::SessionRef;
 
 /// Lease-backed detector for a session whose worker disappeared without
@@ -133,7 +136,8 @@ use harnx_core::cid_url::SessionRef;
 /// The worker writes its assistant message (or its `Error` entry) before
 /// releasing the session lease, so "lease gone, nothing in the log" means the
 /// worker died — a panic, a kill, or a lost connection. The first observed
-/// lease arms the post-start detector. A session that is admitted but never
+/// lease arms the post-start detector, and so does the marker of a lease that
+/// was taken and lost between two reads. A session that is admitted but never
 /// claimed is reported after the bounded acquisition budget; a lease that later
 /// expires is reported after a short confirmation window.
 pub struct SessionLeaseWatchdog {
@@ -141,6 +145,10 @@ pub struct SessionLeaseWatchdog {
     /// Opened once and reused: `get_key_value` costs a `stream_info` round trip
     /// that the per-poll `get` does not.
     bucket: Option<async_nats::jetstream::kv::Store>,
+    /// The lease key as last read, starting from before the turn's activation.
+    /// `None` when that starting point is unknown: only a holder a read finds
+    /// counts then.
+    trail: Option<crate::nats_lease::LeaseTrail>,
     next_check: tokio::time::Instant,
     lease_acquisition_deadline: tokio::time::Instant,
     lease_acquisition_timeout: std::time::Duration,
@@ -154,7 +162,10 @@ pub struct SessionLeaseWatchdog {
 enum LeaseObservation {
     BucketUnavailable,
     ReadFailed(anyhow::Error),
-    Absent,
+    /// `holder_passed`: a worker held the lease since the last read, unseen.
+    Absent {
+        holder_passed: bool,
+    },
     Present(String),
 }
 
@@ -186,6 +197,7 @@ impl SessionLeaseWatchdog {
         Self {
             lease_config: crate::nats_lease::NatsLeaseConfig::default(),
             bucket: None,
+            trail: None,
             next_check: now + ORPHAN_CHECK_INTERVAL.min(lease_acquisition_timeout),
             lease_acquisition_deadline: now + lease_acquisition_timeout,
             lease_acquisition_timeout,
@@ -193,6 +205,25 @@ impl SessionLeaseWatchdog {
             missing_checks: 0,
             missing_checks_limit,
         }
+    }
+
+    /// Join a turn whose activation is already out. A worker that holds the
+    /// lease now, or takes it and loses it before the first check, counts as
+    /// having held it. Costs one read; the checks themselves cost what they
+    /// did without it.
+    pub async fn join_turn(mut self, jetstream: &jetstream::Context, session_id: &str) -> Self {
+        let baseline =
+            crate::nats_lease::LeaseBaseline::read(jetstream, &self.lease_config, session_id).await;
+        self.saw_lease = baseline.trail.is_some_and(|trail| trail.is_held());
+        self.start_from(baseline);
+        self
+    }
+
+    /// Start from a baseline read before the turn's activation went out. A
+    /// lease held then belongs to an earlier turn, so it doesn't count.
+    fn start_from(&mut self, baseline: crate::nats_lease::LeaseBaseline) {
+        self.bucket = baseline.bucket;
+        self.trail = baseline.trail;
     }
 
     /// The failure message to end the turn with, or `None` to keep waiting.
@@ -223,10 +254,18 @@ impl SessionLeaseWatchdog {
             return LeaseObservation::BucketUnavailable;
         };
 
-        match crate::nats_lease::lease_holder_in(bucket, &self.lease_config, session_id).await {
-            Ok(Some(holder)) => LeaseObservation::Present(holder.worker_id),
-            Ok(None) => LeaseObservation::Absent,
-            Err(error) => LeaseObservation::ReadFailed(error),
+        let sighting =
+            match crate::nats_lease::sight_lease(bucket, &self.lease_config, session_id).await {
+                Ok(sighting) => sighting,
+                Err(error) => return LeaseObservation::ReadFailed(error),
+            };
+        let holder_passed = self
+            .trail
+            .as_mut()
+            .is_some_and(|trail| trail.holder_passed(&sighting));
+        match sighting {
+            LeaseSighting::Held { record, .. } => LeaseObservation::Present(record.worker_id),
+            LeaseSighting::Free { .. } => LeaseObservation::Absent { holder_passed },
         }
     }
 
@@ -246,7 +285,14 @@ impl SessionLeaseWatchdog {
                 self.missing_checks = 0;
                 self.lease_acquisition_timeout(now)
             }
-            LeaseObservation::Absent => self.handle_absent_lease(now),
+            LeaseObservation::Absent { holder_passed } => {
+                if holder_passed {
+                    log::debug!("nats session: {session_id} was held and lost between lease reads");
+                    self.saw_lease = true;
+                    self.missing_checks = 0;
+                }
+                self.handle_absent_lease(now)
+            }
             LeaseObservation::Present(worker_id) => {
                 log::trace!("nats session: {session_id} held by {worker_id}");
                 self.saw_lease = true;
@@ -572,6 +618,7 @@ pub struct AppendedPrompt {
     execution_id: Option<String>,
     events: Option<Arc<tokio::sync::Mutex<Option<SessionEventStream>>>>,
     live: Option<crate::nats_event_sink::LiveEventState>,
+    lease_baseline: crate::nats_lease::AdmissionBaseline,
 }
 
 impl AppendedPrompt {
@@ -1370,6 +1417,7 @@ impl NatsSession {
             user_msg_seq,
             events: None,
             live: None,
+            lease_baseline: Default::default(),
         })
     }
 
@@ -1407,6 +1455,7 @@ impl NatsSession {
             user_msg_seq,
             events: None,
             live: None,
+            lease_baseline: Default::default(),
         }))
     }
 
@@ -1464,6 +1513,44 @@ impl NatsSession {
             user_msg_seq: prompt.user_msg_seq,
             was_cancelled: self.abort_signal.aborted(),
         }))
+    }
+
+    /// The lease key as it stands before an activation, for the watchdog of
+    /// whoever follows the turn. Read it before publishing: a worker can take
+    /// the lease as soon as the activation is out.
+    async fn lease_baseline(&self) -> crate::nats_lease::LeaseBaseline {
+        crate::nats_lease::LeaseBaseline::read(
+            &self.jetstream,
+            &crate::nats_lease::NatsLeaseConfig::default(),
+            &self.storage_key,
+        )
+        .await
+    }
+
+    /// The baseline admission left for the prompt's first follower, or a new
+    /// one for the activation a later follower publishes.
+    async fn follower_baseline(
+        &self,
+        admitted: &crate::nats_lease::AdmissionBaseline,
+    ) -> crate::nats_lease::LeaseBaseline {
+        match admitted.take() {
+            Some(baseline) => baseline,
+            None => self.lease_baseline().await,
+        }
+    }
+
+    /// The watchdog for a turn this session activates after `baseline`.
+    fn lease_watchdog(
+        &self,
+        options: &RunTurnOptions,
+        baseline: crate::nats_lease::LeaseBaseline,
+    ) -> SessionLeaseWatchdog {
+        let mut watchdog = SessionLeaseWatchdog::with_timeouts(
+            options.orphan_timeout,
+            self.lease_acquisition_timeout,
+        );
+        watchdog.start_from(baseline);
+        watchdog
     }
 
     async fn publish_activation(
@@ -1888,7 +1975,10 @@ impl NatsSession {
             &self.storage_key,
         )
         .await?;
-        let mut appended = self.append_user_content(content).await?;
+        let (lease_baseline, appended) =
+            tokio::join!(self.lease_baseline(), self.append_user_content(content));
+        let mut appended = appended?;
+        appended.lease_baseline = crate::nats_lease::AdmissionBaseline::new(lease_baseline);
         appended.events = Some(Arc::new(tokio::sync::Mutex::new(Some(events))));
         if let Err(error) = self
             .publish_activation(appended.user_msg_seq, confirmation_subject, None)
@@ -2836,6 +2926,7 @@ mod tests {
             execution_id: Some("execution".to_owned()),
             events: None,
             live: None,
+            lease_baseline: Default::default(),
         };
         assert_eq!(appended.user_msg_id(), "admitted-message");
         assert_eq!(appended.user_msg_seq(), u64::MAX);

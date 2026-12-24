@@ -412,6 +412,11 @@ the TTL, so a holder that dies before its first renewal keeps the session
 forever. `nats_lease/slot.rs` publishes the create itself, expecting the
 marker's revision.
 
+The follower watchdog reads those markers: one newer than the marker it saw
+before the turn's activation means a worker took the lease and lost it unseen
+(`nats_lease/trail.rs`). So write a marker only over a live lease. Deleting a
+session is the one exception, because it leaves no turn to follow.
+
 ### Deleting a cohort session
 
 The deletion cascade closes the location the record names, purges the entries

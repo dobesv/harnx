@@ -37,15 +37,14 @@ pub(super) fn updates(
     jetstream: async_nats::jetstream::Context,
     session_id: String,
     entries: Vec<(u64, SessionLogEntry)>,
-    orphan_timeout: Option<Duration>,
-    lease_acquisition_timeout: Duration,
+    watchdog: SessionLeaseWatchdog,
 ) -> impl Stream<Item = Result<DurableUpdate>> {
     let poller = CompletionPoller {
         log: NatsSessionLog::new(jetstream.clone(), session_id.clone()),
         jetstream,
         session_id,
         entries,
-        watchdog: SessionLeaseWatchdog::with_timeouts(orphan_timeout, lease_acquisition_timeout),
+        watchdog,
     };
     stream::unfold(poller, |mut poller| async move {
         let result = poller.poll().await;

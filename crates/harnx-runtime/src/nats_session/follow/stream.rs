@@ -21,6 +21,7 @@ pub(super) struct FollowLoopParams<'a> {
     pub boundary_options: Option<&'a FollowBoundaryOptions>,
     pub initial_entries: Vec<(u64, SessionLogEntry)>,
     pub initial_boundary: Option<FollowResult>,
+    pub lease_baseline: crate::nats_lease::LeaseBaseline,
     pub live: &'a LiveEventState,
 }
 
@@ -207,8 +208,7 @@ impl NatsSession {
                 self.jetstream.clone(),
                 self.storage_key.clone(),
                 params.initial_entries,
-                params.options.orphan_timeout,
-                self.lease_acquisition_timeout,
+                self.lease_watchdog(params.options, params.lease_baseline),
             )),
             pending_cancel: params.pending_cancel,
             cx: FollowLoopContext {

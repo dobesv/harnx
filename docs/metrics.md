@@ -87,6 +87,8 @@ If no worker claims the lease before the deadline, the client watchdog fires:
 No worker claimed this session within 60 seconds after activation. Check that a worker is running and subscribed to this agent's cluster.
 ```
 
+A worker that claimed the lease and lost it is reported sooner, about 14 seconds after losing it, as `The worker handling this session stopped without answering`. The watchdog doesn't have to see the lease held for this. It reads the lease key before the activation is published, so a newer release or expiry marker on the key proves that a worker held the lease in between. If the previous turn's lease is still live at that point, its marker doesn't count, and an unseen claim that ends before the next check can still be reported as unclaimed.
+
 ### Activation and NATS Metrics
 
 The activation pipeline exports metrics on both the initiating client/parent process and worker daemons:
@@ -162,7 +164,7 @@ The `harnx_nats_operation_seconds` and `harnx_nats_operations_total` metrics tra
 - `consumer_messages`: Pull next message from stream (`messages.next()`). **Caveat:** When the worker is idle and waiting for incoming work, this latency includes idle wait time on the broker stream, not solely server processing.
 - `kv_bucket_open`: Open KV bucket (`get_key_value`).
 - `kv_bucket_create`: Create KV bucket (`create_key_value`). Expected conflict errors during startup fallback to `kv_bucket_open`.
-- `lease_get`: Read session lease record (`bucket.get` for direct record lookups, or leader-backed `STREAM.MSG.GET` via `leader_reads::entry_with_headers` during lease acquisition assessment).
+- `lease_get`: Read session lease record (`bucket.entry` for direct record lookups, or leader-backed `STREAM.MSG.GET` via `leader_reads` during lease acquisition assessment and once per followed turn, before its activation is published).
 - `lease_create`: Acquire session lease with TTL: a publish expecting no prior message, then, over a release or expiry marker, one expecting the marker's revision (`publish_with_headers`).
 - `lease_renew`: CAS update to renew session lease fence token (`publish_with_headers`).
 - `lease_release`: Replace the lease with an expiring purge marker, with revision fencing (`bucket.purge_expect_revision_with_ttl`).

@@ -4,7 +4,7 @@ use crate::session_activity::{attach_session_event_stream_with_state, history_ha
 use crate::types::{MonitoredSessionKey, SubAgentStatus, TranscriptItem, Tui, TuiEvent};
 use harnx_core::event::{AgentEvent, ModelEvent, TurnEvent};
 use harnx_core::session::SessionLogEntry;
-use harnx_runtime::config::GlobalConfig;
+use harnx_runtime::{config::GlobalConfig, SessionLeaseWatchdog};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
@@ -230,8 +230,8 @@ async fn monitor_subagent_attachment(
     let Some(client) = stream_client(config, &key.cluster).await else {
         return AttachmentOutcome::Disconnected;
     };
-    let jetstream = async_nats::jetstream::new(client);
-    let mut lease_watchdog = harnx_runtime::SessionLeaseWatchdog::new();
+    let js = async_nats::jetstream::new(client);
+    let mut lease_watchdog = SessionLeaseWatchdog::new().join_turn(&js, &target.0).await;
     loop {
         match tokio::time::timeout(DURABLE_REFRESH_INTERVAL, stream.next()).await {
             Ok(Some(envelope)) => {
@@ -283,7 +283,7 @@ async fn monitor_subagent_attachment(
                     .await;
                     return AttachmentOutcome::Terminal;
                 }
-                if let Some(reason) = lease_watchdog.check(&jetstream, &target.0).await {
+                if let Some(reason) = lease_watchdog.check(&js, &target.0).await {
                     if let Some(invocation_id) = invocation_id {
                         let _ = event_tx.send(TuiEvent::SubAgentInvocationFailed {
                             key: key.clone(),
