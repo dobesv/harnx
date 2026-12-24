@@ -242,8 +242,7 @@ impl Cache {
         // terminal error, but allow immediate recovery after the operator removes it.
         if self.config.limits.failure_backoff.is_zero()
             || contended(error)
-            || (error.code == super::disk::permanent_capacity().code
-                && error.message == super::disk::permanent_capacity().message)
+            || super::disk::is_permanent_capacity(error)
         {
             return;
         }

@@ -190,22 +190,30 @@ async fn permanent_unbound_bytes_are_terminal_even_when_trusted_clones_are_busy(
     cache.reserve(42, &maintenance).await.unwrap();
 }
 
-/// A finalizer can unlink the binding before its packfiles. The marker, not the
-/// partially removed binding, distinguishes this from operator-owned occupancy.
-#[tokio::test]
-async fn condemned_partial_deletion_is_transient_capacity_contention() {
-    let dir = tempfile::tempdir().unwrap();
+/// Repository 43 is condemned and its deletion got as far as the binding; what remains
+/// fills a root with room for one repository.
+async fn cache_with_partial_deletion(root: &std::path::Path) -> std::sync::Arc<Cache> {
     let limits = Limits {
         max_repo_bytes: 1024,
         max_cache_bytes: 2048,
         max_repositories: 1,
         ..Limits::default()
     };
-    let cache = cache_with(&dir.path().join("cache"), limits).await;
+    let cache = cache_with(root, limits).await;
     let condemned = cache.repo_path(43);
     std::fs::create_dir(&condemned).unwrap();
     std::fs::write(condemned.join("remaining-pack"), vec![1; 1025]).unwrap();
     cache.locks.condemn(43).unwrap();
+    cache
+}
+
+/// A finalizer can unlink the binding before its packfiles. The marker, not the
+/// partially removed binding, distinguishes this from operator-owned occupancy.
+#[tokio::test]
+async fn condemned_partial_deletion_is_transient_capacity_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_with_partial_deletion(&dir.path().join("cache")).await;
+    let condemned = cache.repo_path(43);
     let writer = cache.locks.try_write(43).unwrap().unwrap();
     let reader = cache.locks.try_read_exclusive(43).unwrap().unwrap();
     let maintenance = cache.locks.try_maintenance().unwrap().unwrap();
@@ -219,4 +227,31 @@ async fn condemned_partial_deletion_is_transient_capacity_contention() {
     drop(writer);
     cache.reserve(42, &maintenance).await.unwrap();
     assert!(!condemned.exists());
+}
+
+/// The finalizer holds no maintenance lock, so it can delete the tree and clear the marker
+/// after the scan counted the remaining bytes. Nothing is left for an operator to remove.
+#[tokio::test]
+async fn condemned_deletion_finishing_after_the_scan_is_transient_capacity_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_with_partial_deletion(&dir.path().join("cache")).await;
+    let _writer = cache.locks.try_write(43).unwrap().unwrap();
+    let _reader = cache.locks.try_read_exclusive(43).unwrap().unwrap();
+    // The finalizer's locks keep the sweep away, so the first marker check is admission's.
+    *cache.locks.before_is_condemned.lock().unwrap() = Some(|locks, id| {
+        assert_eq!(id, 43);
+        let marker = locks.condemned_path(id).unwrap();
+        let root = marker.parent().unwrap().parent().unwrap();
+        std::fs::remove_dir_all(root.join(id.to_string())).unwrap();
+        locks.clear_condemned(id).unwrap();
+    });
+    let maintenance = cache.locks.try_maintenance().unwrap().unwrap();
+    let error = cache.reserve(42, &maintenance).await.unwrap_err();
+    assert!(cache.locks.before_is_condemned.lock().unwrap().is_none());
+    assert_eq!(
+        error.message,
+        "cache full; active repositories cannot be evicted"
+    );
+    // The retry admits the work while the finalizer still holds the victim's locks.
+    cache.reserve(42, &maintenance).await.unwrap();
 }

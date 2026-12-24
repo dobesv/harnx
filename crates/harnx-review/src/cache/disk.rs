@@ -67,7 +67,13 @@ impl Cache {
         for entry in &repos {
             // A condemned clone may have lost its binding halfway through deletion.
             // Its remaining occupancy is still transient while the finalizer holds locks.
-            if entry.evictable(active) || self.locks.is_condemned(entry.id)? {
+            // Finalizers don't take maintenance, so one may have finished since the scan:
+            // it clears the marker last, so without a marker its directory is already gone.
+            // Nothing can publish a new clone there while maintenance is held.
+            if entry.evictable(active)
+                || self.locks.is_condemned(entry.id)?
+                || !is_directory(&entry.path).await?
+            {
                 reclaimable.release(entry.bytes);
             }
         }
@@ -229,6 +235,11 @@ impl Cache {
 
 pub(super) fn permanent_capacity() -> Error {
     Error::limit("cache full; unbound repositories require operator removal")
+}
+
+pub(super) fn is_permanent_capacity(error: &Error) -> bool {
+    let capacity = permanent_capacity();
+    error.code == capacity.code && error.message == capacity.message
 }
 
 fn enforce_repo_size(bytes: u64, cap: u64) -> Result<()> {

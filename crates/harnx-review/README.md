@@ -394,8 +394,10 @@ The next writer removes leftover temp packs and stale ref `.lock` files.
 Numeric cache directories include checked immutable-id sidecars. Corrupt/unbound directories
 are never reused or automatically evicted; they count toward quotas. Unrelated repositories
 can start when capacity permits. If those directories alone leave too little capacity even
-after every trusted eviction, requests return terminal `413 resource_limit` naming operator
-removal, not `preparing`. This root-capacity error is not recorded as a clone failure; an
+after every trusted eviction, requests that need the room (a cold clone, a missing pinned
+commit or a forced refresh) return terminal `413 resource_limit` naming operator removal,
+not `preparing`. A published clone that is only due for a freshness refresh is still served
+as it is. This root-capacity error is not recorded as a clone failure; an
 immediate retry can succeed after recovery. To recover, stop processes sharing the root
 and remove the corrupt cache directory. Hidden incomplete clones/eviction tombstones are
 removed at startup/cleanup.
