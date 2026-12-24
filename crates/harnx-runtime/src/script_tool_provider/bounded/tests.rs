@@ -74,6 +74,14 @@ fn big_json(items: usize) -> String {
     serde_json::to_string_pretty(&json!({"items": items, "meta": {"k": "v"}})).unwrap()
 }
 
+/// For tests that check what the outline of a large output holds, not how fast
+/// it is built: a loaded machine can need more than the default budget, and the
+/// preview is then plain text from both ends.
+fn allow_slow_parsing() {
+    harnx_core::require_nextest();
+    harnx_structure::set_parse_budget_for_tests(std::time::Duration::from_secs(120));
+}
+
 fn lines(count: usize, prefix: &str) -> String {
     (0..count).map(|n| format!("{prefix} {n}\n")).collect()
 }
@@ -103,6 +111,7 @@ async fn small_outputs_are_unchanged() {
 
 #[tokio::test]
 async fn large_json_is_retained_exactly_and_previewed_without_structured_content() {
+    allow_slow_parsing();
     let store = MemoryStore::default();
     let source = big_json(4500);
     assert!(source.len() > 500_000, "{}", source.len());
@@ -143,6 +152,7 @@ async fn oversized_mcp_output_drops_structured_content_and_keeps_is_error() {
 
 #[tokio::test]
 async fn oversized_mcp_output_keeps_user_only_content_from_preview_and_retained_copy() {
+    allow_slow_parsing();
     let store = MemoryStore::default();
     for structured in [false, true] {
         let envelope = json!({
@@ -450,7 +460,7 @@ async fn failures_keep_their_kind_and_bounded_diagnostics() {
 /// exact element.
 #[tokio::test]
 async fn retained_json_reads_back_through_nats_attachment_read() -> Result<()> {
-    harnx_core::require_nextest();
+    allow_slow_parsing();
     let Some(server) = harnx_test_bins::spawn_nats_server().await? else {
         return Ok(());
     };

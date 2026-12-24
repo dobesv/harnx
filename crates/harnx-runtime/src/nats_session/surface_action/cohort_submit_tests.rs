@@ -4,7 +4,8 @@
 //! puts in the shared stream.
 
 use super::observed_submit_tests::{
-    action_rows, fake_worker, plain, publish, reply, shorten_recovery_budget, submission, with_env,
+    action_rows, fake_worker, plain, publish, reply, shorten_recovery_budget, submission,
+    submit_acknowledged, with_env,
 };
 use super::observed_tests::{row, user_texts};
 use super::*;
@@ -13,17 +14,22 @@ use crate::nats_session::cohort_layout_support::{
 };
 use crate::nats_session_log::{DurableObserver, ObserverCut};
 use harnx_core::message::MessageRole;
-use std::sync::atomic::Ordering;
 
-async fn observed_cohort_fixture(
-    name: &str,
-) -> (
+type CohortFixture = (
     crate::nats_test_common::NatsServerHandle,
     NatsSession,
     NatsSessionLog,
     NatsSessionLog,
-) {
+);
+
+/// For tests without a worker, which reach the idle fallback.
+async fn observed_cohort_fixture(name: &str) -> CohortFixture {
     shorten_recovery_budget();
+    observed_cohort_fixture_for_worker(name).await
+}
+
+/// For tests where a [`fake_worker`] answers.
+async fn observed_cohort_fixture_for_worker(name: &str) -> CohortFixture {
     let (server, session, log, neighbor) = cohort_fixture(name).await;
     let session = session.with_observer_reads_pinned(None).await.unwrap();
     (server, session, log, neighbor)
@@ -275,7 +281,8 @@ async fn cohort_idle_action_refuses_a_new_incarnation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cohort_worker_reply_turn_text_enqueues_once_beside_a_neighbor() {
-    let (_server, session, log, neighbor) = observed_cohort_fixture("cohort-worker-turn").await;
+    let (_server, session, log, neighbor) =
+        observed_cohort_fixture_for_worker("cohort-worker-turn").await;
     let seq = publish(&log, "s-1", "turn").await;
     neighbor_rows(&neighbor, 3).await;
     let (worker, seen) = fake_worker(
@@ -286,14 +293,7 @@ async fn cohort_worker_reply_turn_text_enqueues_once_beside_a_neighbor() {
         ],
     )
     .await;
-    assert_eq!(
-        session
-            .submit_surface_action(&plain("s-1", seq))
-            .await
-            .unwrap(),
-        SurfaceActionOutcome::Applied
-    );
-    assert_eq!(seen.load(Ordering::SeqCst), 1, "acknowledged: no resend");
+    submit_acknowledged(&session, &plain("s-1", seq), &seen).await;
     worker.abort();
     let _ = worker.await;
 

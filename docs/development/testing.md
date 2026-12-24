@@ -158,8 +158,8 @@ Two shorter limits hide inside these tests. An async-nats client gives up on a
 request after 10 seconds unless `ConnectOptions::request_timeout` says
 otherwise, whatever longer `tokio::time::timeout` wraps the call. And
 `harnx-structure` indexes a document for at most 2 seconds of wall-clock time,
-which a loaded machine can spend on a few megabytes in a debug build. A test that
-checks what such an outline holds calls
+which a loaded machine can spend on a few hundred kilobytes in a debug build. A
+test that checks what such an outline holds calls
 `harnx_structure::set_parse_budget_for_tests` first
 (`crates/harnx-attachment-tools/tests/it/nats_large_data.rs`).
 

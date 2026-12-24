@@ -63,6 +63,10 @@ pub(super) async fn seed(context: &TestContext, body: &str) -> (String, String, 
 
 #[tokio::test]
 async fn nats_getter_defaults_modes_overrides_and_tiny_budgets() {
+    harnx_core::require_nextest();
+    // This checks what the outline holds, not how fast it is built, and a
+    // loaded machine can need more than the default budget.
+    harnx_structure::set_parse_budget_for_tests(std::time::Duration::from_secs(120));
     let context = TestContext::start()
         .await
         .expect("installed pinned nats-server required");
