@@ -3,7 +3,7 @@ use harnx_core::{
     abort::{create_abort_signal, AbortSignal},
     execution_context::ExecutionContextObservation,
     instance::ServerScope,
-    tool::{ToolCall, ToolError, ToolProvider, ToolProviderOutput, ToolResult},
+    tool::{ToolCall, ToolError, ToolInputRequired, ToolProvider, ToolProviderOutput, ToolResult},
 };
 use harnx_engine::tool::{eval_tool_calls, ToolEvalContext};
 use harnx_runtime::{
@@ -67,6 +67,18 @@ impl Probe {
             )));
         }
         let mut output = ToolProviderOutput::new(args.clone());
+        if let Some(kind) = args["ask"].as_str() {
+            output.input_required = Some(ToolInputRequired {
+                producer: format!("tool:probe/{name}"),
+                key: "ask".into(),
+                kind: kind.into(),
+                message: Some("Which?".into()),
+                surface: None,
+                url: (kind == ToolInputRequired::KIND_URL).then(|| "https://example.com".into()),
+                summary: "Which?".into(),
+                request_state: Value::Null,
+            });
+        }
         if args["media"] == true {
             let data = if args["value"] == "second" {
                 "c2Vjb25k"
@@ -125,7 +137,7 @@ pub(super) fn config(entries: Vec<Value>) -> GlobalConfig {
         .into_iter()
         .map(|name| {
             serde_json::from_value(
-                json!({"name":name,"description":"Probe", "parameters":{"type":"object","properties":{"value":{"type":"string"},"fatal":{"type":"boolean"}}}}),
+                json!({"name":name,"description":"Probe", "parameters":{"type":"object","properties":{"value":{"type":"string"},"ask":{"type":"string"},"fatal":{"type":"boolean"}}}}),
             )
             .unwrap()
         })
@@ -143,10 +155,10 @@ impl Fixture {
         let scope = ServerScope::new();
         let mut params = BuildToolEvalContextParams::new(&config, &scope);
         params.bash_context_slot = Some(slot.clone());
-        let mut ctx = build_tool_eval_context(params).await;
+        // A base provider, so calls from inside a script reach the probe too.
         let probe = Arc::new(Probe::default());
-        ctx.providers.push(probe.clone());
-        let ctx = Arc::new(ctx);
+        params.extra_base_providers = vec![probe.clone() as Arc<dyn ToolProvider>];
+        let ctx = Arc::new(build_tool_eval_context(params).await);
         slot.set(&ctx);
         // BashProvider upgrades the slot only for the duration of a call.
         // Keep its context alive through the provider's strong fixture guard.

@@ -66,8 +66,8 @@ The text report has these sections:
 - **Inner calls per script**: scripts with 0, 1, 2 to 5, 6 to 20 and more than 20
   inner calls.
 - **Script failures**: one line per failure kind, most frequent first (see below).
-  Exit 126 means an inner call needed approval, was blocked or was rejected; exit
-  127 means a command was not found. The `non_zero_exit` line also lists the exit
+  Exit 126 means an inner call needed approval or user input, was blocked or was
+  rejected; exit 127 means a command was not found. The `non_zero_exit` line also lists the exit
   codes behind it, most frequent first, at most five and then `other` for the
   rest: `non_zero_exit: 568 (exit 5: 300, exit 1: 200, exit 2: 60)`. Only plain
   failures with a known exit code are counted there; the other kinds already say

@@ -3,7 +3,9 @@ use anyhow::{anyhow, ensure, Result};
 use harnx_core::interaction::{
     confirm_surface, interaction_id, InteractionIdentity, InteractionRequest, InteractionResponse,
 };
-use harnx_engine::tool::{ToolCallCheckpoint, ToolMiddlewareOrigin, ToolMiddlewareOutcome};
+use harnx_engine::tool::{
+    InnerToolCallStatus, ToolCallCheckpoint, ToolMiddlewareOrigin, ToolMiddlewareOutcome,
+};
 use harnx_script::ScriptHostContext;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -19,17 +21,7 @@ impl Frame {
         let key = self.interaction_key(id, "confirm")?;
         let request = self.confirm_request(key, message);
         if self.origin == ToolMiddlewareOrigin::Inner {
-            self.terminal.lock().get_or_insert_with(|| {
-                Ok(ToolMiddlewareOutcome::Completed(super::envelope::denial(
-                    &self.prepared.call,
-                    &self.name,
-                    "interaction required, can't be answered inside a script",
-                )))
-            });
-            host.control.stop();
-            return Err(anyhow!(
-                "interaction required, can't be answered inside a script"
-            ));
+            return Err(self.refuse_interaction(InnerToolCallStatus::NeedsApproval, host));
         }
         if self.origin == ToolMiddlewareOrigin::Operator {
             self.resume.lock().responses.push(AcceptedInteraction {

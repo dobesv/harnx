@@ -247,7 +247,7 @@ async fn python_interaction_requirement_raises() -> Result<()> {
     let error = output["error"].as_str().expect("error message");
     assert!(error.contains("probe_run"), "tool name expected: {error}");
     assert!(
-        error.contains("interaction required"),
+        error.contains("probe_run failed: needs approval; a script can't ask for it"),
         "the interaction refusal must be visible: {error}"
     );
     Ok(())

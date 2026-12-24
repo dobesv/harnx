@@ -30,7 +30,7 @@
 //! BashProvider passes its own `Arc<dyn ToolProgress>` to it; the engine's
 //! `RuntimeToolProgress` coalesces the rest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -45,7 +45,7 @@ use harnx_engine::tool::{
 };
 // Share MCP domain-error classification with the command layer so both
 // layers report the same failure and keep text from every error block.
-use harnx_script::commands::{error_text, is_mcp_error};
+use harnx_script::commands::{error_text, is_mcp_error, PersonNeed};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
@@ -331,13 +331,10 @@ pub enum InnerOutcome {
         message: String,
         partial_result: Option<Value>,
     },
-    /// The inner confirmation deferred — the fork's confirm callback always
-    /// answers Defer, so approval-needing tools are not callable from
-    /// scripts. The provider was never dispatched.
-    ApprovalRequired {
-        tool: String,
-        reason: Option<String>,
-    },
+    /// Middleware or the tool asked for a person, which an inner call can't
+    /// wait for. `direct` is whether the model can call the tool itself, where
+    /// the same request suspends the call until someone answers.
+    NeedsPerson { need: PersonNeed, direct: bool },
     /// A PreToolUse hook blocked or denied the call.
     Blocked { reason: String },
     /// Rejected before admission: not in `bash_tools`, a control tool, an
@@ -397,6 +394,7 @@ pub enum InnerTraceStatus {
     ToolError,
     Blocked,
     ApprovalRequired,
+    InputRequired,
     Rejected,
     Fatal,
     /// The `call` future was dropped mid-flight (the interpreter cancelled a
@@ -408,11 +406,12 @@ pub enum InnerTraceStatus {
 impl InnerTraceStatus {
     /// Every status, so a reader of the rendered trace can recognise each one
     /// without keeping a second list.
-    pub(crate) const ALL: [InnerTraceStatus; 7] = [
+    pub(crate) const ALL: [InnerTraceStatus; 8] = [
         Self::Ok,
         Self::ToolError,
         Self::Blocked,
         Self::ApprovalRequired,
+        Self::InputRequired,
         Self::Rejected,
         Self::Fatal,
         Self::Cancelled,
@@ -424,6 +423,7 @@ impl InnerTraceStatus {
             Self::ToolError => "tool_error",
             Self::Blocked => "blocked",
             Self::ApprovalRequired => "approval_required",
+            Self::InputRequired => "input_required",
             Self::Rejected => "rejected",
             Self::Fatal => "fatal",
             Self::Cancelled => "cancelled",
@@ -518,7 +518,7 @@ impl InnerCallRun {
         evaluated: anyhow::Result<EvaluatedInnerCall>,
     ) -> (InnerOutcome, InnerTraceStatus, u64) {
         let (evaluated, stored) = self.prepare_media(evaluated).await;
-        let (outcome, status, bytes) = classify_evaluation(evaluated);
+        let (outcome, status, bytes) = classify_evaluation(evaluated, &self.ctx.allowed_tool_names);
         self.register_images(&outcome, &stored);
         (outcome, status, bytes)
     }
@@ -845,11 +845,13 @@ impl std::error::Error for CallRejection {}
 
 fn classify_evaluation(
     evaluated: anyhow::Result<EvaluatedInnerCall>,
+    direct_tools: &HashSet<String>,
 ) -> (InnerOutcome, InnerTraceStatus, u64) {
     match evaluated {
         Ok(evaluated) => {
             let bytes = serialized_size(&evaluated.result.output);
-            let (outcome, status) = classify_output(evaluated.result, evaluated.status);
+            let (outcome, status) =
+                classify_output(evaluated.result, evaluated.status, direct_tools);
             (outcome, status, bytes)
         }
         Err(error) => {
@@ -871,8 +873,21 @@ fn classify_evaluation(
 fn classify_output(
     result: ToolResult,
     status: InnerToolCallStatus,
+    direct_tools: &HashSet<String>,
 ) -> (InnerOutcome, InnerTraceStatus) {
+    let needs_person = |need| InnerOutcome::NeedsPerson {
+        need,
+        direct: direct_tools.contains(&result.call.name),
+    };
     match status {
+        InnerToolCallStatus::NeedsApproval => (
+            needs_person(PersonNeed::Approval),
+            InnerTraceStatus::ApprovalRequired,
+        ),
+        InnerToolCallStatus::NeedsInput => (
+            needs_person(PersonNeed::Input),
+            InnerTraceStatus::InputRequired,
+        ),
         InnerToolCallStatus::Blocked => {
             let reason = result
                 .output

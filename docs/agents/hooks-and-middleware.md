@@ -36,8 +36,8 @@ identity stable across changed traversal order; each `next` is still fresh. Use
 running the tool twice. See the [tested save/restore example](../middleware/confirmation.md#keep-a-downstream-result-without-running-the-tool-twice).
 
 Inner model-script calls pass through middleware but can't suspend. A confirm
-there returns `interaction required, can't be answered inside a script`; call the
-protected tool directly instead. Operator root calls auto-approve confirms under
+there fails with `needs approval` and exit 126, and the script's error tells the
+model to call the protected tool directly if it can. Operator root calls auto-approve confirms under
 scoped operator consent, while denial and rewriting remain enforced. Middleware's
 allowlisted helper calls bypass the chain to prevent recursion.
 

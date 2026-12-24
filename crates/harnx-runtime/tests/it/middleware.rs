@@ -17,6 +17,7 @@ mod policy;
 mod provenance;
 mod proxy_auth;
 mod proxy_auth_policy;
+mod script_interaction;
 mod shipped;
 mod timing;
 

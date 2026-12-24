@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use harnx_core::{abort::AbortSignal, tool::ToolDeclaration};
 use harnx_script::{
+    commands::{script_only_hint, PersonNeed},
     ExcType, ExtFunctionResult, MontyException, MontyObject, ScriptHostContext,
     ScriptPythonFunctions, ScriptPythonHandler,
 };
@@ -136,16 +137,9 @@ impl Runner {
                 message,
                 partial_result,
             } => Err(call_failed(tool, tool_error_text(message, partial_result))),
-            InnerOutcome::ApprovalRequired {
-                tool: approval_tool,
-                reason,
-            } => Err(call_failed(
-                tool,
-                format!(
-                    "interaction required for '{approval_tool}': {}",
-                    reason.unwrap_or_default()
-                ),
-            )),
+            InnerOutcome::NeedsPerson { need, direct } => {
+                Err(call_failed(tool, needs_person_text(tool, need, direct)))
+            }
             InnerOutcome::Blocked { reason } => {
                 Err(call_failed(tool, format!("denied by middleware: {reason}")))
             }
@@ -183,6 +177,16 @@ fn tool_error_text(message: String, partial_result: Option<Value>) -> String {
         text.push_str(&partial_excerpt(&partial));
     }
     text
+}
+
+/// Why a call that needs a person failed, and what the model can do about it.
+pub(crate) fn needs_person_text(tool: &str, need: PersonNeed, direct: bool) -> String {
+    let hint = if direct {
+        format!("call {tool} directly, outside the script")
+    } else {
+        script_only_hint(tool)
+    };
+    format!("{}; {hint}", need.text())
 }
 
 /// A bounded JSON excerpt of a tool's partial result, for an error message.

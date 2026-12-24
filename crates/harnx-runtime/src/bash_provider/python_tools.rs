@@ -13,7 +13,7 @@ use harnx_script::{
 use serde_json::Value;
 
 use crate::bash_inner::{InnerCallRun, InnerOutcome};
-use crate::script_tool_provider::python::partial_excerpt;
+use crate::script_tool_provider::python::{needs_person_text, partial_excerpt};
 use crate::script_tools::conversion::to_python;
 use crate::script_tools::python_tools::{with_tools, PythonToolRunner};
 
@@ -67,9 +67,9 @@ pub(super) fn map_outcome(tool: &str, outcome: InnerOutcome) -> Mapped {
             message,
             partial_result,
         } => Mapped::Raise(tool_error_message(tool, &message, partial_result.as_ref())),
-        InnerOutcome::ApprovalRequired { .. } => Mapped::Raise(format!(
-            "{tool}: needs approval; call {tool} directly, outside the script"
-        )),
+        InnerOutcome::NeedsPerson { need, direct } => {
+            Mapped::Raise(format!("{tool}: {}", needs_person_text(tool, need, direct)))
+        }
         InnerOutcome::Blocked { reason } => Mapped::Raise(format!("{tool}: blocked: {reason}")),
         InnerOutcome::Rejected { reason } => Mapped::Raise(format!("{tool}: {reason}")),
         InnerOutcome::Fatal { message } => Mapped::Stop(message),

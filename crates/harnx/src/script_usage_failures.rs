@@ -19,7 +19,8 @@ pub(crate) fn kind_name(kind: FailureKind) -> String {
 fn kind_label(kind: FailureKind) -> String {
     match kind {
         FailureKind::Exit126 => {
-            "exit 126 (an inner call needed approval, was blocked or was rejected)".to_string()
+            "exit 126 (an inner call needed approval or user input, was blocked or was rejected)"
+                .to_string()
         }
         FailureKind::Exit127 => "exit 127 (command not found)".to_string(),
         other => kind_name(other),

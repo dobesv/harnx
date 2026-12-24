@@ -1,7 +1,9 @@
 use super::frame::Frame;
 use anyhow::{anyhow, ensure, Result};
 use harnx_core::interaction::{response as surface_response, surface, InteractionRequest};
-use harnx_engine::tool::{ToolCallCheckpoint, ToolMiddlewareOrigin, ToolMiddlewareOutcome};
+use harnx_engine::tool::{
+    InnerToolCallStatus, ToolCallCheckpoint, ToolMiddlewareOrigin, ToolMiddlewareOutcome,
+};
 use harnx_script::ScriptHostContext;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -32,17 +34,7 @@ impl Frame {
         let payload = stamped_surface(message);
         let request = self.interact_request(key, payload);
         if self.origin == ToolMiddlewareOrigin::Inner {
-            self.terminal.lock().get_or_insert_with(|| {
-                Ok(ToolMiddlewareOutcome::Completed(super::envelope::denial(
-                    &self.prepared.call,
-                    &self.name,
-                    "interaction required, can't be answered inside a script",
-                )))
-            });
-            host.control.stop();
-            return Err(anyhow!(
-                "interaction required, can't be answered inside a script"
-            ));
+            return Err(self.refuse_interaction(InnerToolCallStatus::NeedsInput, host));
         }
         // Operators have no interaction UI (#1865); only confirm auto-approves.
         // `interact` never suspends an operator call: there is no pending

@@ -651,10 +651,15 @@ the transport succeeded; raw business JSON `is_error` keys aren't status flags.
 | tool error | 1, or the mapping's `error_exit_code` | error on stderr; available partial output on stdout |
 | usage error | 2 | diagnostic on stderr, no dispatch |
 | approval required | 126 | `needs approval: <tool>; call it directly instead of from bash` |
+| user input required | 126 | `needs user input: <tool>; call it directly instead of from bash` |
 | blocked | 126 | `blocked: <reason>` on stderr |
 | rejected | 126 | `rejected: <reason>` on stderr |
 | unknown command | 127 | reason and suggestion on stderr |
 | fatal | abort run | error on stderr, even under `set +e` or in a background job |
+
+The two "required" hints read `a script can't ask for it, and <tool> isn't one of
+your direct tools` when the executor reports that the model can't call the tool
+itself.
 
 Runtime integration uses `harnx_runtime::bash_inner::ScriptInnerExecutor::new(
 Arc<InnerCallRun>, AbortSignal)`. Create the run from the real outer eval context

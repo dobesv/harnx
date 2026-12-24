@@ -256,6 +256,11 @@ pub enum InnerToolCallStatus {
     ToolError,
     /// Middleware blocked the call; never dispatched.
     Blocked,
+    /// Middleware or the tool asked for a confirmation this call could not suspend for.
+    NeedsApproval,
+    /// Middleware or the tool asked for other user input this call could not
+    /// suspend for.
+    NeedsInput,
 }
 
 /// One evaluated inner call: the lossless result plus its typed status.

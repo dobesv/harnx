@@ -1,6 +1,6 @@
-use crate::tool::{MaterializedToolResult, ToolCall, ToolResult};
+use crate::tool::{InnerToolCallStatus, MaterializedToolResult, ToolCall, ToolResult};
 use anyhow::Result;
-use harnx_core::interaction::InteractionRequest;
+use harnx_core::{interaction::InteractionRequest, tool::ToolInputRequired};
 use serde_json::Value;
 use std::{collections::HashMap, future::Future, pin::Pin};
 
@@ -18,6 +18,15 @@ pub struct PendingToolInteraction {
     pub call: ToolCall,
     pub interaction: InteractionRequest,
     pub checkpoint: ToolCallCheckpoint,
+}
+
+/// What a call that can't suspend for an interaction of this `kind` was missing.
+pub(super) fn unanswerable_status(kind: &str) -> InnerToolCallStatus {
+    if kind == ToolInputRequired::KIND_CONFIRM {
+        InnerToolCallStatus::NeedsApproval
+    } else {
+        InnerToolCallStatus::NeedsInput
+    }
 }
 
 /// Original call order within each list. All siblings have settled before this
