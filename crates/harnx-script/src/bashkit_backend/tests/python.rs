@@ -249,35 +249,23 @@ async fn python_memory_limit_reports_clear_stderr_and_preserves_prior_output() {
 
 #[tokio::test]
 async fn python_time_limit_stops_busy_loop_with_limit_hit() {
-    let start = Instant::now();
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        BashKitBackend.run(crate::ScriptRequest {
-            env: Default::default(),
-            script: "echo before; sleep 0.2; python3 -c 'while True: pass'; echo after",
-            python_functions: None,
-            limits: ScriptLimits {
-                timeout_secs: 1,
-                ..Default::default()
-            },
-            commands: vec![],
-            fs_mounts: vec![],
-            cancel: CancellationToken::new(),
-        }),
-    )
-    .await
-    .expect("Python busy loop hung");
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "timeout was refreshed for Python"
-    );
+    tokio::time::pause();
+    let (task, _token, command) = busy_python(paused_clock_limits()).await;
+    pass_run_deadline().await;
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
+        .await
+        .expect("Python busy loop hung")
+        .unwrap();
+    assert_probe_joined_and_cancelled(&command);
     assert_status_and_exit(&result, ScriptStatus::TimedOut, 124);
     assert_limit_hit_and_output(&result, "before\n");
 }
 
 // Current-thread tests ensure async cancellation is not relying on a spare
 // executor worker while Monty occupies a synchronous VM slice.
-async fn busy_python() -> (
+async fn busy_python(
+    limits: ScriptLimits,
+) -> (
     tokio::task::JoinHandle<ScriptRun>,
     CancellationToken,
     Arc<ProbeCommand>,
@@ -290,56 +278,47 @@ async fn busy_python() -> (
     let task_token = token.clone();
     let task = tokio::spawn(async move {
         let script = format!(
-            "probe & python3 - <<'EOF'\nfirst = True\nwhile True:\n if first:\n  first = False\n  open('/attachments/{CID}').read()\nEOF\nwait"
+            "echo before; probe & python3 - <<'EOF'\nfirst = True\nwhile True:\n if first:\n  first = False\n  open('/attachments/{CID}').read()\nEOF\necho after"
         );
         BashKitBackend
             .run(crate::ScriptRequest {
                 env: Default::default(),
                 script: &script,
                 python_functions: None,
-                limits: ScriptLimits {
-                    timeout_secs: 10,
-                    ..Default::default()
-                },
+                limits,
                 commands: vec![task_command],
                 fs_mounts: vec![AttachmentFs::new(task_fetcher).mount()],
                 cancel: task_token,
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), fetcher.0.acquire())
+    tokio::time::timeout(CI_SAFE_TIMEOUT, fetcher.0.acquire())
         .await
         .unwrap()
         .unwrap()
         .forget();
-    tokio::time::timeout(Duration::from_secs(2), command.started.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+    command.wait_started().await;
     (task, token, command)
 }
 
 #[tokio::test]
-async fn python_cancel_busy_loop_within_one_second_and_join_worker() {
-    let (task, token, command) = busy_python().await;
-    let start = Instant::now();
+async fn python_cancel_stops_busy_loop_and_joins_worker() {
+    let (task, token, command) = busy_python(ScriptLimits::default()).await;
     token.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(1), task)
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
         .await
         .expect("Python cancellation hung")
         .unwrap();
-    assert!(start.elapsed() < Duration::from_secs(1));
     assert_status_and_exit(&result, ScriptStatus::Cancelled, 130);
     assert_probe_joined_and_cancelled(&command);
 }
 
 #[tokio::test]
 async fn python_caller_drop_stops_busy_loop_and_drains_jobs() {
-    let (task, token, command) = busy_python().await;
+    let (task, token, command) = busy_python(ScriptLimits::default()).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(CI_SAFE_TIMEOUT, async {
         while command.active.load(Ordering::SeqCst) != 0 {
             tokio::task::yield_now().await;
         }
@@ -363,7 +342,7 @@ async fn python_supports_simple_classes_but_not_inheritance() {
 #[tokio::test]
 async fn python_print_buffer_is_bounded_and_memory_error_can_be_handled() {
     let result = tokio::time::timeout(
-        Duration::from_secs(2),
+        CI_SAFE_TIMEOUT,
         BashKitBackend.run(crate::ScriptRequest {
             env: Default::default(),
             script: "set +e; python3 -c \"while True: print('x' * 1000)\"; echo handled",
@@ -421,7 +400,7 @@ fn python_queued_worker_cancel_and_deadline_do_not_wait_for_blocking_pool() {
             if !timed_out {
                 token.cancel();
             }
-            let result = tokio::time::timeout(Duration::from_secs(2), task)
+            let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
                 .await
                 .expect("cancelled script waited for pool capacity")
                 .unwrap();

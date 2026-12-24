@@ -30,6 +30,28 @@ mod python_tools;
 mod report;
 mod shebang;
 
+/// Longest a test waits for something that must happen. It only catches a hang,
+/// so no assertion may depend on it. It stays below the 20 seconds after which
+/// nextest kills the Python tests, so a hang still fails with the test's own
+/// message.
+const CI_SAFE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `timeout_secs` for a run whose deadline only `pass_run_deadline` reaches: it
+/// is longer than nextest lets the Python tests live.
+const PAUSED_CLOCK_TIMEOUT_SECS: u64 = 60;
+
+/// Moves a paused clock past a `PAUSED_CLOCK_TIMEOUT_SECS` run deadline, then
+/// lets time run again so that `CI_SAFE_TIMEOUT` works while the run stops.
+///
+/// Pause the clock before starting the run, on a current-thread runtime. Tokio
+/// does not advance a paused clock by itself while the run's blocking worker is
+/// alive, so a slow machine cannot spend the deadline before the script gets
+/// where the test needs it.
+async fn pass_run_deadline() {
+    tokio::time::advance(Duration::from_secs(PAUSED_CLOCK_TIMEOUT_SECS)).await;
+    tokio::time::resume();
+}
+
 /// `ToolError` is not `Debug`, so tests unwrap results through these helpers
 /// instead of `expect`/`expect_err`.
 pub(super) fn ok(result: Result<ToolProviderOutput, ToolError>) -> ToolProviderOutput {
@@ -400,8 +422,9 @@ async fn nonzero_exit_is_recoverable_with_partial_output_and_trace() {
     assert_eq!(partial["failed_call"]["status"], "tool_error");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn timeout_reports_partial_result() {
+    tokio::time::pause();
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let inner = FakeProvider::gated(started_tx, release.clone());
@@ -410,7 +433,7 @@ async fn timeout_reports_partial_result() {
     let task = tokio::spawn(async move {
         bash.call_tool_with_progress(
             BASH_TOOL_NAME,
-            json!({"script": "fs_read --path a; slow --path b", "timeout_secs": 1}),
+            json!({"script": "fs_read --path a; slow --path b", "timeout_secs": PAUSED_CLOCK_TIMEOUT_SECS}),
             ToolCallOrigin::default(),
             &abort,
             Arc::new(CollectingProgress(Mutex::new(Vec::new()))),
@@ -418,7 +441,8 @@ async fn timeout_reports_partial_result() {
         .await
     });
     started_rx.recv().await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), task)
+    pass_run_deadline().await;
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
         .await
         .unwrap()
         .unwrap();
@@ -451,7 +475,7 @@ async fn parent_abort_is_fatal_with_partial_result() {
     started_rx.recv().await.unwrap();
     abort.set_ctrlc();
     release.add_permits(4);
-    let result = tokio::time::timeout(Duration::from_secs(5), task)
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
         .await
         .unwrap()
         .unwrap();

@@ -152,7 +152,7 @@ async fn python_host_exceptions_remain_catchable_script_errors() {
 #[tokio::test]
 async fn python_host_stop_is_not_catchable_and_preserves_typed_host_state() {
     let host = Arc::new(Host::default());
-    let result = tokio::time::timeout(Duration::from_secs(3), host_run(
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, host_run(
         "set +e; python3 - <<'PY'\ntry:\n host_stop()\nexcept Exception:\n print('caught')\nprint('after')\nPY\necho after-shell", host.clone()
     )).await.expect("host stop hung");
     assert_eq!(result.status, ScriptStatus::Stopped, "{result:?}");
@@ -196,7 +196,7 @@ async fn bash_host_stop_ignores_errexit_and_drains_background_jobs() {
         let probe = ProbeCommand::new(Behavior::Pending);
         let cancel = CancellationToken::new();
         let result = tokio::time::timeout(
-            Duration::from_secs(3),
+            CI_SAFE_TIMEOUT,
             BashKitBackend.run(ScriptRequest {
                 env: Default::default(),
                 script: &format!("set +e; {script}"),
@@ -245,6 +245,7 @@ impl ScriptPythonHandler for ProbeCommand {
 #[tokio::test]
 async fn python_host_wait_observes_inclusive_deadline_and_cancellation() {
     for timed_out in [false, true] {
+        tokio::time::pause();
         let probe = ProbeCommand::new(Behavior::Pending);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
@@ -254,10 +255,7 @@ async fn python_host_wait_observes_inclusive_deadline_and_cancellation() {
                 .run(ScriptRequest {
                     env: Default::default(),
                     script: "echo before; python3 -c 'host_wait()'; echo after",
-                    limits: ScriptLimits {
-                        timeout_secs: 1,
-                        ..Default::default()
-                    },
+                    limits: paused_clock_limits(),
                     commands: vec![],
                     python_functions: Some(ScriptPythonFunctions {
                         names: vec!["host_wait".into()],
@@ -269,15 +267,14 @@ async fn python_host_wait_observes_inclusive_deadline_and_cancellation() {
                 })
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(2), probe.started.acquire())
-            .await
-            .unwrap()
-            .unwrap()
-            .forget();
-        if !timed_out {
+        probe.wait_started().await;
+        if timed_out {
+            pass_run_deadline().await;
+        } else {
+            tokio::time::resume();
             cancel.cancel();
         }
-        let result = tokio::time::timeout(Duration::from_secs(3), task)
+        let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
             .await
             .expect("Python host wait ignored stop")
             .unwrap();

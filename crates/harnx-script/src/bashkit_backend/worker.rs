@@ -32,9 +32,21 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Records when the worker ended. Dropping it does that for a panic too, whose
+/// `JoinError` carries no time.
+struct RecordEnd(Arc<RunControl>);
+
+impl Drop for RecordEnd {
+    fn drop(&mut self) {
+        let _ = self.0.ended.set(Instant::now());
+    }
+}
+
 struct Completed {
     result: ScriptRun,
     at: Instant,
+    /// The worker panicked, so `result` only says that.
+    panicked: bool,
     /// The run's root filesystem, kept after the shell is dropped so its
     /// leftover files can be listed once the outcome is known.
     fs: Option<Arc<InMemoryFs>>,
@@ -70,7 +82,12 @@ impl Completed {
         // before this run's timer is polled, so the run ends without being
         // stopped. A script can raise the same message, but only a run that
         // also outlived its deadline counts.
+        //
+        // BashKit's own timer can also reach the deadline first and drop the
+        // running command. If that command panics while it is dropped, the
+        // worker ends without a status that says it was timed out.
         stopped
+            || self.panicked
             || self
                 .result
                 .stderr
@@ -101,6 +118,7 @@ impl ScriptBackend for BashKitBackend {
             fatal: Mutex::new(None),
             flag: OnceLock::new(),
             host_stopped: std::sync::atomic::AtomicBool::new(false),
+            ended: OnceLock::new(),
             fs: Arc::new(InMemoryFs::new()),
             child_depth: depth + 1,
         });
@@ -116,8 +134,9 @@ impl ScriptBackend for BashKitBackend {
             () = tokio::time::sleep_until(deadline) => (stop_worker(&control, worker).await, true),
         };
         let completed = result.unwrap_or_else(|error| Completed {
+            panicked: error.is_panic(),
+            at: control.ended.get().copied().unwrap_or_else(Instant::now),
             result: worker_error(error),
-            at: Instant::now(),
             fs: None,
         });
         let deadline_hit = completed.deadline_hit(deadline, stopped_by_deadline);
@@ -188,6 +207,7 @@ fn spawn(
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _end = RecordEnd(control.clone());
         let fs = control.fs.clone();
         let result = runtime.block_on(NESTING_DEPTH.scope(
             control.child_depth,
@@ -207,6 +227,7 @@ fn spawn(
         Completed {
             result,
             at: Instant::now(),
+            panicked: false,
             fs: Some(fs),
         }
     })
@@ -229,6 +250,7 @@ async fn stop_worker(
         Ok(Completed {
             result: worker_failure(true, "cancelled\n".to_owned()),
             at: Instant::now(),
+            panicked: false,
             fs: None,
         })
     } else {
@@ -310,6 +332,7 @@ mod tests {
                 vfs_files: Vec::new(),
             },
             at,
+            panicked: false,
             fs: None,
         }
     }
@@ -339,6 +362,21 @@ mod tests {
         let after = deadline + Duration::from_millis(5);
         assert!(completed(130, "", after).deadline_hit(deadline, true));
         assert!(!completed(130, "", after - Duration::from_millis(10)).deadline_hit(deadline, true));
+    }
+
+    #[test]
+    fn a_panic_is_a_timeout_only_after_the_deadline() {
+        let deadline = Instant::now();
+        let panicked_at = |at| Completed {
+            panicked: true,
+            ..completed(1, "script worker failed: panicked\n", at)
+        };
+        let after = deadline + Duration::from_millis(5);
+        assert!(panicked_at(after).deadline_hit(deadline, false));
+        let early = deadline - Duration::from_millis(5);
+        assert!(!panicked_at(early).deadline_hit(deadline, false));
+        // The parent stopping the run later doesn't change when it panicked.
+        assert!(!panicked_at(early).deadline_hit(deadline, true));
     }
 
     #[test]

@@ -35,29 +35,6 @@ async fn python_processes_tool_output_from_vfs_without_tool_bridge() {
 }
 
 #[tokio::test]
-async fn python_timeout_keeps_partial_output_and_limit_metadata() {
-    let (bash, _slot, _ctx) = harness(FakeProvider::new(), vec![]);
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        bash.call_tool(
-            BASH_TOOL_NAME,
-            json!({"script": "fs_read --path a; python3 -c 'while True: pass'", "timeout_secs": 1}),
-            &create_abort_signal(),
-        ),
-    )
-    .await
-    .expect("Python hung past run timeout");
-    let error = recoverable(result, "Python timeout");
-    let partial = partial_result_of(&error).unwrap();
-    assert_eq!(partial["status"], "timed_out", "{partial}");
-    assert_eq!(partial["exit_code"], 124);
-    assert!(!partial["limit_hit"].is_null(), "{partial}");
-    assert_eq!(partial["error"], partial["limit_hit"], "{partial}");
-    assert!(partial["stdout"].as_str().unwrap().contains("fs_read:a"));
-    assert_eq!(partial["trace"].as_array().unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn python_memory_limit_is_recoverable_with_clear_partial_stderr() {
     let (bash, _slot, _ctx) = harness(FakeProvider::new(), vec![]);
     let error = recoverable(
@@ -96,34 +73,65 @@ impl harnx_script::fs_attachments::AttachmentFetcher for LoopEntry {
     }
 }
 
-#[tokio::test]
-async fn python_parent_abort_stops_busy_loop_within_one_second() {
+/// Starts `fs_read`, then a Python busy loop, and returns once the loop is
+/// running.
+async fn start_busy_python(
+    timeout_secs: u64,
+    abort: &AbortSignal,
+) -> tokio::task::JoinHandle<Result<ToolProviderOutput, ToolError>> {
     let entered = Arc::new(LoopEntry(tokio::sync::Semaphore::new(0)));
     let (bash, _slot, _ctx) =
         harness_with_attachments(FakeProvider::new(), vec![], Some(entered.clone()));
-    let abort = create_abort_signal();
-    let task_abort = abort.clone();
+    let abort = abort.clone();
     let task = tokio::spawn(async move {
-        run(
-            &bash,
-            "fs_read --path a; python3 - <<'EOF'\nfirst = True\nwhile True:\n if first:\n  first = False\n  open('/attachments/cid:media:agent/session/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').read()\nEOF",
-            &task_abort,
+        bash.call_tool(
+            BASH_TOOL_NAME,
+            json!({
+                "script": "fs_read --path a; python3 - <<'EOF'\nfirst = True\nwhile True:\n if first:\n  first = False\n  open('/attachments/cid:media:agent/session/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').read()\nEOF",
+                "timeout_secs": timeout_secs,
+            }),
+            &abort,
         )
         .await
     });
     // This VFS read occurs inside the first loop iteration, not before Python.
-    tokio::time::timeout(Duration::from_secs(2), entered.0.acquire())
+    tokio::time::timeout(CI_SAFE_TIMEOUT, entered.0.acquire())
         .await
-        .unwrap()
+        .expect("Python loop did not start")
         .unwrap()
         .forget();
-    let start = std::time::Instant::now();
+    task
+}
+
+#[tokio::test]
+async fn python_timeout_keeps_partial_output_and_limit_metadata() {
+    tokio::time::pause();
+    let task = start_busy_python(PAUSED_CLOCK_TIMEOUT_SECS, &create_abort_signal()).await;
+    pass_run_deadline().await;
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
+        .await
+        .expect("Python hung past run timeout")
+        .unwrap();
+    let error = recoverable(result, "Python timeout");
+    let partial = partial_result_of(&error).unwrap();
+    assert_eq!(partial["status"], "timed_out", "{partial}");
+    assert_eq!(partial["exit_code"], 124);
+    assert!(!partial["limit_hit"].is_null(), "{partial}");
+    assert_eq!(partial["error"], partial["limit_hit"], "{partial}");
+    assert!(partial["stdout"].as_str().unwrap().contains("fs_read:a"));
+    assert_eq!(partial["trace"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn python_parent_abort_stops_busy_loop() {
+    let abort = create_abort_signal();
+    // No run deadline, so only the abort can end the loop.
+    let task = start_busy_python(0, &abort).await;
     abort.set_ctrlc();
-    let result = tokio::time::timeout(Duration::from_secs(1), task)
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
         .await
         .expect("Python ignored parent abort")
         .unwrap();
-    assert!(start.elapsed() < Duration::from_secs(1));
     let error = fatal(result, "parent abort during Python");
     let partial = partial_result_of(&error).unwrap();
     assert_eq!(partial["status"], "cancelled", "{partial}");
