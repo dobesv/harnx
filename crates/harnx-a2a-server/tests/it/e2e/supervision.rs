@@ -5,7 +5,8 @@ use super::*;
 use crate::support::alice;
 use harnx_a2a_server::store::context::ContextSnapshot;
 use harnx_a2a_server::{runner::Runner, store::A2aStore};
-use harnx_runtime::NatsSession;
+use harnx_core::session::SessionLogEntry;
+use harnx_runtime::{nats_session_log::NatsSessionLog, NatsSession};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
 
@@ -200,6 +201,30 @@ async fn assert_restarted_reply_completion(
         reply["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED",
         "{reply}"
     );
+    // A replayed runner turn would repeat the text it streamed before parking.
+    assert_eq!(snapshot_text(&reply["result"]["task"]), "Before approval. ");
+    Ok(())
+}
+
+/// The restart must resume the approved handoff, not replay the runner's
+/// model call. The handoff starts the target agent, whose own request can land
+/// before or after the runner's task completes, so wait for it before counting.
+async fn assert_handed_off_once(server: &Server, storage_key: &str) -> Result<()> {
+    server.requested(2).await?;
+    assert_eq!(server.h.llm.runner_requests(), 1);
+    assert_eq!(
+        server.h.llm.requests.lock().len(),
+        2,
+        "the target must start exactly once"
+    );
+    let entries = NatsSessionLog::new_with_replicas(server.h.jetstream.clone(), storage_key, 1)
+        .load_events_latest_required_async()
+        .await?;
+    let handoffs = entries
+        .iter()
+        .filter(|(_, entry)| matches!(entry, SessionLogEntry::HandoffCommitted { .. }))
+        .count();
+    assert_eq!(handoffs, 1);
     Ok(())
 }
 
@@ -216,6 +241,5 @@ async fn recovery_hitl_sigkill_fleet_restart_while_parked_later_reply_completes(
         .await?
         .context("context")?;
     assert_preserved_admission(&state.before, &after);
-    assert_eq!(server.h.llm.requests.lock().len(), 1);
-    Ok(())
+    assert_handed_off_once(&restarted, state.session.storage_key()).await
 }
