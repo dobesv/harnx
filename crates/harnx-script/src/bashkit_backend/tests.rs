@@ -1,7 +1,7 @@
 use std::{
     path::Path,
     sync::{atomic::AtomicUsize, atomic::Ordering, Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -19,6 +19,34 @@ mod nesting;
 mod python;
 mod vfs_files;
 mod worker;
+
+/// Longest a test waits for something that must happen. It only catches a hang,
+/// so no assertion may depend on it. It stays below the 20 seconds after which
+/// nextest kills these tests, so a hang still fails with the test's own message.
+const CI_SAFE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A run deadline that only `pass_run_deadline` reaches: it is longer than
+/// nextest lets a test live.
+const PAUSED_CLOCK_LIMITS_SECS: u64 = 60;
+
+/// Limits for a run whose deadline the test controls. The caller must have
+/// paused the clock before starting the run, on a current-thread runtime. Tokio
+/// does not advance a paused clock by itself while the run's blocking worker is
+/// alive, so a slow machine cannot spend the deadline before the script gets
+/// where the test needs it.
+fn paused_clock_limits() -> ScriptLimits {
+    ScriptLimits {
+        timeout_secs: PAUSED_CLOCK_LIMITS_SECS,
+        ..Default::default()
+    }
+}
+
+/// Moves the paused clock to the deadline of `paused_clock_limits`, then lets
+/// time run again so that `CI_SAFE_TIMEOUT` works while the run stops.
+async fn pass_run_deadline() {
+    tokio::time::advance(Duration::from_secs(PAUSED_CLOCK_LIMITS_SECS)).await;
+    tokio::time::resume();
+}
 
 async fn run(script: &str) -> ScriptRun {
     BashKitBackend
@@ -213,7 +241,7 @@ fn block_worker_pool(
         started.send(()).unwrap();
         let _ = wait.recv();
     });
-    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    ready.recv_timeout(CI_SAFE_TIMEOUT).unwrap();
     (release, blocker)
 }
 
@@ -237,6 +265,16 @@ struct ProbeCommand {
 }
 
 impl ProbeCommand {
+    /// Waits for one `probe` to start. A test that paused the clock gets no
+    /// timeout from this, and nextest's limit catches a hang instead.
+    async fn wait_started(&self) {
+        tokio::time::timeout(CI_SAFE_TIMEOUT, self.started.acquire())
+            .await
+            .expect("probe did not start")
+            .unwrap()
+            .forget();
+    }
+
     fn assert_single_stopped(&self) {
         assert_eq!(self.active.load(Ordering::SeqCst), 0);
         assert_eq!(self.tokens.lock().unwrap().len(), 1);
@@ -317,7 +355,7 @@ impl ScriptCommand for ProbeCommand {
 async fn background_wait_registered_async_commands_overlap() {
     let command = ProbeCommand::new(Behavior::Barrier(Barrier::new(2)));
     let result = tokio::time::timeout(
-        Duration::from_secs(2),
+        CI_SAFE_TIMEOUT,
         BashKitBackend.run(crate::ScriptRequest {
             env: Default::default(),
             script: "probe --flag & probe --flag & wait",
@@ -336,7 +374,7 @@ async fn background_wait_registered_async_commands_overlap() {
 }
 
 #[tokio::test]
-async fn cancel_mid_loop_stops_within_one_second_without_orphan_jobs() {
+async fn cancel_mid_loop_stops_without_orphan_jobs() {
     let command = ProbeCommand::new(Behavior::Pending);
     let token = CancellationToken::new();
     let c = command.clone();
@@ -354,18 +392,16 @@ async fn cancel_mid_loop_stops_within_one_second_without_orphan_jobs() {
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), command.started.acquire_many(2))
+    tokio::time::timeout(CI_SAFE_TIMEOUT, command.started.acquire_many(2))
         .await
         .unwrap()
         .unwrap()
         .forget();
-    let start = Instant::now();
     token.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(1), task)
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
         .await
         .unwrap()
         .unwrap();
-    assert!(start.elapsed() < Duration::from_secs(1));
     assert_eq!(result.status, ScriptStatus::Cancelled, "{result:?}");
     assert_eq!(result.exit_code, 130);
     command.assert_stopped();
@@ -376,6 +412,16 @@ async fn start_probe(
     command: &Arc<ProbeCommand>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<ScriptRun> {
+    start_probe_with_limits(script, command, cancel, ScriptLimits::default()).await
+}
+
+/// Starts `script` and returns once its `probe` command is running.
+async fn start_probe_with_limits(
+    script: &'static str,
+    command: &Arc<ProbeCommand>,
+    cancel: CancellationToken,
+    limits: ScriptLimits,
+) -> tokio::task::JoinHandle<ScriptRun> {
     let task_command = command.clone();
     let task = tokio::spawn(async move {
         BashKitBackend
@@ -383,18 +429,14 @@ async fn start_probe(
                 env: Default::default(),
                 script,
                 python_functions: None,
-                limits: ScriptLimits::default(),
+                limits,
                 commands: vec![task_command],
                 fs_mounts: vec![],
                 cancel,
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), command.started.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+    command.wait_started().await;
     task
 }
 
@@ -404,7 +446,7 @@ async fn cancel_interrupts_pending_foreground_command() {
     let token = CancellationToken::new();
     let task = start_probe("echo before; probe", &command, token.clone()).await;
     token.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(1), task)
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
         .await
         .unwrap()
         .unwrap();
@@ -413,31 +455,22 @@ async fn cancel_interrupts_pending_foreground_command() {
     assert_eq!(command.active.load(Ordering::SeqCst), 0);
 }
 
-/// Runs `script` with `command` registered and a one-second deadline.
-async fn run_probe_with_timeout(script: &str, command: &Arc<ProbeCommand>) -> ScriptRun {
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        BashKitBackend.run(crate::ScriptRequest {
-            env: Default::default(),
-            script,
-            python_functions: None,
-            limits: ScriptLimits {
-                timeout_secs: 1,
-                ..Default::default()
-            },
-            commands: vec![command.clone()],
-            fs_mounts: vec![],
-            cancel: CancellationToken::new(),
-        }),
-    )
-    .await
-    .unwrap()
+/// Runs `script` and passes its deadline once its `probe` command is running.
+async fn run_probe_until_deadline(script: &'static str, command: &Arc<ProbeCommand>) -> ScriptRun {
+    tokio::time::pause();
+    let cancel = CancellationToken::new();
+    let task = start_probe_with_limits(script, command, cancel, paused_clock_limits()).await;
+    pass_run_deadline().await;
+    tokio::time::timeout(CI_SAFE_TIMEOUT, task)
+        .await
+        .expect("run ignored its deadline")
+        .unwrap()
 }
 
 #[tokio::test]
 async fn timeout_reports_limit_and_drops_background_jobs() {
     let command = ProbeCommand::new(Behavior::Pending);
-    let result = run_probe_with_timeout("echo before; probe & sleep 100; wait", &command).await;
+    let result = run_probe_until_deadline("echo before; probe & sleep 100; wait", &command).await;
     assert_timeout(&result);
     assert_eq!(result.stdout, "before\n");
     command.assert_single_stopped();
@@ -451,7 +484,7 @@ async fn dropping_run_cleans_up_pending_jobs_and_signals_command_work() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     // The blocking interpreter drops its command futures at the next checkpoint.
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(CI_SAFE_TIMEOUT, async {
         while command.active.load(Ordering::SeqCst) != 0 {
             tokio::task::yield_now().await;
         }

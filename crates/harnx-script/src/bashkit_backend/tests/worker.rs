@@ -9,7 +9,7 @@ impl Drop for PanicOnDrop {
     }
 }
 
-struct PanicDuringCleanup;
+struct PanicDuringCleanup(Arc<Semaphore>);
 
 #[async_trait]
 impl ScriptCommand for PanicDuringCleanup {
@@ -26,30 +26,15 @@ impl ScriptCommand for PanicDuringCleanup {
         // Cancellation drops this pending future. Panic then, rather than race
         // a timer against the host deadline.
         let _guard = PanicOnDrop;
+        self.0.add_permits(1);
         std::future::pending().await
     }
 }
 
-#[tokio::test]
-async fn timeout_preserves_worker_panic_diagnostic() {
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        BashKitBackend.run(crate::ScriptRequest {
-            env: Default::default(),
-            script: "panic_during_cleanup",
-            python_functions: None,
-            limits: ScriptLimits {
-                timeout_secs: 1,
-                ..Default::default()
-            },
-            commands: vec![Arc::new(PanicDuringCleanup)],
-            fs_mounts: vec![],
-            cancel: CancellationToken::new(),
-        }),
-    )
-    .await
-    .expect("panicking worker must be joined after timeout");
-    assert_timeout(&result);
+/// Asserts that a run which panicked while its deadline stopped it is a timeout
+/// that still says what panicked.
+fn assert_timeout_with_panic_diagnostic(result: &ScriptRun) {
+    assert_timeout(result);
     let diagnostic = result.error.as_deref().expect("worker panic diagnostic");
     assert!(diagnostic.contains("script worker failed:"), "{result:?}");
     assert!(
@@ -60,16 +45,73 @@ async fn timeout_preserves_worker_panic_diagnostic() {
     assert_ne!(result.error, result.limit_hit);
 }
 
+fn panicking_cleanup_request(started: &Arc<Semaphore>) -> crate::ScriptRequest<'static> {
+    crate::ScriptRequest {
+        env: Default::default(),
+        script: "panic_during_cleanup",
+        python_functions: None,
+        limits: paused_clock_limits(),
+        commands: vec![Arc::new(PanicDuringCleanup(started.clone()))],
+        fs_mounts: vec![],
+        cancel: CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn timeout_preserves_worker_panic_diagnostic() {
+    tokio::time::pause();
+    let started = Arc::new(Semaphore::new(0));
+    let request = panicking_cleanup_request(&started);
+    let task = tokio::spawn(async move { BashKitBackend.run(request).await });
+    started.acquire().await.unwrap().forget();
+    pass_run_deadline().await;
+    // With RUST_BACKTRACE set, the panic resolves a debug build's symbols
+    // before the worker ends, which takes seconds on a busy machine.
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
+        .await
+        .expect("panicking worker must be joined after timeout")
+        .unwrap();
+    assert_timeout_with_panic_diagnostic(&result);
+}
+
+#[tokio::test]
+async fn timeout_is_reported_when_the_worker_panics_before_the_parent_sees_the_deadline() {
+    tokio::time::pause();
+    let started = Arc::new(Semaphore::new(0));
+    let mut run = Box::pin(BashKitBackend.run(panicking_cleanup_request(&started)));
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    started.acquire().await.unwrap().forget();
+    pass_run_deadline().await;
+    // BashKit times the run out by itself. Leave the parent unpolled until the
+    // worker has gone, so the parent never gets to stop the run.
+    wait_for_idle_workers().await;
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, run)
+        .await
+        .expect("panicking worker must be joined after timeout");
+    assert_timeout_with_panic_diagnostic(&result);
+}
+
+/// Waits until every worker has returned its admission permit, which it does
+/// when it leaves its blocking closure.
+async fn wait_for_idle_workers() {
+    use crate::bashkit_backend::worker::{ADMISSION, MAX_SCRIPT_WORKERS};
+    while ADMISSION[0].available_permits() != MAX_SCRIPT_WORKERS {
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn completed_run_is_not_reclassified_when_parent_resumes_after_deadline() {
+    tokio::time::pause();
     let mut run = Box::pin(BashKitBackend.run(crate::ScriptRequest {
         env: Default::default(),
         script: "echo completed",
         python_functions: None,
-        limits: ScriptLimits {
-            timeout_secs: 1,
-            ..Default::default()
-        },
+        limits: paused_clock_limits(),
         commands: vec![],
         fs_mounts: vec![],
         cancel: CancellationToken::new(),
@@ -81,16 +123,8 @@ async fn completed_run_is_not_reclassified_when_parent_resumes_after_deadline() 
     );
     // Don't poll the parent while the interpreter completes. Returning its
     // admission permit proves it has left the blocking closure, without sleeps.
-    tokio::time::timeout(Duration::from_millis(900), async {
-        while crate::bashkit_backend::worker::ADMISSION[0].available_permits()
-            != crate::bashkit_backend::worker::MAX_SCRIPT_WORKERS
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    wait_for_idle_workers().await;
+    pass_run_deadline().await;
     let result = run.await;
     assert_eq!(result.status, ScriptStatus::Ok, "{result:?}");
     assert_eq!(result.stdout, "completed\n");
@@ -129,9 +163,7 @@ async fn admission_wait_observes_cancel_and_deadline_without_starting_script() {
         if !timed_out {
             token.cancel();
         }
-        let result = tokio::time::timeout(Duration::from_secs(2), run)
-            .await
-            .unwrap();
+        let result = tokio::time::timeout(CI_SAFE_TIMEOUT, run).await.unwrap();
         assert!(result.stdout.is_empty());
         if timed_out {
             assert_timeout(&result);
@@ -180,7 +212,7 @@ fn cancelled_queued_closures_retain_admission_until_blocking_pool_drains() {
     drop(release);
     runtime.block_on(blocker).unwrap();
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(CI_SAFE_TIMEOUT, async {
             while ADMISSION[0].available_permits() != MAX_SCRIPT_WORKERS {
                 tokio::task::yield_now().await;
             }

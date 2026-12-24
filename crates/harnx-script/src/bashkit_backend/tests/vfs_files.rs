@@ -4,7 +4,7 @@ use super::*;
 
 async fn run_with(script: &str, limits: ScriptLimits, fs_mounts: Vec<FsMount>) -> ScriptRun {
     tokio::time::timeout(
-        Duration::from_secs(5),
+        CI_SAFE_TIMEOUT,
         BashKitBackend.run(crate::ScriptRequest {
             env: Default::default(),
             script,
@@ -86,7 +86,7 @@ async fn cancelled_run_lists_nothing() {
     let token = CancellationToken::new();
     let task = start_probe("echo x > /tmp/a; probe", &command, token.clone()).await;
     token.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(1), task)
+    let result = tokio::time::timeout(CI_SAFE_TIMEOUT, task)
         .await
         .unwrap()
         .unwrap();
@@ -99,7 +99,7 @@ async fn cancelled_run_lists_nothing() {
 #[tokio::test]
 async fn timed_out_run_lists_nothing() {
     let command = ProbeCommand::new(Behavior::Pending);
-    let result = run_probe_with_timeout("echo x > /tmp/a; probe", &command).await;
+    let result = run_probe_until_deadline("echo x > /tmp/a; probe", &command).await;
     assert_timeout(&result);
     command.assert_single_stopped();
     assert!(result.vfs_files.is_empty(), "{result:?}");

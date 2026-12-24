@@ -90,6 +90,8 @@ pub(crate) struct RunControl {
     fatal: Mutex<Option<String>>,
     flag: OnceLock<Arc<AtomicBool>>,
     host_stopped: AtomicBool,
+    /// When the worker left its blocking closure, by returning or by panicking.
+    ended: OnceLock<tokio::time::Instant>,
     /// The run's root filesystem, listed after the run for leftover files.
     fs: Arc<InMemoryFs>,
     // Admission depth inherited by runs started from this run's host callbacks.

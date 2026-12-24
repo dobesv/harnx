@@ -138,7 +138,7 @@ async fn nesting_eight_concurrent_roots_past_eight_levels_completes() {
             CancellationToken::new(),
         ));
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(CI_SAFE_TIMEOUT, async {
         while let Some(result) = tasks.join_next().await {
             let result = result.unwrap();
             assert_eq!(result.status, ScriptStatus::Ok, "{result:?}");
@@ -153,7 +153,7 @@ async fn nesting_eight_concurrent_roots_past_eight_levels_completes() {
 async fn nesting_python_host_awaits_and_explicit_spawn_scope_keep_depth() {
     for mode in [Mode::Python, Mode::Spawned, Mode::Background] {
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            CI_SAFE_TIMEOUT,
             chain(11, mode, None, CancellationToken::new()),
         )
         .await
@@ -166,7 +166,7 @@ async fn nesting_python_host_awaits_and_explicit_spawn_scope_keep_depth() {
 #[tokio::test]
 async fn nesting_max_depth_returns_error_without_waiting_and_restores_context() {
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
+        CI_SAFE_TIMEOUT,
         chain(
             MAX_SCRIPT_NESTING,
             Mode::Bash,
@@ -186,7 +186,7 @@ async fn nesting_max_depth_returns_error_without_waiting_and_restores_context() 
         "{result:?}"
     );
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
+        CI_SAFE_TIMEOUT,
         chain(
             MAX_SCRIPT_NESTING - 1,
             Mode::Bash,

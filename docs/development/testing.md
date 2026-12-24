@@ -107,6 +107,16 @@ handlers stall would fire its own timeouts. Run that test on real time with a
 timeout far longer than the test, passed in through the same layering (in
 `crates/harnx-github-pr-tools/src/webhook/http.rs`, `bound(handler, timeout)`).
 
+For a script run that has to time out, don't race a short real deadline against
+the script's start-up: a stalled machine can spend the whole deadline before the
+script has printed anything. Tokio does not advance a paused clock by itself
+while a `spawn_blocking` task is alive on a current-thread runtime, and a script
+run is one. So pause the clock, start the run, wait until the script signals that
+it got where the test needs it, then advance past the deadline
+(`pass_run_deadline` in `crates/harnx-script/src/bashkit_backend/tests.rs` and
+`crates/harnx-runtime/src/bash_provider/tests.rs`). Python's own time limit runs
+on real time, so give such a run a long `timeout_secs`.
+
 ### Broker-backed tests and wall-clock margins
 
 Group membership is by test name, not by what the test does: the `broker-e2e` override in
