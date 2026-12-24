@@ -32,6 +32,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 pub use size::human_size;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tree_sitter::{Language, Node, ParseOptions, Parser, Tree};
 
@@ -45,9 +46,25 @@ const MAX_QUALIFIED_BYTES: usize = 1024;
 // v3: data rows carry counts/sizes, Markdown fences become `code` entries,
 // NDJSON and mixed prose/JSON formats exist, and wide data is depth-limited.
 const INDEX_VERSION: &str = "v3";
-pub(crate) const PARSE_BUDGET: Duration = Duration::from_secs(2);
+const PARSE_BUDGET: Duration = Duration::from_secs(2);
+static PARSE_BUDGET_MILLIS: AtomicU64 = AtomicU64::new(PARSE_BUDGET.as_millis() as u64);
 const ID_HASH_HEX: usize = 32;
 const ID_PREFIX_BYTES: usize = INDEX_VERSION.len() + 1 + ID_HASH_HEX;
+
+/// When a parse that starts now has to stop.
+pub(crate) fn parse_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(PARSE_BUDGET_MILLIS.load(Ordering::Relaxed))
+}
+
+/// Change the parse time budget for the whole process. The budget is wall-clock
+/// time, so on a loaded machine a test that indexes megabytes can run out of it.
+/// Production code keeps the default.
+// qual:test_helper — only tests change the budget.
+#[doc(hidden)]
+pub fn set_parse_budget_for_tests(budget: Duration) {
+    let millis = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+    PARSE_BUDGET_MILLIS.store(millis, Ordering::Relaxed);
+}
 
 /// A structural source format. Data formats (`Json`, `Yaml`, `Ndjson`, `Mixed`)
 /// are addressed with JSON Pointers; the others with qualified names.
@@ -157,6 +174,8 @@ pub struct Index {
     pub entries: Vec<Entry>,
     pub complete: bool,
     pub notes: Vec<String>,
+    /// The time budget ran out, so parsing the same source again may find more.
+    timed_out: bool,
     line_starts: Vec<usize>,
 }
 
@@ -182,7 +201,7 @@ pub fn parse(format: Format, source: &str, snapshot: String) -> Result<Index, St
     if snapshot != self::snapshot(format, source) {
         return Err("Structural snapshot does not match source, format or index version".into());
     }
-    let deadline = Instant::now() + PARSE_BUDGET;
+    let deadline = parse_deadline();
     let mut index = Index::new(format, snapshot, source);
     if format == Format::Mixed {
         mixed::extract_mixed(source, &mut index, deadline);
@@ -202,6 +221,7 @@ pub fn parse(format: Format, source: &str, snapshot: String) -> Result<Index, St
             markdown::finish_sections(source, &mut index.entries);
         }
     }
+    index.timed_out = Instant::now() > deadline;
     // Line offsets are needed only while extracting ranges, not in the cache.
     index.line_starts = Vec::new();
     Ok(index)
@@ -297,6 +317,7 @@ impl Index {
             entries: Vec::new(),
             complete: true,
             notes: Vec::new(),
+            timed_out: false,
             line_starts: std::iter::once(0)
                 .chain(source.match_indices('\n').map(|(i, _)| i + 1))
                 .collect(),

@@ -4774,6 +4774,7 @@ dependencies = [
  "harnx-core",
  "harnx-metrics",
  "harnx-nats-common",
+ "harnx-structure",
  "harnx-test-bins",
  "harnx-toolset",
  "harnx-toolset-server",

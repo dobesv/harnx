@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ensure_active_wakes_extends_and_records_activity() {
     let api = Arc::new(MockApi::default());
     api.insert(record(
@@ -23,7 +23,7 @@ async fn ensure_active_wakes_extends_and_records_activity() {
     assert_eq!(state.activity_updates, ["claim-2", "claim-2"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ensure_active_waits_for_a_pod_ip_after_readiness() {
     let api = Arc::new(MockApi::default());
     let mut without_ip = record("claim-ip", Some(1), None, Utc::now());
@@ -41,7 +41,7 @@ async fn ensure_active_waits_for_a_pod_ip_after_readiness() {
     assert_eq!(ip, "10.0.0.8");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ensure_active_retries_transient_errors_during_each_wait_phase() {
     let api = Arc::new(MockApi::default());
     let pending = pending_record("claim-retry");
@@ -229,7 +229,7 @@ async fn ensure_active_reports_missing_sandboxes_as_a_typed_not_found() {
 /// A claim deleted while its sandbox is waking must surface from the
 /// readiness poll (`wait_until_ready`) as the typed not-found error, so an
 /// ambient connect can still recover (#2840).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_claim_deleted_mid_wake_reports_a_typed_not_found() {
     let api = Arc::new(MockApi::default());
     api.state

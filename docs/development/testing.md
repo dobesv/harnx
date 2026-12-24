@@ -154,6 +154,15 @@ shapes caused 23 of 31 CI failures in one sample of 100 runs. The `ci` profile's
 hang, so an in-test backstop only has to beat 240s and say something more useful
 than a SIGKILL would.
 
+Two shorter limits hide inside these tests. An async-nats client gives up on a
+request after 10 seconds unless `ConnectOptions::request_timeout` says
+otherwise, whatever longer `tokio::time::timeout` wraps the call. And
+`harnx-structure` indexes a document for at most 2 seconds of wall-clock time,
+which a loaded machine can spend on a few megabytes in a debug build. A test that
+checks what such an outline holds calls
+`harnx_structure::set_parse_budget_for_tests` first
+(`crates/harnx-attachment-tools/tests/it/nats_large_data.rs`).
+
 Driving tool calls through the real NATS tool path (`eval_tool_calls` against a
 tool-server subprocess such as `harnx-plans-tools`) costs ~20–30 ms per call
 in debug builds on Linux (including ~5 ms if `build_tool_eval_context` runs

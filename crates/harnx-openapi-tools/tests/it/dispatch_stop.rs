@@ -64,13 +64,14 @@ fn assert_stop_error(payload: &Value, message: &str) {
 }
 
 async fn wait_for_requests(requests: &Arc<Mutex<Vec<RecordedRequest>>>, count: usize) {
-    for _ in 0..600 {
-        if requests.lock().unwrap().len() >= count {
-            return;
+    // Only a guard against a hang; a loaded machine can take seconds.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while requests.lock().unwrap().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("upstream never recorded {count} requests");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("upstream never recorded {count} requests"));
 }
 
 /// One-request-per-connection local server that records the request and then
@@ -315,17 +316,20 @@ async fn invocation_deadline_times_out_recoverably_without_sixty_second_wait() {
     // The server never answers, so only the dispatcher's overall invocation
     // deadline ends this call. The seam shortens it below the client's own
     // 30 s window; production keeps the 60 s default pinned in
-    // `dispatch::stop_policy_tests`.
+    // `dispatch::stop_policy_tests`. It still leaves a slow machine time to
+    // send the request, and the paused clock then skips the rest of it.
     let api = HangingApi::spawn(false).await;
     let mut dispatcher = Dispatcher::new(ping_catalog(), stop_config(api.port)).unwrap();
-    dispatcher.set_invocation_timeout_for_tests(Duration::from_millis(400));
-
-    let payload = recoverable(
+    dispatcher.set_invocation_timeout_for_tests(Duration::from_secs(20));
+    let invocation = tokio::spawn(async move {
         dispatcher
             .invoke("ping", json!({}), CancellationToken::new())
             .await
-            .unwrap_err(),
-    );
+    });
+    wait_for_requests(&api.requests, 1).await;
+    tokio::time::pause();
+
+    let payload = recoverable(invocation.await.unwrap().unwrap_err());
     assert_stop_error(&payload, "API invocation timed out");
     assert_eq!(
         api.request_count(),

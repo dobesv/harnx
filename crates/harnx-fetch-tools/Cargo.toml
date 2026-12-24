@@ -33,6 +33,7 @@ tokio-util = { workspace = true }
 [dev-dependencies]
 harnx-blob-store = { path = "../harnx-blob-store" }
 harnx-attachment-tools = { path = "../harnx-attachment-tools" }
+harnx-structure = { path = "../harnx-structure" }
 harnx-test-bins = { path = "../harnx-test-bins" }
 sha2 = { workspace = true }
 reqwest = { workspace = true }

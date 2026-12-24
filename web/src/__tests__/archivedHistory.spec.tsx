@@ -33,6 +33,15 @@ vi.mock('../api', async (importOriginal) => {
   };
 });
 
+// React shows a loaded page before it runs the effect that recovers focus, so
+// seeing the page's text doesn't mean focus has moved yet.
+async function expectFocusRecoveredToContent(dialog: HTMLElement) {
+  await waitFor(() => {
+    expect(document.activeElement).toHaveClass('archived-history-content');
+  });
+  expect(dialog.contains(document.activeElement)).toBe(true);
+}
+
 describe('ArchivedHistoryViewer (D4 browse-back)', () => {
   const mockGetSessionHistory = vi.mocked(api.getSessionHistory);
 
@@ -114,9 +123,10 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
 
     expect(screen.getByText('Loading archived history…')).toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(screen.getByText('History before compaction 15')).toBeInTheDocument();
-    });
+    // The title already shows while the page loads, so wait for the page itself.
+    // Its messages: synthetic compaction marker in earlier window + user message.
+    expect(await screen.findByTestId('archived-compaction-marker')).toBeInTheDocument();
+    expect(screen.getByText('History before compaction 15')).toBeInTheDocument();
 
     expect(mockGetSessionHistory).toHaveBeenCalledWith(
       'coder',
@@ -126,9 +136,6 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
       },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-
-    // Check message rendering (synthetic compaction marker in earlier window + user message)
-    expect(screen.getByTestId('archived-compaction-marker')).toBeInTheDocument();
     expect(
       screen.getByText('Implement the shared transcript view and verify paging.'),
     ).toBeInTheDocument();
@@ -229,9 +236,7 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
     });
 
     // Active element must not be document.body, and must be the content container with class archived-history-content
-    expect(document.activeElement).not.toBe(document.body);
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    expect(document.activeElement).toHaveClass('archived-history-content');
+    await expectFocusRecoveredToContent(dialog);
 
     // Now click Previous page
     const prevBtn = screen.getByRole('button', { name: 'Previous page' });
@@ -247,9 +252,7 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
     });
 
     // Active element must remain inside the dialog on the content container
-    expect(document.activeElement).not.toBe(document.body);
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    expect(document.activeElement).toHaveClass('archived-history-content');
+    await expectFocusRecoveredToContent(dialog);
   });
 
   it('recovers focus to the content container when paging fails with an error', async () => {
@@ -280,9 +283,7 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
     });
 
     // Focus must not drop to body; it must recover to archived-history-content
-    expect(document.activeElement).not.toBe(document.body);
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    expect(document.activeElement).toHaveClass('archived-history-content');
+    await expectFocusRecoveredToContent(dialog);
   });
 
   it('walks back through 2 compactions to the first message (nested compaction walk) and goes back', async () => {
@@ -312,13 +313,10 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
     // Click "Show earlier history" on earlier marker inside the viewer
     fireEvent.click(screen.getByTestId('archived-earlier-history-btn'));
 
-    // Loads window before 5
-    await waitFor(
-      () => {
-        expect(screen.getByText('History before compaction 5')).toBeInTheDocument();
-      },
-      { timeout: 2000 },
-    );
+    // Loads window before 5. The title changes before the page has loaded, so
+    // wait for the first prompt from the fixture.
+    expect(await screen.findByText('Inspect the session log format.')).toBeInTheDocument();
+    expect(screen.getByText('History before compaction 5')).toBeInTheDocument();
 
     expect(mockGetSessionHistory).toHaveBeenCalledWith(
       'coder',
@@ -329,8 +327,7 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
 
-    // Contains first prompt and first reply from fixture
-    expect(screen.getByText('Inspect the session log format.')).toBeInTheDocument();
+    // Contains the first reply from the fixture too
     expect(
       screen.getByText('Tool calls and results are separate log entries.'),
     ).toBeInTheDocument();
@@ -419,7 +416,8 @@ describe('ArchivedHistoryViewer (D4 browse-back)', () => {
     // Initial focus lands on close button
     expect(document.activeElement).toBe(closeBtn);
 
-    const nextPageBtn = screen.getByRole('button', { name: 'Next page' });
+    // The dialog opens before its page has loaded.
+    const nextPageBtn = await screen.findByRole('button', { name: 'Next page' });
 
     // Focus last focusable element in dialog (next page button)
     nextPageBtn.focus();

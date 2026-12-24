@@ -14,6 +14,13 @@ fn user(i: usize) -> String {
     .to_string()
 }
 
+/// These tests check what the outline of a large source holds, not how fast it
+/// is built, and a loaded machine can need more than the default budget.
+fn allow_slow_parsing() {
+    harnx_core::require_nextest();
+    harnx_structure::set_parse_budget_for_tests(std::time::Duration::from_secs(120));
+}
+
 async fn put(ctx: &TestContext, n: u64, source: &str, mime: &str) -> String {
     let url = media_url(&format!("{n:064x}"));
     put_media(&ctx.store, &url, source.as_bytes(), mime)
@@ -46,6 +53,7 @@ fn row_id(text: &str, path: &str) -> String {
 
 #[tokio::test]
 async fn large_json_array_previews_and_selects_records_past_the_entry_budget() {
+    allow_slow_parsing();
     let Some(ctx) = TestContext::start().await else {
         return;
     };
@@ -124,6 +132,7 @@ async fn large_json_array_previews_and_selects_records_past_the_entry_budget() {
 
 #[tokio::test]
 async fn large_ndjson_stream_outlines_and_selects_every_record() {
+    allow_slow_parsing();
     let Some(ctx) = TestContext::start().await else {
         return;
     };

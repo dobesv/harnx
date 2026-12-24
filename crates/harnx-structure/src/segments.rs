@@ -7,7 +7,7 @@
 //! `[INFO] started` stays text. JSON that starts mid-line is not segmented.
 use crate::data::{self, note};
 use crate::resolve::is_heading;
-use crate::{line_at, parse_tree, Entry, Format, Index, PARSE_BUDGET};
+use crate::{line_at, parse_deadline, parse_tree, Entry, Format, Index};
 use serde::de::IgnoredAny;
 use std::ops::Range;
 use std::time::Instant;
@@ -38,7 +38,7 @@ pub(crate) fn is_ndjson(source: &str) -> bool {
 
 /// True when at least one line starts a complete JSON object or array.
 pub(crate) fn has_json_segment(source: &str) -> bool {
-    let deadline = Instant::now() + PARSE_BUDGET;
+    let deadline = parse_deadline();
     let mut pos = 0;
     while pos < source.len() {
         if Instant::now() > deadline {
@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     fn spans(source: &str) -> Vec<(&'static str, &str)> {
-        segment(source, Instant::now() + PARSE_BUDGET)
+        segment(source, parse_deadline())
             .unwrap()
             .into_iter()
             .map(|segment| match segment {
