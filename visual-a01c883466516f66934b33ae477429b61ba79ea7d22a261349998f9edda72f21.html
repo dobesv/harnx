@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>harnx-review: Open pull request after approval (mockup, #3703)</title>
+<style>
+/* Tokens and rules copied from review-web/src/styles/review.css (light theme) */
+:root{--rv-bg:#f6f8fa;--rv-surface:#fff;--rv-surface-muted:#f3f4f6;--rv-border:#d0d7de;--rv-text:#1f2328;--rv-text-muted:#59636e;--rv-accent:#0969da;--rv-accent-hover:#0550ae;--rv-accent-contrast:#fff;--rv-success:#1a7f37;--rv-success-bg:rgba(26,127,55,.12);--rv-success-border:rgba(26,127,55,.35);--rv-font-sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--rv-font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+body{font-family:var(--rv-font-sans);font-size:14px;line-height:1.5;color:var(--rv-text);background:var(--rv-bg);margin:0;padding:24px;max-width:1000px}
+h1{font-size:18px;margin:0 0 4px} .note{color:var(--rv-text-muted);font-size:13px;margin:0 0 20px}
+h3{font-size:13px;margin:24px 0 8px;color:var(--rv-text-muted);text-transform:uppercase;letter-spacing:.04em}
+.rv-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 12px;border-radius:6px;border:1px solid transparent;font-weight:500;text-decoration:none;cursor:pointer;white-space:nowrap;font-size:14px;font-family:inherit}
+.rv-btn-sm{padding:4px 10px;font-size:12px}
+.rv-btn-primary{background:var(--rv-accent);color:var(--rv-accent-contrast)}
+.rv-btn-secondary{background:var(--rv-surface-muted);border-color:var(--rv-border);color:var(--rv-text)}
+.rv-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent}
+.rv-badge-ready{color:var(--rv-success);background:var(--rv-success-bg);border-color:var(--rv-success-border)}
+.rv-badge-draft,.rv-badge-muted{color:var(--rv-text-muted);background:var(--rv-surface-muted);border-color:var(--rv-border)}
+.rv-submit-bar{padding:12px 16px;border-radius:8px;background:var(--rv-surface);border:1px solid var(--rv-border);display:flex;flex-direction:column;gap:10px}
+.rv-submit-main{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.rv-submit-title-row{display:flex;align-items:center;gap:8px}
+.rv-submit-title{margin:0;font-size:15px;font-weight:600}
+.rv-submit-help{margin:2px 0 0;font-size:12px;color:var(--rv-text-muted);max-width:520px}
+.rv-submit-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.rv-reviewers-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px}
+.rv-reviewers-label{color:var(--rv-text-muted);font-weight:600}
+.rv-reviewer-chip{padding:2px 8px;border-radius:999px;background:var(--rv-surface-muted);border:1px solid var(--rv-border)}
+.hdr{display:flex;align-items:center;gap:12px;background:var(--rv-surface);border:1px solid var(--rv-border);border-radius:8px;padding:10px 16px}
+.pill{font-family:var(--rv-font-mono);font-size:12px;background:var(--rv-surface-muted);border:1px solid var(--rv-border);border-radius:999px;padding:2px 10px}
+.new{outline:2px dashed #bf3989;outline-offset:3px}
+.legend{font-size:12px;color:#bf3989}
+</style></head><body>
+<h1>Open pull request after approval (#3703)</h1>
+<p class="note">Static mockup. Styles come from <code>review-web/src/styles/review.css</code>; markup follows <code>SubmitBar.tsx</code> and <code>HeaderBar.tsx</code>. <span class="legend">Dashed outline = new element.</span></p>
+
+<h3>1. Header after PR 1: a SHA-only link now shows the inferred branch and Open PR</h3>
+<div class="hdr"><strong>dobesv/harnx</strong>
+<span class="pill">main ... <span class="new">dobesv/review-open-pr</span></span>
+<span style="flex:1"></span>
+<a class="rv-btn rv-btn-secondary new" href="#">Open PR</a></div>
+<p class="note">Before: the pill read <code>main ... 240a3a5</code> and no PR action appeared.</p>
+
+<h3>2. Approval area, pushed commit, not yet approved (unchanged)</h3>
+<section class="rv-submit-bar"><div class="rv-submit-main"><div><div class="rv-submit-title-row"><h2 class="rv-submit-title">Agent Polling Readiness</h2><span class="rv-badge rv-badge-draft">Not ready</span></div>
+<p class="rv-submit-help">Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.</p></div>
+<div class="rv-submit-controls"><button class="rv-btn rv-btn-primary">Submit approval (0 comments)</button></div></div></section>
+
+<h3>3. Approval saved, no PR yet: primary "Open pull request" link (new tab)</h3>
+<section class="rv-submit-bar"><div class="rv-submit-main"><div><div class="rv-submit-title-row"><h2 class="rv-submit-title">Agent Polling Readiness</h2><span class="rv-badge rv-badge-ready">Ready (approved, 0 comments)</span></div>
+<p class="rv-submit-help">Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.</p></div>
+<div class="rv-submit-controls"><button class="rv-btn rv-btn-primary" disabled style="opacity:.6">Already ready (0)</button>
+<a class="rv-btn rv-btn-primary new" href="#">Open pull request</a></div></div>
+<div class="rv-reviewers-row"><span class="rv-reviewers-label">Ready reviewers:</span><span class="rv-reviewer-chip">dobesv: approved (0 comments)</span></div></section>
+<p class="note">href = <code>comparison.pr.open_url</code>, e.g. <code>https://github.com/dobesv/harnx/compare/main...dobesv%2Freview-open-pr?expand=1</code></p>
+
+<h3>4. Approval saved, PR already exists: secondary link to it</h3>
+<section class="rv-submit-bar"><div class="rv-submit-main"><div><div class="rv-submit-title-row"><h2 class="rv-submit-title">Agent Polling Readiness</h2><span class="rv-badge rv-badge-ready">Ready (approved, 0 comments)</span></div></div>
+<div class="rv-submit-controls"><button class="rv-btn rv-btn-primary" disabled style="opacity:.6">Already ready (0)</button>
+<a class="rv-btn rv-btn-secondary new" href="#">PR #3712 (open)</a></div></div></section>
+
+<h3>5. Approval saved, branch moved past the reviewed commit: existing muted badge, no link</h3>
+<section class="rv-submit-bar"><div class="rv-submit-main"><div><div class="rv-submit-title-row"><h2 class="rv-submit-title">Agent Polling Readiness</h2><span class="rv-badge rv-badge-ready">Ready (approved, 0 comments)</span></div></div>
+<div class="rv-submit-controls"><button class="rv-btn rv-btn-primary" disabled style="opacity:.6">Already ready (0)</button>
+<span class="rv-badge rv-badge-muted new" title="Remote branch moved past this pinned commit">Branch moved past pin</span></div></div></section>
+
+<h3>Not shown at all</h3>
+<p class="note">Ready with comments selected (not an approval); plan reviews; worktree reviews; branch not determinable (several branches at the commit, or only the default branch); PR lookup unavailable.</p>
+</body></html>
