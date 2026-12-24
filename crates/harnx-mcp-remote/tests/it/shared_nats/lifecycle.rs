@@ -9,7 +9,9 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 
-use super::fixture::{first_text, ok, recoverable, text_args, Broker, Launch, DEADLINE};
+use super::fixture::{
+    first_text, ok, poll_until, recoverable, text_args, Broker, Launch, DEADLINE,
+};
 use super::upstream::MockUpstream;
 use crate::common::proxy_binary_path;
 
@@ -116,10 +118,15 @@ async fn session_loss_fails_once_without_replay_then_reconnects() -> Result<()> 
     let (mut remote, _registration) = Launch::new("recovery", &["--url", &upstream.url])
         .start(&broker)
         .await?;
+    let sessions_before = state.initialize_count.load(Ordering::SeqCst);
 
     ok(remote.call(&broker, "echo", text_args("before")).await?)?;
     assert_eq!(state.tool_posts.load(Ordering::SeqCst), 1);
-    let sessions_before = state.initialize_count.load(Ordering::SeqCst);
+    assert_eq!(
+        state.initialize_count.load(Ordering::SeqCst),
+        sessions_before,
+        "the first call must use the session startup listed tools on"
+    );
 
     state.expire_next_tool_post.store(true, Ordering::SeqCst);
     let error = recoverable(remote.call(&broker, "echo", text_args("lost")).await?)?;
@@ -256,18 +263,6 @@ async fn failed_reconnect_is_safe_and_shared_by_queued_callers() -> Result<()> {
     Ok(())
 }
 
-/// Poll `condition` every 20 ms until it holds or [`DEADLINE`] passes.
-async fn poll_until(condition: impl Fn() -> bool) -> bool {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    while tokio::time::Instant::now() < deadline {
-        if condition() {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    condition()
-}
-
 fn assert_reconnect_error_is_safe(error: &str) {
     assert!(
         error.contains("reconnect to the remote MCP server failed"),
@@ -277,9 +272,10 @@ fn assert_reconnect_error_is_safe(error: &str) {
 }
 
 /// A non-OAuth startup connect that fails (the upstream's `initialize`
-/// echoes the bearer) exits before registering, without the bearer in its
-/// diagnostic. The redaction itself is unit-tested in `shared_nats::toolset`:
-/// rmcp drops the upstream's text from this particular connect error.
+/// echoes the bearer) is retried without registering, and no retry warning
+/// carries the bearer. The redaction itself is unit-tested in
+/// `shared_nats::toolset`: rmcp drops the upstream's text from this
+/// particular connect error.
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_failure_does_not_leak_the_configured_bearer() -> Result<()> {
     harnx_core::require_nextest();
@@ -289,24 +285,47 @@ async fn startup_failure_does_not_leak_the_configured_bearer() -> Result<()> {
     let upstream = MockUpstream::spawn().await?;
     upstream.state.fail_initialize.store(true, Ordering::SeqCst);
     let bearer = "startup-bearer-77d0";
-    let remote = Launch::new(
+    let mut remote = Launch::new(
         "startup-redaction",
         &["--url", &upstream.url, "--bearer-token", bearer],
     )
     .spawn(&broker)?;
-    let (status, stderr) = remote.exit().await?;
-    assert!(!status.success(), "startup must fail: {stderr}");
-    assert!(
-        upstream.state.initialize_count.load(Ordering::SeqCst) >= 1,
-        "startup must have reached the failing initialize: {stderr}"
-    );
-    assert!(stderr.contains("start shared NATS mode"), "{stderr}");
-    assert!(!stderr.contains(bearer), "{stderr}");
+    remote
+        .wait_for_stderr("remote MCP startup attempt", 2, DEADLINE)
+        .await?;
     assert!(
         broker.registry_keys().await?.is_empty(),
         "nothing may be registered"
     );
+    let stderr = remote.shutdown().await?;
+    assert!(
+        upstream.state.initialize_count.load(Ordering::SeqCst) >= 2,
+        "startup must have retried the failing initialize: {stderr}"
+    );
+    assert!(stderr.contains("start shared NATS mode"), "{stderr}");
+    assert!(!stderr.contains(bearer), "{stderr}");
     upstream.shutdown().await;
+    Ok(())
+}
+
+/// A malformed NATS environment is a configuration error, not an outage:
+/// it still exits at once instead of entering the startup retries.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_nats_environment_exits_without_retrying() -> Result<()> {
+    harnx_core::require_nextest();
+    let scope = harnx_core::instance::ServerScope::new();
+    let output = run_bare(
+        &["--url", "http://127.0.0.1:9/mcp", "--name", "bad-env"],
+        &[
+            ("HARNX_SERVER_SCOPE", scope.as_str()),
+            ("HARNX_NATS_URL", "nats://127.0.0.1:9"),
+            ("HARNX_NATS_REPLICAS", "bogus"),
+        ],
+    )
+    .await?;
+    let stderr = failed_stderr(&output);
+    assert!(stderr.contains("HARNX_NATS_REPLICAS"), "{stderr}");
+    assert!(!stderr.contains("attempt 1 failed"), "{stderr}");
     Ok(())
 }
 

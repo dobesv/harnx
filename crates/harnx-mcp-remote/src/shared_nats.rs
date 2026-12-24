@@ -12,7 +12,16 @@
 //! mid-call, that call fails and is never replayed (it may already have run);
 //! the next call reconnects in-process under a single-flight lock. Exiting is
 //! not an option: the worker's supervisor doesn't respawn exited children.
+//!
+//! For the same reason startup doesn't exit when NATS or the upstream is
+//! unavailable: it retries the NATS connect, then the upstream connect and
+//! listing, with capped backoff until both succeed or a shutdown signal
+//! arrives, and registers only once the catalog is known. Under the worker
+//! this only helps within its 15 s registration timeout: `SupervisorLauncher`
+//! kills a launch that hasn't registered by then and starts it again only on
+//! a later activation. Standalone deployments get the unbounded retry.
 
+mod retry;
 mod toolset;
 mod upstream;
 
@@ -23,12 +32,14 @@ use harnx_nats_common::connect::{NatsConnection, NatsEndpoint};
 use harnx_toolset::Toolset;
 use harnx_toolset_server::result_limits::ResultLimits;
 use harnx_toolset_server::{FilteredToolset, ServeConfig, ServeLifecycle};
+use tokio_util::sync::CancellationToken;
 
 use crate::cli::Cli;
 use crate::message_patches::MessagePatches;
 use crate::transport::build_shared_upstream;
-use toolset::SharedToolset;
-use upstream::SharedUpstream;
+use retry::{nats_retry_warning, retry_with_backoff, upstream_retry_warning};
+use toolset::{CallPolicy, SharedToolset};
+use upstream::{Catalog, SharedUpstream};
 
 /// The error a call gets when it observed the upstream session go away. The
 /// call is not retried because the upstream may already have executed it.
@@ -42,8 +53,10 @@ pub const MISSING_NAME_MESSAGE: &str = "harnx-mcp-remote registers its tools on 
 ///
 /// Diagnostic order: the message patch flags, the eager credential preflight, then the
 /// `--enable-tool` globs, then the tool server name, then `HARNX_SERVER_SCOPE` (whose message
-/// carries the `--mcp-stdio` hint), then the NATS endpoint, then the
-/// upstream connect, listing and registration.
+/// carries the `--mcp-stdio` hint), then the NATS endpoint. Those exit on
+/// failure. The NATS connect and then the upstream connect and listing are
+/// retried until they succeed; SIGTERM or Ctrl+C during the retries exits
+/// cleanly with nothing registered.
 pub async fn run(cli: &Cli, log_startup: impl FnOnce()) -> Result<()> {
     // A bad message patch expression exits before anything else, as in the
     // other modes.
@@ -64,9 +77,10 @@ pub async fn run(cli: &Cli, log_startup: impl FnOnce()) -> Result<()> {
     .await?;
     log_startup();
 
-    let connection = NatsConnection {
-        client: endpoint.connect().await?,
-        replicas: endpoint.resolved_replicas(),
+    // Before any connect, so a signal during the startup retries ends them.
+    let shutdown = harnx_nats_common::shutdown::cancel_token_on_shutdown_signal();
+    let Some(connection) = connect_nats(&shutdown, &endpoint).await else {
+        return Ok(());
     };
     let upstream = SharedUpstream::new(parts);
     let client_credentials = cli.oauth_token_url.is_some();
@@ -77,10 +91,21 @@ pub async fn run(cli: &Cli, log_startup: impl FnOnce()) -> Result<()> {
         async_nats::jetstream::new(connection.client.clone()),
         connection.replicas,
     );
-    let toolset =
-        SharedToolset::start(name, upstream, result_limits, client_credentials, patches).await?;
+    let Some(catalog) = load_catalog(&shutdown, &upstream, client_credentials, &patches).await
+    else {
+        return Ok(());
+    };
+    let toolset = SharedToolset::new(
+        name,
+        upstream,
+        catalog,
+        CallPolicy {
+            result_limits,
+            client_credentials,
+            patches,
+        },
+    );
 
-    let shutdown = harnx_nats_common::shutdown::cancel_token_on_shutdown_signal();
     harnx_toolset_server::serve_with_config(
         filtered(toolset, filter.as_deref()),
         ServeConfig {
@@ -91,6 +116,45 @@ pub async fn run(cli: &Cli, log_startup: impl FnOnce()) -> Result<()> {
         },
     )
     .await
+}
+
+/// Connects to NATS, retrying until it succeeds. `None` when shutdown was
+/// requested first.
+async fn connect_nats(
+    shutdown: &CancellationToken,
+    endpoint: &NatsEndpoint,
+) -> Option<NatsConnection> {
+    let client = retry_with_backoff(
+        shutdown,
+        "NATS connect",
+        || endpoint.connect(),
+        nats_retry_warning,
+    )
+    .await?;
+    Some(NatsConnection {
+        client,
+        replicas: endpoint.resolved_replicas(),
+    })
+}
+
+/// Connects to the remote MCP server and lists its tools, retrying until it
+/// succeeds. `None` when shutdown was requested first.
+async fn load_catalog(
+    shutdown: &CancellationToken,
+    upstream: &SharedUpstream,
+    client_credentials: bool,
+    patches: &MessagePatches,
+) -> Option<Catalog> {
+    let catalog = retry_with_backoff(
+        shutdown,
+        "remote MCP startup",
+        || upstream.startup(client_credentials, patches),
+        upstream_retry_warning,
+    )
+    .await?;
+    // `serve_with_config` publishes the registration before it looks at the
+    // token, so a signal that arrived as the listing finished must stop here.
+    (!shutdown.is_cancelled()).then_some(catalog)
 }
 
 /// The toolset as registered: narrowed to the `--enable-tool` globs when

@@ -136,10 +136,13 @@ join one queue group, so any worker may serve any sub-agent request.
 directly, with one upstream credential shared by every user, so a
 `tool_servers/*.yaml` entry runs it without `harnx-mcp-bridge`. The worker
 launches it with `HARNX_SERVER_SCOPE`, `HARNX_NATS_URL` and the registration
-identity set. It must register within 15 seconds or the worker abandons the
-launch (#1391), and a slow token endpoint or upstream handshake can make it
-miss that window. To run it independently, set the cluster connection env vars
-and `HARNX_SERVER_SCOPE` like any other tool server:
+identity set. If NATS or the upstream isn't reachable at startup it retries
+with backoff instead of exiting, but under the worker it must still register
+within 15 seconds: the worker kills a launch that misses that window (#1391)
+and starts it again only when a later activation needs it, so a slow token
+endpoint or upstream handshake can still leave it unavailable. To run it
+independently, set the cluster connection env vars and `HARNX_SERVER_SCOPE`
+like any other tool server:
 
 ```bash
 HARNX_NATS_URL=nats://nats:4222 HARNX_NATS_TOKEN=… \

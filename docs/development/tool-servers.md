@@ -563,11 +563,39 @@ Stdio and shared modes share logging and telemetry initialization (`init_logging
   (`StandaloneMode::McpStdio`, hinting `--mcp-stdio`) →
   `NatsEndpoint::from_env()` → NATS connect → upstream connect, tool listing,
   and registration. Config-rejection tests rely on credential preflight failing
-  before scope or NATS is checked. `SharedUpstream::startup` bounds individual
-  connects at 8 s (`CONNECT_TIMEOUT`) and total startup connect-and-list at 10 s
-  (`STARTUP_BUDGET`) so a launch clears `ToolServerSupervisor`'s 15 s
+  before scope or NATS is checked; those checks (through `from_env()`) still
+  exit non-zero. The NATS connect and the upstream startup are each retried by
+  `shared_nats::retry::retry_with_backoff` (1 s doubling to a 60 s cap, no
+  attempt limit, no jitter, no flags or env knobs), so an unavailable NATS or
+  upstream never exits the process (#3704). The shutdown token is created
+  before the first connect and both the attempt and the backoff sleep race it
+  in a `biased` select, so SIGTERM/SIGINT exits 0 promptly;
+  `retry_with_backoff` also returns without logging when a failed attempt
+  finishes after the signal, and `load_catalog` checks `is_cancelled()` once
+  more after the catalog arrives, so nothing registers after a signal. Each
+  NATS attempt is one `NatsEndpoint::connect`, which has its own 15 s
+  `RECOVERY_TIMEOUT` retry window for I/O, DNS and timeout errors, so the
+  first NATS warning comes about 15 s in. `SharedUpstream::startup` bounds
+  each upstream attempt: individual connects at 8 s (`CONNECT_TIMEOUT`) and
+  connect-and-list at 10 s (`STARTUP_BUDGET`). `startup_catalog` calls
+  `open()` directly rather than going through `lease()`, and installs the
+  session in the `SessionSlot` only after the listing succeeds; a failed
+  attempt drops its connection, so a retrying startup never logs as a lost
+  serving session. NATS retry warnings go through `nats_retry_warning`, which
+  prints only a fixed label and never the error chain (it may carry the URL
+  or credentials): the `async_nats::ConnectErrorKind` display (`IO error`,
+  `authorization violation`, ...), `recovery deadline exceeded` when the
+  15 s window ran out, or `other` for anything else, including local
+  `connect_options()` errors such as an unreadable TLS file. Upstream
+  warnings reuse the redacted startup diagnostic. Under the worker, the
+  retry only helps within `ToolServerSupervisor`'s 15 s
   `TOOL_STARTUP_TIMEOUT`
-  (`crates/harnx-runtime/src/nats_worker/tool_supervisor.rs`).
+  (`crates/harnx-runtime/src/nats_worker/tool_supervisor.rs`):
+  `SupervisorLauncher::start` (`server_reconciler/supervisor_launcher.rs`)
+  fails the launch when the child hasn't registered by then, dropping the
+  supervisor kills the child, and the reconciler starts it again only on a
+  later activation. Standalone deployments (Kubernetes, systemd) get the
+  full unbounded retry.
 - **No replay on session loss** — `build_shared_upstream` sets `reinit_on_expired_session = false` for shared mode only (`src/transport.rs`). A call that hits HTTP 404 or transport closure may already have executed upstream, so `SharedToolset::call` detects session loss before flattening errors, invalidates the generation-tagged `SessionSlot` (`SharedUpstream::invalidate`), and fails with `SESSION_LOST_MESSAGE` without replaying.
 - **Single-flight in-process reconnect** — `tool_supervisor.rs` (`spawn_child_monitor`) removes crashed children and their registrations without respawning them, so shared mode must stay alive and reconnect on the next call. `SharedUpstream::lease` holds `Mutex<SessionSlot>` across `open()` and propagates a failed attempt's `ConnectError` to all callers queued during that attempt (`finished_attempts` + `last_failure`) rather than serializing repeated 8 s connects.
 

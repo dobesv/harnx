@@ -273,6 +273,14 @@ the test needs to connect (`listening_base` and `hosted_listening_base` in
 For a tool server's `--mcp-http` mode, `harnx_test_bins::McpHttpServer` does
 this: it passes `--port 0` and returns the URL the server logged.
 
+When a test must point a child at a port where nothing listens yet and bring a
+server up on it later (such as `harnx_test_bins::spawn_nats_server_on_port`),
+hold a bound, non-listening socket (`tokio::net::TcpSocket::bind` without
+`listen`) and drop it only just before spawning the server. Connects are
+refused as with no server running, and no other process or ephemeral outbound
+socket can take the port during the wait (`hold_refusing_port` in
+`crates/harnx-mcp-remote/tests/it/shared_nats/startup_retry.rs`).
+
 ### NATS/GC tests: CI coverage and isolation
 
 CI runs integration tests against an isolated `nats-server` per test via

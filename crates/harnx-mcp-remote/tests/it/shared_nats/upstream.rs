@@ -51,9 +51,17 @@ pub struct MockState {
     /// When set, `initialize` fails with a message echoing the request's
     /// `Authorization` header.
     pub fail_initialize: AtomicBool,
+    /// Every `initialize` refused because `fail_initialize` was set.
+    pub refused_initialize: AtomicUsize,
     /// Holds a failing `initialize` open until released, so a test can
     /// queue callers behind one reconnect attempt without racing a timer.
     pub initialize_gate: Gate,
+    /// Every `tools/list` POST that reached the guard.
+    pub list_count: AtomicUsize,
+    /// When set, `tools/list` is answered with 500.
+    pub fail_list: AtomicBool,
+    /// Holds `tools/list` open until released.
+    pub list_gate: Gate,
 }
 
 /// A latch a handler can wait on: closed by [`Gate::hold`], opened (waking
@@ -276,6 +284,7 @@ impl ServerHandler for MockHandler {
         self.state.initialize_count.fetch_add(1, Ordering::SeqCst);
         if self.state.fail_initialize.load(Ordering::SeqCst) {
             self.state.initialize_gate.wait().await;
+            self.state.refused_initialize.fetch_add(1, Ordering::SeqCst);
             let presented = request_headers(&context)["authorization"]
                 .as_str()
                 .unwrap_or_default()
@@ -319,12 +328,20 @@ async fn guard(
     let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let is_tool_call = parts.method == axum::http::Method::POST
-        && serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .is_some_and(|message| message["method"] == "tools/call");
+    let method = (parts.method == axum::http::Method::POST)
+        .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+        .flatten()
+        .and_then(|message| message["method"].as_str().map(str::to_owned));
+    let is_tool_call = method.as_deref() == Some("tools/call");
     if let Some(status) = state.screen(&parts.headers, is_tool_call) {
         return status.into_response();
+    }
+    if method.as_deref() == Some("tools/list") {
+        state.list_count.fetch_add(1, Ordering::SeqCst);
+        if state.fail_list.load(Ordering::SeqCst) {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        state.list_gate.wait().await;
     }
     next.run(axum::extract::Request::from_parts(parts, bytes.into()))
         .await

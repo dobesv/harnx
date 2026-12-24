@@ -197,19 +197,21 @@ async fn assert_startup_failure_is_safe(upstream: ClientCredentialsUpstream) -> 
         return Ok(());
     };
     let (_dir, secret) = write_client_secret_file();
-    let remote = Launch::new("oauth-startup", &oauth_args(&upstream, &secret, &[]))
+    let mut remote = Launch::new("oauth-startup", &oauth_args(&upstream, &secret, &[]))
         .env("HARNX_LOG_LEVEL", "trace")
         .env("HARNX_LOG_FILTER", "trace")
         .spawn(&broker)?;
-    let (status, stderr) = remote.exit().await?;
-    assert!(!status.success(), "startup must fail: {stderr}");
-    assert!(
-        stderr.contains("could not connect to the remote MCP server in client-credentials mode"),
-        "{stderr}"
-    );
+    remote
+        .wait_for_stderr("remote MCP startup attempt", 2, DEADLINE)
+        .await?;
     assert!(
         broker.registry_keys().await?.is_empty(),
         "nothing may be registered"
+    );
+    let stderr = remote.shutdown().await?;
+    assert!(
+        stderr.contains("could not connect to the remote MCP server in client-credentials mode"),
+        "{stderr}"
     );
     let host = upstream
         .mcp_url
@@ -234,10 +236,10 @@ async fn assert_startup_failure_is_safe(upstream: ClientCredentialsUpstream) -> 
     Ok(())
 }
 
-/// Test 9 (token exchange): a failing token endpoint stops startup before
-/// registration with a static diagnostic.
+/// Test 9 (token exchange): a failing token endpoint keeps startup retrying
+/// before registration, each attempt logging a static diagnostic.
 #[tokio::test(flavor = "multi_thread")]
-async fn startup_token_failure_exits_without_registering_or_leaking() -> Result<()> {
+async fn startup_token_failure_retries_without_registering_or_leaking() -> Result<()> {
     harnx_core::require_nextest();
     let upstream = ClientCredentialsUpstream::spawn_mode(
         TokenMode::Error {
@@ -251,9 +253,9 @@ async fn startup_token_failure_exits_without_registering_or_leaking() -> Result<
 }
 
 /// Test 9 (handshake): an upstream whose `initialize` fails (echoing the
-/// presented token) stops startup the same way.
+/// presented token) is retried the same way.
 #[tokio::test(flavor = "multi_thread")]
-async fn startup_handshake_failure_exits_without_registering_or_leaking() -> Result<()> {
+async fn startup_handshake_failure_retries_without_registering_or_leaking() -> Result<()> {
     harnx_core::require_nextest();
     let upstream = ClientCredentialsUpstream::spawn().await;
     upstream.state.fail_initialize.store(true, Ordering::SeqCst);

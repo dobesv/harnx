@@ -60,10 +60,11 @@ What shared mode keeps from `harnx-mcp-bridge`:
 Behavior to plan for:
 
 - **The tool catalog is fixed at startup.** The upstream's `tools/list_changed` notifications are not followed. Restart the server to pick up new or changed tools.
-- **Startup is bounded and the worker has a deadline.** The process connects and lists tools within about 10 seconds, including any OAuth token exchange, and exits non-zero without registering if that fails. The harnx worker abandons a launch that hasn't registered within 15 seconds ([#1391](https://github.com/dobesv/harnx/issues/1391)), and does not respawn it. A slow token endpoint or upstream handshake can therefore leave the tool server unavailable, not just late to appear. Check the worker log if a configured server is missing.
+- **Startup retries until NATS and the upstream are available.** If the NATS connect fails, or the upstream connect and tool listing (including any OAuth token exchange) doesn't finish within its 10-second per-attempt budget, the process logs a warning such as `harnx-mcp-remote: remote MCP startup attempt 3 failed: <static reason>; retrying in 4s` and tries again. A NATS attempt includes the NATS client's own 15-second retry window for I/O, DNS and timeout errors, so with NATS down the first warning shows up about 15 seconds after start. The delay between attempts starts at 1 second and doubles up to 60 seconds, with no attempt limit. Nothing is registered while it retries, so agents don't see its tools; once both are reachable it registers as usual and logs `... succeeded after N attempts`. SIGTERM or SIGINT during the retries exits 0 without registering. Configuration errors still exit non-zero at once: bad flags, a missing name or scope, a missing `HARNX_NATS_URL` or a malformed `HARNX_NATS_REPLICAS`. Problems with the NATS connection settings are retried like any other NATS failure: an unreadable TLS file or malformed credentials in the URL log `(other)`, and a URL async-nats can't parse logs `(failed to parse server or server list)`.
+- **Where the retry helps.** In a standalone deployment (a Kubernetes pod, a systemd unit) the process keeps retrying until the dependencies come up. Under `harnx worker` the worker's 15-second startup timeout still applies: a launch that hasn't registered by then is killed and reported unavailable, and the worker starts it again only when a later activation needs the server. The retry there covers dependencies that come back within those 15 seconds.
 - **Lost upstream sessions.** If the upstream drops its MCP session, the call that hit the loss fails and is not replayed, because it may already have run. The next call reconnects (refreshing the OAuth token if needed) and succeeds.
 - **Credential secrecy.** Every NATS caller sees the same results, so shared mode keeps the process-wide credentials out of them. The [client-credentials boundaries](#client-credentials-mode-boundaries) hold as they do for the stdio proxy. In bearer and `--header` modes the configured values are also removed from upstream error text, from every string in a tool result, and from the object keys of its `structuredContent` and `_meta`. An upstream input request has its message, summary and form text redacted; if a credential appears in its link (even percent- or form-encoded; a link still encoded after three decoding rounds is withheld too), in the form's structure (component ids, binding paths) or in data the form sends back (its data model or an action's context), it is withheld instead. Its `key` and `request_state` are forwarded unchanged because the upstream reads them back, so every NATS caller and the journal see them as written; an upstream should keep them opaque. The upstream client never follows redirects, so the bearer token and `--header` values only reach the configured `--url`.
-- **Readiness.** `--healthz-addr` reports ready once the NATS subscriptions are up, which is after the startup connect and tool listing. `--metrics-addr` works as in the other modes.
+- **Readiness.** `--healthz-addr` reports ready once the NATS subscriptions are up, which is after the startup connect and tool listing, so it answers 503 for as long as startup is retrying. Use it as a readiness probe only: a liveness probe on it would restart the pod while it waits for the upstream. `--metrics-addr` works as in the other modes.
 
 ## Stdio proxy (`--mcp-stdio`)
 
@@ -73,7 +74,7 @@ The proxy never follows HTTP redirects, so the bearer token, `--header` values a
 
 ### Connection Lifecycle
 
-The upstream connection opens lazily, on the first request that needs it. Legacy clients connect at the `initialize` handshake as before; MCP 2026-07-28 discover-flow clients never send `initialize`, so their first `tools/list`, `tools/call`, `prompts/list`, or `resources/list` connects on demand. Concurrent first requests share one connection attempt, a failed attempt is retried on the next request, and shutdown cancels a connect that is still in progress. In this stdio proxy mode there is no deadline on the upstream handshake: if the upstream accepts the connection but never answers, requests block until shutdown. (Shared and native modes bound their connects instead: shared mode a 10-second startup budget, native mode a 30-second handshake budget and an 80-second credential-refresh budget, so a stalled upstream can't hold a startup or a per-user pool slot indefinitely.)
+The upstream connection opens lazily, on the first request that needs it. Legacy clients connect at the `initialize` handshake as before; MCP 2026-07-28 discover-flow clients never send `initialize`, so their first `tools/list`, `tools/call`, `prompts/list`, or `resources/list` connects on demand. Concurrent first requests share one connection attempt, a failed attempt is retried on the next request, and shutdown cancels a connect that is still in progress. In this stdio proxy mode there is no deadline on the upstream handshake: if the upstream accepts the connection but never answers, requests block until shutdown. (Shared and native modes bound their connects instead: shared mode a 10-second budget per startup attempt, native mode a 30-second handshake budget and an 80-second credential-refresh budget, so a stalled upstream can't hold a startup or a per-user pool slot indefinitely.)
 
 ## Installation
 
@@ -160,8 +161,8 @@ stripped; no environment variable is supported).
 
 In shared NATS mode, configuration/URL validation and secret-file loading run
 at startup, before the process contacts NATS or either endpoint, and the first
-token exchange is part of the bounded startup connect (see [Behavior to plan
-for](#shared-nats-mode-default)). In the stdio proxy, validation and token
+token exchange is part of each bounded, retried startup attempt (see
+[Behavior to plan for](#shared-nats-mode-default)). In the stdio proxy, validation and token
 acquisition are lazy: `--healthz-addr` can report ready as soon as the proxy
 starts listening, before OAuth flags, URLs, the secret file, or the token
 endpoint are checked. Configuration/URL validation and secret-file loading run
@@ -214,8 +215,10 @@ responses (including `403`) never replay, and statusless malformed
   this substitution, so it sees the static diagnostic instead of raw upstream
   error text and cannot un-suppress OAuth failure output, though it may change
   `isError` in the returned `CallToolResult`.
-  Startup failures in shared NATS mode print the same kind of static message,
-  with no URL.
+  Each failed startup attempt in shared NATS mode logs the same kind of
+  static message, with no URL; a failed NATS connect logs a fixed message
+  naming only the kind of failure (for example `IO error`,
+  `authorization violation`, `recovery deadline exceeded` or `other`).
   An upstream `input_required` prompt (MRTR) is withheld too: its message and
   schema are upstream-written text, so the call fails with a static error
   instead, and shared NATS mode doesn't advertise its tools as able to ask

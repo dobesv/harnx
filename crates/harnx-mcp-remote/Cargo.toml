@@ -75,7 +75,8 @@ schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+# test-util for the startup retry tests, which run on a paused clock.
+tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

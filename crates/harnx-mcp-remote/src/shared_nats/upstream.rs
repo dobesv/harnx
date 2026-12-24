@@ -22,7 +22,8 @@ use crate::UpstreamAuth;
 /// launch registers well within the worker's 15s supervisor window.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Upper bound for the whole startup connect-and-list step.
+/// Upper bound for one startup connect-and-list attempt. Startup retries
+/// failed attempts with backoff (`super::retry`), each within this budget.
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 
 /// The timeout error of one connect attempt.
@@ -183,11 +184,12 @@ impl SharedUpstream {
         let attempt = self.finished_attempts.load(Ordering::SeqCst) + 1;
         let lease = slot.record(attempt, outcome);
         self.finished_attempts.store(attempt, Ordering::SeqCst);
-        // Logged once per attempt, here rather than per waiting caller. A
-        // failed startup connect (generation 0) is reported by the startup
-        // error instead. The text is a fixed classification: the error
-        // chain can quote upstream-controlled data.
-        if let (Err(error), true) = (&lease, slot.generation > 0) {
+        // Logged once per attempt, here rather than per waiting caller.
+        // Startup doesn't come through here (it installs its session only
+        // once the catalog is listed), so this is always a reconnect. The
+        // text is a fixed classification: the error chain can quote
+        // upstream-controlled data.
+        if let Err(error) = &lease {
             log::warn!(
                 "harnx-mcp-remote: reconnect to the remote MCP server failed ({}); the next call tries again",
                 connect_failure_kind(error)
@@ -209,24 +211,35 @@ impl SharedUpstream {
     /// against a fake upstream.
     #[cfg(test)]
     pub(super) async fn install(&self, connection: UpstreamConnection) {
-        let mut slot = self.slot.lock().await;
-        let _ = slot.record(1, Ok(Arc::new(connection)));
+        self.install_session(Arc::new(connection)).await;
     }
 
-    /// Connect and list the upstream's tools within [`STARTUP_BUDGET`],
-    /// turning any failure into the diagnostic the process exits with.
+    /// Make `connection` the live session, generation 1 for the first.
+    async fn install_session(&self, connection: Arc<UpstreamConnection>) {
+        let mut slot = self.slot.lock().await;
+        let _ = slot.record(0, Ok(connection));
+    }
+
+    /// One startup attempt: connect and list the upstream's tools within
+    /// [`STARTUP_BUDGET`], turning any failure into the safe diagnostic the
+    /// retry warning logs. The session becomes the serving one only once the
+    /// catalog is listed; a failed attempt drops its session, so the next
+    /// attempt opens a fresh one.
     pub(super) async fn startup(
         &self,
         client_credentials: bool,
         patches: &MessagePatches,
     ) -> anyhow::Result<Catalog> {
-        tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             STARTUP_BUDGET,
             self.startup_catalog(client_credentials, patches),
         )
         .await
-        .unwrap_or_else(|_| Err(Arc::new(anyhow!(CONNECT_TIMED_OUT))))
-        .map_err(|error| self.startup_error(&error, client_credentials))
+        .unwrap_or_else(|_| Err(Arc::new(anyhow!(CONNECT_TIMED_OUT))));
+        let (connection, catalog) =
+            outcome.map_err(|error| self.startup_error(&error, client_credentials))?;
+        self.install_session(connection).await;
+        Ok(catalog)
     }
 
     /// Client-credentials mode never presents upstream input requests (see
@@ -236,12 +249,11 @@ impl SharedUpstream {
         &self,
         client_credentials: bool,
         patches: &MessagePatches,
-    ) -> Result<Catalog, ConnectError> {
-        let lease = self.lease().await?;
-        let peer = &lease.connection.peer;
+    ) -> Result<(Arc<UpstreamConnection>, Catalog), ConnectError> {
+        let connection = self.open().await?;
+        let peer = &connection.peer;
         let mrtr_capable = !client_credentials
-            && lease
-                .connection
+            && connection
                 .negotiated
                 .as_ref()
                 .is_some_and(|version| *version >= rmcp::model::ProtocolVersion::V_2026_07_28);
@@ -258,13 +270,14 @@ impl SharedUpstream {
                 .as_str()
                 .map(str::to_owned)
         });
-        Ok(Catalog {
+        let catalog = Catalog {
             tools,
             instructions_template,
-        })
+        };
+        Ok((connection, catalog))
     }
 
-    /// The startup failure the process exits with. Client-credentials mode
+    /// The startup failure the retry warning logs. Client-credentials mode
     /// keeps only positively identified safe diagnostics; other modes redact
     /// the configured credentials from the error chain.
     pub(super) fn startup_error(

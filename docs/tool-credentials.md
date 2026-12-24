@@ -353,12 +353,15 @@ redirects, and share the `--tls-ca`/`--tls-cert`/`--tls-key` identity.
 
 In shared NATS mode, validation and secret-file reading happen at startup,
 before the process contacts NATS or either endpoint, and the first token
-exchange is part of the startup connect. The process connects and lists the
-upstream's tools within about 10 seconds and exits non-zero without
-registering if that fails. The harnx worker abandons a launch that hasn't
-registered within 15 seconds ([#1391](https://github.com/dobesv/harnx/issues/1391))
-and does not respawn it, so a slow token endpoint or upstream handshake can
-leave the tool server unavailable, not just late. The tool catalog is fixed at
+exchange is part of each startup attempt. An attempt that can't connect and
+list the upstream's tools within about 10 seconds is logged with a static
+message and retried with backoff (1 second doubling to 60), without
+registering in the meantime. A standalone deployment keeps retrying until the
+token endpoint and upstream answer. Under the harnx worker a launch that hasn't
+registered within 15 seconds is killed and reported unavailable
+([#1391](https://github.com/dobesv/harnx/issues/1391)) until a later activation
+starts it again, so a slow token endpoint or upstream handshake there can
+still leave the tool server unavailable, not just late. The tool catalog is fixed at
 startup: restart the server to pick up upstream tool changes. In the stdio proxy,
 validation and token acquisition are lazy: `--healthz-addr` can report ready as
 soon as the proxy starts listening, before OAuth flags, URLs, the secret
