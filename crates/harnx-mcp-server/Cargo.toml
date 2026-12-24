@@ -33,6 +33,7 @@ harnx-test-bins = { path = "../harnx-test-bins" }
 harnx-toolset-server = { path = "../harnx-toolset-server" }
 predicates = "3"
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bin]]
 name = "harnx-mcp-server"

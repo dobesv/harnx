@@ -46,6 +46,7 @@ struct ReserveScript {
     requests: mpsc::UnboundedSender<Reserve>,
     gate: Arc<Notify>,
     recovery_gate: bool,
+    renew_after: Duration,
 }
 
 struct ControlEvents {
@@ -59,6 +60,14 @@ impl Peer {
     }
 
     async fn with_recovery_gate(client: async_nats::Client, recovery_gate: bool) -> Result<Self> {
+        Self::with_renewal(client, recovery_gate, Duration::from_millis(100)).await
+    }
+
+    async fn with_renewal(
+        client: async_nats::Client,
+        recovery_gate: bool,
+        renew_after: Duration,
+    ) -> Result<Self> {
         let scopes = [ServerScope::new(), ServerScope::new()];
         let (reserve_tx, reserves) = mpsc::unbounded_channel();
         let (call_tx, calls) = mpsc::unbounded_channel();
@@ -79,6 +88,7 @@ impl Peer {
                     requests: reserve_tx,
                     gate: gate.clone(),
                     recovery_gate,
+                    renew_after,
                 },
             )
             .await?,
@@ -126,7 +136,9 @@ impl Peer {
             requests: reserve_tx,
             gate,
             recovery_gate,
+            renew_after,
         } = script;
+        let renew_after_ms = u64::try_from(renew_after.as_millis())?;
         let next = AtomicUsize::new(0);
         Ok(AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some(message) = reserve_sub.next().await {
@@ -144,8 +156,8 @@ impl Peer {
                     worker_id: format!("worker-{index}"),
                     server_scope: scopes[index].to_string(),
                     control_subject: control.clone(),
-                    ttl_ms: 3000,
-                    renew_after_ms: 100,
+                    ttl_ms: 30 * renew_after_ms,
+                    renew_after_ms,
                 };
                 client
                     .publish(

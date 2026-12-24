@@ -454,6 +454,10 @@ async fn bridge_binary_exits_when_wrapped_child_dies() -> Result<()> {
     Ok(())
 }
 
+/// Only ends a test whose bridge is stuck. Starting the bridge and its wrapped
+/// server takes seconds on a busy machine.
+const BRIDGE_HANG_GUARD: Duration = Duration::from_secs(60);
+
 /// A NATS-shaped TCP listener that accepts connections but never sends the
 /// server's initial protocol greeting, so `connect()` against it blocks
 /// forever without ever producing an error.
@@ -467,6 +471,8 @@ async fn bridge_binary_exits_when_wrapped_child_dies() -> Result<()> {
 /// regardless of platform.
 struct StalledNatsListener {
     url: String,
+    /// Signalled for every accepted connection.
+    accepted: Arc<tokio::sync::Notify>,
     // Held so the accepted sockets aren't closed (a close would let the
     // client's connect error out and defeat the point of this listener).
     _connections: Arc<Mutex<Vec<TcpStream>>>,
@@ -477,17 +483,20 @@ fn spawn_stalled_nats_listener() -> Result<StalledNatsListener> {
     let listener = TcpListener::bind("127.0.0.1:0").context("bind stalled NATS listener")?;
     let port = listener.local_addr()?.port();
     let connections = Arc::new(Mutex::new(Vec::new()));
-    let accepted = Arc::clone(&connections);
+    let held = Arc::clone(&connections);
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let notify_accepted = Arc::clone(&accepted);
     let accept_thread = std::thread::spawn(move || {
         while let Ok((stream, _addr)) = listener.accept() {
-            accepted
-                .lock()
+            held.lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .push(stream);
+            notify_accepted.notify_one();
         }
     });
     Ok(StalledNatsListener {
         url: format!("nats://127.0.0.1:{port}"),
+        accepted,
         _connections: connections,
         _accept_thread: accept_thread,
     })
@@ -514,24 +523,18 @@ async fn bridge_binary_exits_when_wrapped_child_dies_during_stalled_nats_connect
         .env_remove("HARNX_NATS_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut bridge = bridge.spawn().context("spawn harnx-mcp-bridge binary")?;
+    let bridge = bridge.spawn().context("spawn harnx-mcp-bridge binary")?;
     let bridge_pid = bridge.id().context("get bridge process ID")?;
 
-    // The wrapped child finishes its MCP handshake (and so shows up under the
-    // bridge in /proc) well before the stalled connect could ever resolve on
-    // its own; once it's there, the bridge is parked in `connect()`.
-    let child_deadline = Instant::now() + Duration::from_secs(10);
-    let wrapped_child_pid = loop {
-        match direct_child_pid(bridge_pid) {
-            Ok(pid) => break pid,
-            Err(_) if Instant::now() < child_deadline => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    // The bridge dials NATS only after the wrapped child's MCP handshake, so an
+    // accepted connection means it is parked in `connect()`. Killing the child
+    // before that fails the handshake instead and never reaches the race.
+    tokio::time::timeout(BRIDGE_HANG_GUARD, stalled.accepted.notified())
+        .await
+        .context("bridge never dialled the stalled NATS listener")?;
+    let wrapped_child_pid = direct_child_pid(bridge_pid)?;
     // SAFETY: wrapped_child_pid was read from the bridge process's direct children.
     anyhow::ensure!(
         unsafe { libc::kill(wrapped_child_pid as libc::pid_t, libc::SIGKILL) } == 0,
@@ -539,25 +542,18 @@ async fn bridge_binary_exits_when_wrapped_child_dies_during_stalled_nats_connect
         std::io::Error::last_os_error()
     );
 
-    // A tight deadline, not a fixed sleep, and deliberately shorter than
-    // async-nats's own 5s default `connection_timeout`: with the race intact
-    // this resolves in well under a second via the child-death branch. With
-    // the regression (connect awaited outside the select) the bridge instead
-    // blocks until that internal 5s timeout fires on its own, which this
-    // deadline is short enough to catch.
-    let status = match tokio::time::timeout(Duration::from_secs(2), bridge.wait()).await {
-        Ok(status) => status.context("wait for bridge binary")?,
-        Err(_) => {
-            let _ = bridge.kill().await;
-            let _ = bridge.wait().await;
-            anyhow::bail!(
-                "bridge binary did not exit promptly after wrapped MCP child died during a stalled NATS connect"
-            );
-        }
-    };
+    // The error says which branch ended the bridge. Only the child-death branch
+    // reports the child: a connect awaited outside the race retries until its
+    // own recovery deadline and then reports that.
+    let output = tokio::time::timeout(BRIDGE_HANG_GUARD, bridge.wait_with_output())
+        .await
+        .context("bridge binary never exited after wrapped MCP child died")?
+        .context("wait for bridge binary")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     anyhow::ensure!(
-        !status.success(),
-        "bridge binary exited successfully after wrapped MCP child died during a stalled NATS connect"
+        !output.status.success() && stderr.contains("error: wrapped MCP child exited"),
+        "bridge binary did not exit because of its wrapped MCP child ({}): {stderr}",
+        output.status
     );
     Ok(())
 }

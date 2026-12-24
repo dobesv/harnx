@@ -25,12 +25,20 @@ impl ClientHandler for Client {
 async fn transport_setup(
     fixture: &Fixture,
 ) -> Result<(harnx_test_bins::NatsServerHandle, Arc<Bootstrap>, Peer)> {
+    transport_setup_renewing(fixture, Duration::from_millis(100)).await
+}
+
+async fn transport_setup_renewing(
+    fixture: &Fixture,
+    renew_after: Duration,
+) -> Result<(harnx_test_bins::NatsServerHandle, Arc<Bootstrap>, Peer)> {
     let broker = harnx_test_bins::spawn_nats_server()
         .await?
         .context("nats-server required")?;
     fixture.cluster("X", broker.url())?;
     let bootstrap = Arc::new(fixture.bootstrap(Some("X")).await?);
-    let peer = Peer::with_recovery_gate(async_nats::connect(broker.url()).await?, false).await?;
+    let peer =
+        Peer::with_renewal(async_nats::connect(broker.url()).await?, false, renew_after).await?;
     Ok((broker, bootstrap, peer))
 }
 
@@ -91,12 +99,16 @@ fn assert_control_not_renewed(control: &ToolReservationControl, reservation_id: 
 
 async fn no_renew_after_release(peer: &mut Peer, reservation_id: &str) -> Result<()> {
     wait_for_release_control(peer, reservation_id).await?;
+    assert_no_renewal(peer, reservation_id).await;
+    Ok(())
+}
+
+async fn assert_no_renewal(peer: &mut Peer, reservation_id: &str) {
     // Three renewal periods. Other still-live sessions may continue renewing.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
     while let Ok(Some(control)) = tokio::time::timeout_at(deadline, peer.controls.recv()).await {
         assert_control_not_renewed(&control, reservation_id);
     }
-    Ok(())
 }
 
 fn spawn_stdio_server(fixture: &Fixture) -> Result<tokio::process::Child> {
@@ -273,40 +285,31 @@ where
         .with_context(|| format!("timed out waiting for {name}"))??)
 }
 
-/// Pings the session until dropped. rmcp's idle timer counts only messages
-/// the session receives, not requests it is still working on, so a `list_tools`
-/// that outlasts the idle period loses its session mid-request, and the rmcp
-/// client then waits forever for the response. Opening the reservation and
-/// discovering tools takes about 0.4 s on an idle machine, which a slow CI
-/// runner stretches past a short idle period.
-fn keep_session_active(client: &RunningService<RoleClient, Client>) -> AbortOnDropHandle<()> {
-    let peer = client.peer().clone();
-    AbortOnDropHandle::new(tokio::spawn(async move {
-        let interval = Duration::from_millis(100);
-        loop {
-            let ping = ClientRequest::PingRequest(PingRequest {
-                method: Default::default(),
-                extensions: Default::default(),
-            });
-            // A ping that waits on a lost session must not stop the next one.
-            let _ = tokio::time::timeout(interval, peer.send_request(ping)).await;
-            tokio::time::sleep(interval).await;
-        }
-    }))
+/// Long enough that no stall in the test reaches it by itself. rmcp's idle
+/// timer counts only messages the session receives, not requests it is still
+/// working on, so a session that expires early loses its request, and the rmcp
+/// client may wait forever for the response.
+const IDLE: Duration = Duration::from_secs(600);
+/// Longer than [`IDLE`], so jumping past that can't time out a renewal that is
+/// waiting for its reply. That would invalidate the reservation, and an
+/// invalidated reservation isn't released.
+const RENEW_AFTER: Duration = Duration::from_secs(1200);
+
+/// Moves Tokio's clock forward at once. Needs a current-thread runtime. Only
+/// jump while nothing that has to succeed is waiting on a shorter timeout.
+async fn jump_clock(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// Current-thread, because Tokio's clock can jump only there.
+#[tokio::test]
 async fn http_idle_expiry_releases_and_process_bootstrap_survives() -> Result<()> {
     let fixture = Fixture::new()?;
-    let (_broker, bootstrap, mut peer) = transport_setup(&fixture).await?;
-    let (url, shutdown, server) = start_http(
-        bootstrap.clone(),
-        probe_view(),
-        Some(Duration::from_secs(1)),
-    )
-    .await?;
+    let (_broker, bootstrap, mut peer) = transport_setup_renewing(&fixture, RENEW_AFTER).await?;
+    let (url, shutdown, server) = start_http(bootstrap.clone(), probe_view(), Some(IDLE)).await?;
     let first = http_client(&url).await?;
-    let first_active = keep_session_active(&first);
     step("first list_tools", first.list_tools(None)).await?;
     let one = step("first reservation", recv(&mut peer.reserves)).await?;
     let pending = tokio::spawn({
@@ -320,7 +323,7 @@ async fn http_idle_expiry_releases_and_process_bootstrap_survives() -> Result<()
     let (_, request, _) = step("first call to reach the tool", recv(&mut peer.calls)).await?;
     // Leave the client alive without DELETE. LocalSessionManager inactivity
     // ends its worker, which must release despite handler/request Arc ownership.
-    drop(first_active);
+    jump_clock(IDLE).await;
     assert_eq!(
         step("idle expiry to release", recv(&mut peer.releases))
             .await?
@@ -334,14 +337,15 @@ async fn http_idle_expiry_releases_and_process_bootstrap_survives() -> Result<()
         request.call_id
     );
     step(
-        "release control without renewal",
-        no_renew_after_release(&mut peer, "reservation-0"),
+        "release control",
+        wait_for_release_control(&mut peer, "reservation-0"),
     )
     .await?;
     step("first client cancel", first.cancel()).await?;
     assert!(step("expired call to fail", pending).await?.is_err());
+    jump_clock(RENEW_AFTER).await;
+    assert_no_renewal(&mut peer, "reservation-0").await;
     let second = http_client(&url).await?;
-    let second_active = keep_session_active(&second);
     assert_eq!(
         step("second list_tools", second.list_tools(None))
             .await?
@@ -352,7 +356,6 @@ async fn http_idle_expiry_releases_and_process_bootstrap_survives() -> Result<()
     let two = step("second reservation", recv(&mut peer.reserves)).await?;
     assert_ne!(one.session_storage_key, two.session_storage_key);
     // Server shutdown also owns cleanup for sessions clients haven't deleted.
-    drop(second_active);
     shutdown.cancel();
     step("server shutdown", server).await??;
     assert_eq!(

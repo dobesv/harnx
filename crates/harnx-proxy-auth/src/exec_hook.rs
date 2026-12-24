@@ -585,12 +585,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn startup_returns_env_map_from_hook_response() {
-        let process = ExecHookProcess::spawn_inline(&python_startup_script("success"), 1).unwrap();
+        let process = ExecHookProcess::spawn_inline(&python_startup_script("success"), 60).unwrap();
 
+        // The hook always answers, so this only ends a hang. It includes
+        // starting python, which takes seconds on a busy machine.
         let env = process
             .startup(
                 json!({"proxy_port": 1234}),
-                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(60),
             )
             .await;
 
