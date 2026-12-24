@@ -1,5 +1,9 @@
 use crate::support::{Broker, DEADLINE};
 use anyhow::{Context, Result};
+use async_nats::{
+    header::{NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, NATS_MESSAGE_TTL},
+    jetstream::{context::PublishErrorKind, kv},
+};
 use futures::StreamExt;
 use harnx_a2a_server::store::{context::*, A2aStore, TaskRecord};
 use harnx_runtime::{
@@ -11,6 +15,12 @@ use std::{sync::Arc, time::Duration};
 pub(crate) const STORAGE: &str = "authority-storage";
 pub(crate) const LOCAL: &str = "authority-local";
 pub(crate) const TASK: &str = "authority-local.01234567-89ab-cdef-0123-456789abcdef";
+
+/// Longer than any run of a test: the `ci` profile kills one after four minutes.
+/// A holder whose last confirmed renewal is older than its TTL has lost the
+/// lease, so with a TTL of seconds a starved runner fails tests that aren't
+/// about expiry. Those that are call [`expiry`].
+const LEASE_TTL: Duration = Duration::from_secs(3600);
 
 pub(crate) struct Fixture {
     pub a: Arc<A2aStore>,
@@ -40,7 +50,7 @@ impl Fixture {
             worker_id: boot.into(),
             generation: 1,
             config: NatsLeaseConfig {
-                ttl: Duration::from_secs(2),
+                ttl: LEASE_TTL,
                 renew_interval: Duration::from_millis(250),
                 replicas: 1,
                 ..Default::default()
@@ -131,14 +141,16 @@ pub(crate) fn active_task() -> ActiveTask {
     }
 }
 
-/// Await the actual broker TTL marker; elapsed wall time is not evidence of expiry.
+/// Expire `lease` as if its holder had died, and await the broker's TTL marker;
+/// elapsed wall time is not evidence of expiry.
 pub(crate) async fn expiry(f: &Fixture, lease: &NatsSessionLease) -> Result<()> {
-    let kv = f.js.get_key_value("harnx_leases").await?;
+    let kv = f.js.get_key_value(lease.bucket_name()).await?;
     let mut watch = kv.watch(lease.key()).await?;
     lease.stop_renewal_for_test().await;
     tokio::time::timeout(DEADLINE, async {
+        shorten_ttl(f, &kv, lease.key()).await?;
         while let Some(entry) = watch.next().await {
-            if entry?.operation != async_nats::jetstream::kv::Operation::Put {
+            if entry?.operation != kv::Operation::Put {
                 return Ok(());
             }
         }
@@ -146,6 +158,32 @@ pub(crate) async fn expiry(f: &Fixture, lease: &NatsSessionLease) -> Result<()> 
     })
     .await
     .context("lease expiry deadline")?
+}
+
+/// Rewrite the lease record with the shortest TTL the broker accepts. A renewal
+/// sent before renewing stopped can still land first, so conflicts are retried;
+/// one that lands later fails its own revision check.
+async fn shorten_ttl(f: &Fixture, kv: &kv::Store, key: &str) -> Result<()> {
+    loop {
+        let current = harnx_nats_common::leader_reads::entry(kv, key)
+            .await?
+            .context("lease to expire")?;
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(
+            NATS_EXPECTED_LAST_SUBJECT_SEQUENCE,
+            current.revision.to_string(),
+        );
+        headers.insert(NATS_MESSAGE_TTL, "1");
+        let subject = format!("{}{key}", kv.prefix);
+        let publish =
+            f.js.publish_with_headers(subject, headers, current.value)
+                .await?;
+        match publish.await {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == PublishErrorKind::WrongLastSequence => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 pub(crate) fn assert_authority_error(error: anyhow::Error, expected: AuthorityError) {
