@@ -139,11 +139,18 @@ forked: spawning straight from a Tokio worker lets `block_in_place` hand that
 worker to the blocking pool, whose idle threads retire and take healthy children
 down with them.
 
-`PR_SET_PDEATHSIG` is Linux-only and has no portable equivalent, so on macOS and
-Windows a child held by a `static` still outlives its parent — the manager only
-puts it in its own process group there. Gate tests that assert parent-death on
-`target_os = "linux"`, as `harnx-core`'s own child-process tests do. Anything
-that must be cleaned up off Linux needs an explicit shutdown path instead.
+On Windows the manager's thread holds a job object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and puts each child in it. Windows closes
+that handle however the process ends, which kills the children. As on Linux,
+only direct children are covered: what they spawn breaks away from the job, so
+a child that starts its own long-lived processes needs its own manager. The
+kill is immediate, with no counterpart to Linux's `SIGTERM`.
+
+macOS has no equivalent, so there a child held by a `static` still outlives its
+parent: the manager only puts it in its own process group. Gate tests that
+assert parent-death on `any(target_os = "linux", windows)`, as `harnx-core`'s
+own child-process tests do. Anything that must be cleaned up on macOS needs an
+explicit shutdown path instead.
 
 Keep `kill_on_drop(true)` as well — it retires the child promptly when its
 manager is dropped while the process keeps running.
