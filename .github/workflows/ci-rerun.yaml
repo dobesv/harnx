@@ -1,0 +1,84 @@
+name: CI rerun
+
+# Re-runs CI jobs that no hosted runner picked up.
+#
+# When macOS arm64 runners are short, GitHub cancels a queued job after about
+# 15 minutes with "The job was not acquired by Runner of type hosted even
+# after multiple attempts". No workflow setting extends that wait:
+# `timeout-minutes` limits execution, which never started. Re-running the job
+# queues it again, so each attempt here gives it another wait.
+#
+# A workflow_run workflow always runs from the default branch with that
+# branch's token, and this one checks out nothing, so a pull request can't
+# change what it does.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rerun:
+    name: Re-run jobs no runner picked up
+    # A run that someone cancelled, or that a newer push replaced, concludes
+    # `cancelled` rather than `failure`, so its queued jobs are left alone.
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Re-run the failed jobs if a missing runner is the only failure
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.event.workflow_run.id }}
+        ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        # Attempts in all, counting ones started by hand. Six allow about 90
+        # minutes of waiting for a runner.
+        MAX_ATTEMPTS: 6
+      run: |
+        set -euo pipefail
+
+        # A job no runner picked up is cancelled with runner 0 and no steps.
+        # `<OS> / Result` and `All (<os>)` only report on the jobs before
+        # them, so their failures say nothing about the cause.
+        gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${ATTEMPT}/jobs?per_page=100" --jq '
+          .jobs[]
+          | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")
+          | select(.name | test(" / Result$|^All \\(") | not)
+          | [(if .conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0
+              then "unacquired" else "failed" end), .name]
+          | @tsv' > jobs.tsv
+        cat jobs.tsv
+
+        if grep -q '^failed' jobs.tsv; then
+          echo "A job failed after a runner started it; a re-run would only repeat that."
+          exit 0
+        fi
+        if ! grep -q '^unacquired' jobs.tsv; then
+          echo "Every job that failed had a runner."
+          exit 0
+        fi
+        if [ "${ATTEMPT}" -ge "${MAX_ATTEMPTS}" ]; then
+          echo "::warning::No runner picked up a job in any of ${ATTEMPT} attempts; not trying again."
+          exit 0
+        fi
+
+        # Skip a commit nobody is waiting on: a merged or closed pull request
+        # has no branch, and a newer commit on main has a run of its own.
+        tip="$(gh api "repos/${HEAD_REPO}/branches/${HEAD_BRANCH}" --jq .commit.sha || true)"
+        if [ "${tip}" != "${HEAD_SHA}" ]; then
+          echo "${HEAD_BRANCH} no longer points at ${HEAD_SHA}."
+          exit 0
+        fi
+
+        gh run rerun "${RUN_ID}" --repo "${REPO}" --failed

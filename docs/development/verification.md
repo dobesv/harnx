@@ -133,8 +133,17 @@ to reduce runner provisioning requests; full-suite runs use two partitions.
 If a job is cancelled with no steps and `runner_id: 0`, inspect its check-run
 annotations (`gh api repos/dobesv/harnx/check-runs/<job-id>/annotations`).
 "The job was not acquired by Runner" together with a macOS ARM capacity notice
-means runner provisioning failed. Increasing `timeout-minutes` cannot extend
-that wait: it controls job execution, already defaulting to 360 minutes.
+means runner provisioning failed: GitHub gives up about 15 minutes after it
+first tries to start the job. Increasing `timeout-minutes` cannot extend that
+wait: it controls job execution, already defaulting to 360 minutes.
+
+`.github/workflows/ci-rerun.yaml` waits longer by queueing the job again. When
+a CI run fails and every job that failed is one no runner picked up, it
+re-runs the failed jobs, up to six attempts in all, so the `All (<os>)` check
+turns red for a moment and then goes back to pending. It leaves the run alone
+when a job failed after starting, when someone cancelled the run, and when the
+branch has moved on or is gone. It runs from `main`, so a change to it takes
+effect only after it merges.
 
 **Use `cargo nextest`, never `cargo test`.** Tests rely on nextest's per-test
 process isolation; `cargo test` shares one process and produces spurious
