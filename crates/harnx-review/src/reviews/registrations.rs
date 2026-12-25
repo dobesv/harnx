@@ -14,7 +14,7 @@ use super::{
         Entry, KvBucket,
     },
     storage::{ReviewBucket, BUCKET_BYTES},
-    unavailable, validation,
+    validation,
 };
 use crate::{error::Result, model::ReviewTarget};
 use async_nats::jetstream;
@@ -115,12 +115,7 @@ impl Registrations {
     }
 
     async fn put_key(&self, key: String, row: &Registration) -> Result<()> {
-        let value = serde_json::to_vec(row).map_err(|_| crate::error::Error::internal())?;
-        self.bucket
-            .kv
-            .put(&key, value.into())
-            .await
-            .map_err(|_| unavailable())?;
+        self.bucket.put(&key, row).await?;
         Ok(())
     }
 

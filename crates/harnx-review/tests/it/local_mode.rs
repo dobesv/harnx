@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod delivery;
+mod file_plans;
+mod file_store;
 mod link;
 #[cfg(unix)]
 mod permissions;
@@ -26,7 +28,7 @@ use harnx_review::{
     listener::Bounds,
     local::{Identity, LocalAccess},
     reviews::{ReviewPolicy, ReviewStore},
-    runtime::{self, Listeners, ModeSettings, Runtime, RuntimeSettings},
+    runtime::{self, Listeners, ModeSettings, Runtime, RuntimeSettings, StoreSettings},
     Service,
 };
 use serde_json::{json, Value};
@@ -55,6 +57,12 @@ impl Local {
         probe_timeout: Duration,
     ) -> Self {
         Self::from_settings(settings(f, cache_root, token_file, probe_timeout))
+            .await
+            .unwrap()
+    }
+    /// An instance that keeps its reviews in `store_dir` and has no NATS connection.
+    async fn start_files(f: &AuthFixture, cache_root: PathBuf, store_dir: PathBuf) -> Self {
+        Self::from_settings(settings_files(f, cache_root, store_dir))
             .await
             .unwrap()
     }
@@ -176,10 +184,10 @@ fn settings(
             config.cache_root = cache_root;
             config
         },
-        nats: NatsEndpoint {
+        store: StoreSettings::Nats(NatsEndpoint {
             url: f.nats_url(),
             ..Default::default()
-        },
+        }),
         policy: ReviewPolicy::default(),
         bounds: Bounds::default(),
         endpoints: Some(Endpoints::loopback_fixture(f.origin.clone(), f.git.url.clone()).unwrap()),
@@ -188,6 +196,14 @@ fn settings(
             probe_timeout,
         },
         attachments: Default::default(),
+    }
+}
+
+/// [`settings`] with the reviews in `store_dir` instead of NATS.
+fn settings_files(f: &AuthFixture, cache_root: PathBuf, store_dir: PathBuf) -> RuntimeSettings {
+    RuntimeSettings {
+        store: StoreSettings::Files { dir: store_dir },
+        ..settings(f, cache_root, token_file(f), Duration::from_secs(10))
     }
 }
 

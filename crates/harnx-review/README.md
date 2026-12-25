@@ -26,8 +26,8 @@ submitted review arrives in the linked harnx session as a new message. See
 
 Requires Git on `PATH`, direct HTTPS access to github.com and api.github.com, a
 reachable NATS server (configured through the `HARNX_NATS_*` environment), and a
-writable cache directory on a local filesystem. No harnx session, worker or runtime is
-involved. Backend secrets are file paths, never command-line tokens. Hosted mode needs an
+writable cache directory on a local filesystem. Local mode can run without NATS; see
+[File store](#file-store). No harnx session, worker or runtime is involved. Backend secrets are file paths, never command-line tokens. Hosted mode needs an
 OAuth auth config (see [Deploying harnx-review](../../docs/deployment/review.md)); for a
 single-user run without one, use [local mode](#local-mode).
 
@@ -117,8 +117,9 @@ binds the attachment listener on a second random loopback port and rejects both 
 Without `--auth-config`, harnx-review runs one user's review service on a random
 loopback port, for example as a harnx tool server, with no OAuth app, auth JSON or
 keyring. The browser acts as the owner of the PAT in `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
-and reviews still live in shared NATS, so several local instances (and a hosted
-deployment on the same NATS) see the same annotations.
+and by default reviews live in shared NATS, so several local instances (and a hosted
+deployment on the same NATS) see the same annotations. To run without NATS, use the
+[file store](#file-store).
 
 ```sh
 export HARNX_NATS_URL=nats://127.0.0.1:4222   # plus HARNX_NATS_TOKEN / HARNX_NATS_TLS_* as needed
@@ -127,8 +128,8 @@ harnx-review
 # harnx-review local mode listening on http://127.0.0.1:43117/
 ```
 
-- The NATS connection comes from the `HARNX_NATS_*` environment, the same variables
-  harnx tool servers receive. Hosted mode reads the same variables.
+- With the default store, the NATS connection comes from the `HARNX_NATS_*` environment, the
+  same variables harnx tool servers receive. Hosted mode reads the same variables.
 - It listens on `127.0.0.1` with a port the OS picks. The public base is always
   `http://<bound addr>/`. Review and comment URLs in browser review responses and
   `/api/compare` are rewritten to that base, so links saved by another instance (or a
@@ -175,6 +176,30 @@ harnx-review
 - It's single-user. Anything that reaches the port acts as the PAT owner: other local
   processes and users, containers sharing the network namespace, and SSH or IDE port
   forwards. Don't run it on shared hosts and don't forward the port.
+
+### File store
+
+`--store files` (`HARNX_REVIEW_STORE=files`) keeps reviews, viewed state and plan
+registrations in a local directory instead of NATS. The default is `--store nats`.
+
+```sh
+export HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token
+harnx-review --store files
+```
+
+- It needs no NATS server.
+- It is for a single user in local mode. It has no OAuth: startup refuses `--auth-config`,
+  and also refuses `--session-cluster`.
+- It doesn't serve the `reviews` tools yet, so agents can't link reviews or read and answer
+  feedback in this mode.
+- `--store-dir` (`HARNX_REVIEW_STORE_DIR`) chooses the directory. The default is
+  `harnx-review/store` under the local user data directory (on Linux,
+  `~/.local/share/harnx-review/store`). If the OS reports no such directory, you must
+  pass `--store-dir`. The flag needs `--store files`.
+- Several local instances may share one directory and see the same reviews. Give them the
+  same `--review-retention-seconds`, and keep the directory on a local filesystem.
+- A plan here is a list of local files, registered by the server. You can't open a file by
+  putting its path in a URL. No tool registers plans yet.
 
 ## Repository sources
 
@@ -343,7 +368,7 @@ permissions](../../docs/deployment/review.md#cache-filesystem-permissions) for m
 and container guidance.
 Configured-local checkouts are never chmodded or moved by cache management.
 
-Processes sharing a root coordinate per repository with `flock` locks in `.locks/`: readers
+Processes sharing a cache root coordinate per repository with `flock` locks in `.locks/`: readers
 hold a shared lock, one writer at a time holds the write lock, and storage admission,
 eviction, sweeps, cold clones, and growing warm fetches (both branch refreshes and
 missing-commit fetches) hold a root-wide maintenance lock across the `git` clone or fetch. A
@@ -420,6 +445,32 @@ rejected by older binaries (`deny_unknown_fields`), and older startup sweeps del
 `.clone-*` directories without honoring `.locks/` writer leases held by orphaned Unix
 supervisors. Expect cold clones and potentially unrecoverable old pins on the fresh root;
 see [Rolling back to an older binary](../../docs/deployment/review.md#rolling-back-to-an-older-binary).
+
+### File store layout
+
+With `--store files`, the store directory holds one directory per bucket: `documents`,
+`viewed` and `plans`. A bucket directory holds:
+
+- one `k-*.rec` file per record;
+- `.lock`, held by a process while it changes the bucket (reads don't take it);
+- `.revision`, the last revision number the bucket gave out;
+- `t-*.tmp` files while a record is being written.
+
+harnx-review creates these directories as `0700` and files as `0600` on Unix. It doesn't
+change the mode of a directory that already exists, so keep an existing `--store-dir` private
+yourself. The store directory and the bucket directories can't be symlinks.
+
+A record that hasn't been written for `--review-retention-seconds` (default 30 days) reads as
+absent. Reading it doesn't renew it. A sweep at startup and then every hour deletes expired
+records and temporary files left by a crash. It only looks in the three bucket directories, so
+anything else in the store directory is left alone. A review document is limited to 512 KiB, viewed
+state to 128 KiB and a plan's path list to 64 KiB. There is no limit on the total size of the
+store. A record is synced to disk before it replaces the old one, but syncing its directory is
+best effort on Unix and not done elsewhere, so a power loss can lose the last write or a newly
+created bucket.
+
+If a review keeps answering 503 and stderr says `unreadable record k-....rec`, reset the review
+by deleting the named file from its bucket directory.
 
 ## Verify
 
@@ -611,16 +662,17 @@ packaging, two-replica NATS/ingress topology, and agent container mount prerequi
 
 ## Shared review state
 
-With auth configured, startup also opens bounded review/viewed KV buckets on the same
-NATS transport. Compare opens one shared generation per immutable repository id/head.
+Startup opens review and viewed-state buckets, on NATS or in the
+[file store](#file-store) directory. Compare opens one shared generation per immutable
+repository id/head.
 All saved comments are visible to repo-authorized browsers; Submit marks an author's
 exact selection ready. The agent `reviews_feedback` tool exposes only currently submitted
 versions. Repeat reads don't consume feedback. Authenticated SSE carries invalidations,
 not annotation bodies, and watches same-user viewed state as well as shared feedback.
 
 Review documents, viewed state and session links are read and written through
-`reviews::bucket::KvBucket`. NATS is the only implementation. The contract any
-implementation must meet is `tests/it/kv_contract.rs`.
+`reviews::bucket::KvBucket`. It has two implementations, one on NATS KV and one on a
+directory of files. The contract both must meet is `tests/it/kv_contract.rs`.
 
 See [review state API](docs/state-api.md) for exact routes/types, concurrency semantics,
 limits, unavailable-code behavior and reusable two-replica fixture. `runtime::router`
@@ -639,7 +691,8 @@ submit reviews. After editing selected text, author must explicitly resubmit.
 ## Agent tools
 
 harnx-review also serves a `reviews` harnx toolset over NATS (`reviews_link`,
-`reviews_link_plan`, `reviews_feedback`, `reviews_reply`, `reviews_resolve`) in both modes.
+`reviews_link_plan`, `reviews_feedback`, `reviews_reply`, `reviews_resolve`) in both modes,
+except with [`--store files`](#file-store).
 `reviews_link_plan` returns a plan page link carrying a capability token (`?token=`); see
 [Plan reviews](docs/state-api.md#plan-reviews) for the token and attachment origin.
 `reviews_link` records which harnx session opened a review in the

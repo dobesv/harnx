@@ -263,6 +263,8 @@ selects the harnx-review user as a certificate does, with no certificates to iss
 | Flag | Environment variable | Default | Purpose |
 | --- | --- | --- | --- |
 | `--auth-config` | `HARNX_REVIEW_AUTH_CONFIG` | None | Path to auth JSON. Selects the mode: with it the service runs in OAuth (hosted) mode, without it in single-user [local mode](#local-mode-single-user-tool-server). |
+| `--store` | `HARNX_REVIEW_STORE` | `nats` | Where reviews are kept: `nats` or `files`. `files` needs no NATS server, works only in local mode and doesn't serve the `reviews` tools. See [File store](../../crates/harnx-review/README.md#file-store). |
+| `--store-dir` | `HARNX_REVIEW_STORE_DIR` | `<local user data dir>/harnx-review/store` | Directory for `--store files`; rejected with `--store nats`. Local filesystem only. |
 | `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for the HTTP listener in OAuth mode. Requires `--auth-config`; without it the command fails at argument parsing. Local mode always binds a random loopback port. |
 | `--attachment-base` | `HARNX_REVIEW_ATTACHMENT_BASE` | None | Public base URL for plan attachments, on a host other than `--public-base`'s (HTTPS unless loopback; may have a path prefix). Without it plans list attachments but don't serve them. OAuth mode only; local mode rejects it. |
 | `--attachment-addr` | `HARNX_REVIEW_ATTACHMENT_ADDR` | `127.0.0.1:8087` | TCP bind address of the attachment listener. Requires `--attachment-base`. Give each replica on one host its own port. |
@@ -1023,6 +1025,12 @@ Local mode is for running harnx-review on a developer machine, typically as a ha
 tool server, rather than as a hosted deployment. It's what you get without
 `--auth-config`: it needs only a NATS connection and a PAT, with no OAuth app or keyring.
 
+With `--store files`, local mode needs no NATS server and keeps reviews in a local directory.
+It is single-user and doesn't serve the `reviews` tools yet. The NATS connection settings and
+[NATS permissions](#nats-permissions) in this guide don't apply to it. See
+[File store](../../crates/harnx-review/README.md#file-store). The rest of this section assumes
+the default `--store nats`.
+
 ```sh
 HARNX_NATS_URL=nats://nats.internal:4222 \
 HARNX_NATS_TLS=true \
@@ -1098,7 +1106,7 @@ harnx-review
 harnx-review registers a `reviews` toolset in the harnx tool registry, so agents call
 `reviews_link`, `reviews_link_plan`, `reviews_reply`, `reviews_resolve` and
 `reviews_feedback` like any other tool
-server's tools. Both modes always serve it. Tools are
+server's tools. Both modes always serve it, except local mode with `--store files`. Tools are
 registered under `HARNX_SERVER_SCOPE` (default `shared`).
 
 - `reviews_link {repo, head, base?}` opens the pushed-head review and returns its `url`,

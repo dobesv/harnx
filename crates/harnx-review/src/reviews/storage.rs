@@ -36,6 +36,23 @@ impl ReviewBucket {
         }
         serde_json::from_slice(value).map_err(|_| unavailable())
     }
+    /// Serializes a record, refusing one over the size limit with `too_large` before it reaches the
+    /// store, which would only report it as unavailable.
+    fn encode<T: Serialize>(&self, value: &T, too_large: &'static str) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
+        if bytes.len() > self.max_bytes {
+            return Err(Error::limit(too_large));
+        }
+        Ok(bytes)
+    }
+    /// Writes `value` whatever the key holds.
+    pub async fn put<T: Serialize>(&self, key: &str, value: &T) -> Result<u64> {
+        let bytes = self.encode(value, "record exceeds the review storage limit")?;
+        self.kv
+            .put(key, bytes.into())
+            .await
+            .map_err(|_| unavailable())
+    }
     pub async fn write<T: Serialize>(&self, key: &str, value: &T, revision: u64) -> Result<u64> {
         self.write_before(key, value, revision, None).await
     }
@@ -46,10 +63,7 @@ impl ReviewBucket {
         revision: u64,
         expires: Option<DateTime<Utc>>,
     ) -> Result<u64> {
-        let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
-        if bytes.len() > self.max_bytes {
-            return Err(Error::limit("review storage limit exceeded; shorten/remove feedback or viewed entries before retrying"));
-        }
+        let bytes = self.encode(value, "review storage limit exceeded; shorten/remove feedback or viewed entries before retrying")?;
         self.kv
             .update(key, bytes.into(), revision, expires)
             .await

@@ -3,9 +3,10 @@
 //! The one startup pipeline both modes share.
 //!
 //! [`Runtime::start`] runs the steps in a fixed order: bind the review listener and derive the
-//! public base, bind the attachment listener, connect NATS, build the [`AccessMode`], then open
-//! the cache, review store and plan source. [`Runtime::router`] mounts the same routes behind
-//! the same outer [`Bounds`] layer in both modes; only the access mode differs.
+//! public base, bind the attachment listener, connect NATS or open the store directory, build the
+//! [`AccessMode`], then open the cache, review store and plan source. [`Runtime::router`] mounts
+//! the same routes behind the same outer [`Bounds`] layer in both modes; only the access mode
+//! differs.
 //!
 //! Plan attachments get their own listener and origin ([`Runtime::attachment_router`]): local
 //! mode binds a second port on the review address, OAuth mode binds `--attachment-addr` for
@@ -19,12 +20,13 @@ use crate::{
     http::{self, AppState},
     listener::Bounds,
     local::LocalAccess,
-    plan_source::{NatsPlanSource, PlanSource},
+    plan_source::{FilePlans, PlanSource},
     reviews::{
         api::{
             plan::{attachment::AttachmentState, PlanAccess, PlanReviewState},
             ReviewState,
         },
+        bucket::files::FileStore,
         ReviewPolicy, ReviewStore,
     },
     tools::HttpListener,
@@ -37,14 +39,19 @@ use tokio::net::TcpListener;
 use url::Url;
 
 mod attachments;
+mod backing;
 mod cli;
 use attachments::{bind_attachments, check_mode, BoundAttachments};
 pub use attachments::{AttachmentServing, AttachmentSettings};
+use backing::Backing;
 pub use cli::settings_from_cli;
 
 /// How long local mode's startup `GET /user` check may take before routes report a
 /// configuration error.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why OAuth mode can't use the file store.
+const SINGLE_USER_STORE: &str = "the file store is single-user: remove --auth-config or use --store nats (HARNX_REVIEW_AUTH_CONFIG, HARNX_REVIEW_STORE)";
 
 /// Everything startup needs, parsed and checked before anything is bound or connected.
 pub struct RuntimeSettings {
@@ -55,13 +62,22 @@ pub struct RuntimeSettings {
     pub public_base: Option<Url>,
     /// Its `public_base` is replaced by the resolved base once the listener is bound.
     pub service: ServiceConfig,
-    pub nats: NatsEndpoint,
+    pub store: StoreSettings,
     pub policy: ReviewPolicy,
     pub bounds: Bounds,
     /// Overrides the GitHub API endpoints (tests).
     pub endpoints: Option<Endpoints>,
     pub mode: ModeSettings,
     pub attachments: AttachmentSettings,
+}
+
+/// Where reviews and viewed state are kept.
+pub enum StoreSettings {
+    Nats(NatsEndpoint),
+    /// A directory on this host, local mode only.
+    Files {
+        dir: PathBuf,
+    },
 }
 
 pub enum ModeSettings {
@@ -83,10 +99,16 @@ pub struct Runtime {
     pub service: Arc<Service>,
     pub store: Arc<ReviewStore>,
     pub access: AccessMode,
-    pub nats: async_nats::Client,
+    /// `None` with the file store.
+    pub nats: Option<async_nats::Client>,
+    /// The directory reviews are kept in, when they are not in NATS.
+    pub file_store: Option<Arc<FileStore>>,
+    /// JetStream replicas for buckets this instance creates; 1 with the file store.
     pub replicas: usize,
-    /// Plan content for plan reviews, read from the NATS plan stores.
+    /// Plan content for plan reviews.
     pub plans: Arc<dyn PlanSource>,
+    /// Registers plans held in local files; `None` with the NATS store.
+    pub file_plans: Option<Arc<FilePlans>>,
     /// Plan review tokens and attachment links.
     pub plan_access: Arc<PlanAccess>,
     pub addr: SocketAddr,
@@ -102,14 +124,15 @@ pub struct Listeners {
 }
 
 impl Runtime {
-    /// Binds the listener, connects NATS, builds the access mode and opens the stores. In local
-    /// mode a missing token does not fail startup: routes and tools report it instead.
+    /// Binds the listener, connects NATS or opens the store directory, builds the access mode and
+    /// opens the stores. In local mode a missing token does not fail startup: routes and tools
+    /// report it instead.
     pub async fn start(settings: RuntimeSettings) -> anyhow::Result<(Arc<Self>, Listeners)> {
         let RuntimeSettings {
             addr,
             public_base,
             mut service,
-            nats,
+            store,
             policy,
             bounds,
             endpoints,
@@ -118,30 +141,33 @@ impl Runtime {
         } = settings;
         let local = matches!(mode, ModeSettings::Local { .. });
         check_mode(local, addr, public_base.is_some(), &attachments)?;
+        anyhow::ensure!(
+            local || matches!(store, StoreSettings::Nats(_)),
+            SINGLE_USER_STORE
+        );
         let (listener, addr) = bind(addr, "review").await?;
         service.public_base = resolve_public_base(public_base, addr)?;
         service.validate()?;
         let bound = bind_attachments(local, attachments, addr, &service.public_base).await?;
-        let client = crate::nats::connect(&nats).await?;
-        let js = async_nats::jetstream::new(client.clone());
+        let backing = Backing::open(store, &policy).await?;
         let opening = Opening {
-            js: &js,
-            replicas: nats.resolved_replicas(),
+            backing: &backing,
             addr,
             endpoints,
             public_base: &service.public_base,
         };
-        let replicas = opening.replicas;
         let (access, github) = open_access(mode, opening).await?;
-        tokio::spawn(probe_plan_stores(js.clone()));
+        let plans = backing.plans(service.limits.max_file_bytes)?;
         let (plan_access, attachments, attachment_listener) = BoundAttachments::split(bound);
         let runtime = Arc::new(Self {
             service: Service::new(service, github).await?,
-            store: ReviewStore::open(&js, replicas, policy).await?,
+            store: backing.reviews(policy).await?,
             access,
-            nats: client,
-            replicas,
-            plans: Arc::new(NatsPlanSource::new(js)),
+            nats: backing.client(),
+            file_store: backing.files(),
+            replicas: backing.replicas(),
+            plans: plans.source,
+            file_plans: plans.files,
             plan_access: Arc::new(plan_access),
             addr,
             bounds,
@@ -243,8 +269,7 @@ fn plan_store_warning(plans: Option<String>, attachments: Option<String>) -> Opt
 
 /// What either access mode needs while it opens.
 struct Opening<'a> {
-    js: &'a async_nats::jetstream::Context,
-    replicas: usize,
+    backing: &'a Backing,
     addr: SocketAddr,
     endpoints: Option<Endpoints>,
     public_base: &'a Url,
@@ -293,13 +318,17 @@ async fn open_oauth(
         backend,
         options,
     } = settings;
+    // `Runtime::start` refuses this pair before it opens anything.
+    let Backing::Nats { js, replicas, .. } = opening.backing else {
+        bail!(SINGLE_USER_STORE);
+    };
     let github = opening.github(backend)?;
     let options = AuthOptions {
-        replicas: opening.replicas,
+        replicas: *replicas,
         ..options
     };
     let public_base = opening.public_base.clone();
-    let auth = Auth::open(config, opening.js, github.clone(), public_base, options).await?;
+    let auth = Auth::open(config, js, github.clone(), public_base, options).await?;
     Ok((AccessMode::OAuth(auth), github))
 }
 

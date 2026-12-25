@@ -2,20 +2,23 @@
 
 //! [`RuntimeSettings`] from the command line.
 
-use super::{AttachmentSettings, ModeSettings, OAuthSettings, RuntimeSettings, PROBE_TIMEOUT};
+use super::{
+    AttachmentSettings, ModeSettings, OAuthSettings, RuntimeSettings, StoreSettings, PROBE_TIMEOUT,
+    SINGLE_USER_STORE,
+};
 use crate::{
     auth::{config::AuthConfig, AuthOptions},
-    config::{Cli, LOCAL_ADDR},
+    config::{default_store_dir, Cli, StoreKind, LOCAL_ADDR},
     listener::Bounds,
 };
-use anyhow::{bail, Context};
-use harnx_nats_common::connect::NatsEndpoint;
+use anyhow::{bail, ensure, Context};
 use std::{net::SocketAddr, path::PathBuf};
 use url::Url;
 
 /// Startup settings from the command line. `--auth-config` selects OAuth mode; without it,
 /// local mode refuses the options that only make sense with GitHub OAuth.
 pub async fn settings_from_cli(mut cli: Cli) -> anyhow::Result<RuntimeSettings> {
+    check_store_options(&cli)?;
     let policy = cli.review.policy();
     let public_base = cli.public_base.take();
     let attachments = AttachmentSettings {
@@ -30,7 +33,7 @@ pub async fn settings_from_cli(mut cli: Cli) -> anyhow::Result<RuntimeSettings> 
         addr: chosen.addr,
         public_base,
         service: cli.service_config()?,
-        nats: chosen.nats,
+        store: chosen.store,
         policy,
         bounds: Bounds::default(),
         endpoints: None,
@@ -42,8 +45,35 @@ pub async fn settings_from_cli(mut cli: Cli) -> anyhow::Result<RuntimeSettings> 
 /// The per-mode part of [`RuntimeSettings`].
 struct ChosenMode {
     addr: SocketAddr,
-    nats: NatsEndpoint,
+    store: StoreSettings,
     mode: ModeSettings,
+}
+
+/// The file store works for one user on one host, with no harnx sessions to deliver to.
+fn check_store_options(cli: &Cli) -> anyhow::Result<()> {
+    let files = cli.store == StoreKind::Files;
+    ensure!(
+        files || cli.store_dir.is_none(),
+        "--store-dir needs --store files (HARNX_REVIEW_STORE_DIR, HARNX_REVIEW_STORE)"
+    );
+    ensure!(!files || cli.auth_config.is_none(), SINGLE_USER_STORE);
+    ensure!(
+        !files || cli.session_cluster.is_none(),
+        "--session-cluster needs --store nats (HARNX_REVIEW_SESSION_CLUSTER, HARNX_REVIEW_STORE)"
+    );
+    Ok(())
+}
+
+fn local_store(cli: &mut Cli) -> anyhow::Result<StoreSettings> {
+    match cli.store {
+        StoreKind::Nats => crate::nats::endpoint_from_env()
+            .context("local mode stores reviews in the harnx NATS server")
+            .map(StoreSettings::Nats),
+        StoreKind::Files => {
+            let dir = cli.store_dir.take().map_or_else(default_store_dir, Ok)?;
+            Ok(StoreSettings::Files { dir })
+        }
+    }
 }
 
 fn local_mode(
@@ -55,11 +85,9 @@ fn local_mode(
         bail!("local mode (no --auth-config) serves plan attachments from a second loopback port; remove --attachment-base (HARNX_REVIEW_ATTACHMENT_BASE)");
     }
     let token_file = local_token_file(cli, public_base)?;
-    let nats = crate::nats::endpoint_from_env()
-        .context("local mode stores reviews in the harnx NATS server")?;
     Ok(ChosenMode {
         addr: LOCAL_ADDR,
-        nats,
+        store: local_store(cli)?,
         mode: ModeSettings::Local {
             token_file,
             probe_timeout: PROBE_TIMEOUT,
@@ -83,7 +111,7 @@ async fn oauth_mode(
         .transpose()?;
     Ok(ChosenMode {
         addr: crate::config::oauth_addr(cli),
-        nats,
+        store: StoreSettings::Nats(nats),
         mode: ModeSettings::OAuth(Box::new(OAuthSettings {
             config,
             backend,
@@ -108,4 +136,64 @@ fn local_token_file(cli: &mut Cli, public_base: bool) -> anyhow::Result<Option<P
         bail!("local mode (no --auth-config) authenticates with a personal access token (HARNX_REVIEW_GITHUB_TOKEN_FILE), not GitHub App credentials");
     }
     Ok(cli.github.github_token_file.take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::{clear_cli_env, EnvGuard, ENV_LOCK};
+    use clap::Parser;
+
+    /// [`settings_from_cli`] for these arguments, with no ambient review or NATS settings.
+    fn settings(args: &[&str]) -> anyhow::Result<RuntimeSettings> {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = clear_cli_env();
+        let _nats = EnvGuard::remove("HARNX_NATS_URL");
+        let cli = Cli::try_parse_from([&["harnx-review"], args].concat())?;
+        tokio::runtime::Runtime::new()?.block_on(settings_from_cli(cli))
+    }
+
+    fn store_dir(args: &[&str]) -> PathBuf {
+        match settings(args).unwrap().store {
+            StoreSettings::Files { dir } => dir,
+            StoreSettings::Nats(_) => panic!("expected the file store"),
+        }
+    }
+
+    #[test]
+    fn file_store_settings_need_no_nats_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        assert_eq!(
+            store_dir(&["--store", "files", "--store-dir", path]),
+            dir.path()
+        );
+        assert_eq!(
+            store_dir(&["--store", "files"]),
+            default_store_dir().unwrap()
+        );
+        let error = settings(&[]).err().expect("the NATS store needs a server");
+        assert!(format!("{error:#}").contains("HARNX_NATS_URL"), "{error:#}");
+    }
+
+    #[test]
+    fn file_store_refuses_hosted_and_harnx_only_options() {
+        for (args, message) in [
+            (
+                &["--store", "files", "--auth-config", "auth.json"][..],
+                "the file store is single-user: remove --auth-config or use --store nats",
+            ),
+            (
+                &["--store-dir", "/s"][..],
+                "--store-dir needs --store files",
+            ),
+            (
+                &["--store", "files", "--session-cluster", "east"][..],
+                "--session-cluster needs --store nats",
+            ),
+        ] {
+            let error = settings(args).err().expect("refused").to_string();
+            assert!(error.contains(message), "{args:?}: {error}");
+        }
+    }
 }

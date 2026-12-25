@@ -30,7 +30,7 @@ use harnx_review::{
     listener::Bounds,
     local::Identity,
     reviews::ReviewPolicy,
-    runtime::{ModeSettings, Runtime, RuntimeSettings},
+    runtime::{ModeSettings, Runtime, RuntimeSettings, StoreSettings},
     tools::{ReviewTools, ToolDeps},
 };
 use harnx_runtime::{
@@ -240,10 +240,10 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         addr: "127.0.0.1:0".parse()?,
         public_base: None,
         service: local_service_config(&cache_base, web_assets)?,
-        nats: NatsEndpoint {
+        store: StoreSettings::Nats(NatsEndpoint {
             url: nats_url,
             ..Default::default()
-        },
+        }),
         policy: ReviewPolicy::default(),
         bounds: Bounds::default(),
         endpoints: Some(Endpoints::loopback_fixture(
@@ -277,14 +277,15 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         tasks.join_all().await;
     });
 
-    let js = async_nats::jetstream::new(runtime.nats.clone());
+    let client = runtime.nats.clone().expect("nats store");
+    let js = async_nats::jetstream::new(client.clone());
     let seeded = seed_plan(&js).await?;
-    let session_storage_key = create_leased_session(&runtime.nats, &js).await?;
+    let session_storage_key = create_leased_session(&client, &js).await?;
 
     let tools = ReviewTools::open(ToolDeps {
         service: runtime.service.clone(),
         store: runtime.store.clone(),
-        nats: runtime.nats.clone(),
+        nats: client,
         replicas: 1,
         retention: Duration::from_secs(30 * 86400),
         access: runtime.access.clone(),

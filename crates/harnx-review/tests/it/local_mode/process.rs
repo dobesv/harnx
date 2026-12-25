@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 use harnx_review::auth::config::OAuthProvider;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    io::{AsyncBufReadExt, BufReader, Lines},
+    process::{Child, ChildStderr, Command},
 };
 
 pub(crate) fn command(root: &Path) -> Command {
@@ -41,27 +41,39 @@ pub(crate) fn client() -> reqwest::Client {
         .unwrap()
 }
 
-/// Reads stderr until the line starting with `prefix` and returns the rest of that line.
-async fn listening_line(child: &mut Child, prefix: &'static str) -> String {
-    let stderr = child.stderr.take().unwrap();
-    let mut lines = BufReader::new(stderr).lines();
-    let rest = tokio::time::timeout(Duration::from_secs(120), async {
+type StderrLines = Lines<BufReader<ChildStderr>>;
+
+fn stderr_lines(child: &mut Child) -> StderrLines {
+    BufReader::new(child.stderr.take().unwrap()).lines()
+}
+
+/// Reads until the line starting with `prefix` and returns the rest of that line.
+async fn next_line_after(lines: &mut StderrLines, prefix: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(120), async {
         while let Some(line) = lines.next_line().await.unwrap() {
             if let Some(rest) = line.strip_prefix(prefix) {
                 return rest.to_owned();
             }
         }
-        panic!("process exited before listening");
+        panic!("process exited before printing {prefix:?}");
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// [`next_line_after`] on the child's stderr, which is drained from then on.
+async fn listening_line(child: &mut Child, prefix: &str) -> String {
+    let mut lines = stderr_lines(child);
+    let rest = next_line_after(&mut lines, prefix).await;
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     rest
 }
 
+const LOCAL_LISTENING: &str = "harnx-review local mode listening on ";
+
 /// Reads stderr until the local-mode listening line and returns the base URL it names.
 pub(crate) async fn listening_base(child: &mut Child) -> String {
-    listening_line(child, "harnx-review local mode listening on ").await
+    listening_line(child, LOCAL_LISTENING).await
 }
 
 /// Reads stderr until the hosted listening line and returns the base URL of its bound address.
@@ -77,7 +89,7 @@ async fn local_mode_rejects_hosted_only_options() {
     let root = tempfile::tempdir().unwrap();
     let token = root.path().join("token");
     std::fs::write(&token, "x").unwrap();
-    let cases: [(&[&str], &str); 3] = [
+    let cases: [(&[&str], &str); 4] = [
         (&["--local-cache-base", "b"], "unexpected argument"),
         (&["--public-base", "http://127.0.0.1:9/"], "--public-base"),
         (
@@ -90,6 +102,10 @@ async fn local_mode_rejects_hosted_only_options() {
                 "key.pem",
             ],
             "GitHub App",
+        ),
+        (
+            &["--store", "files", "--auth-config", "auth.json"],
+            "--auth-config",
         ),
     ];
     for (args, message) in cases {
@@ -217,6 +233,86 @@ async fn bare_process_starts_local_mode_on_a_random_loopback_port() {
         .unwrap();
     assert_eq!(config["public_base"], base);
     assert_eq!(config["auth_required"], false);
+}
+
+/// `command` cleared every `HARNX_NATS_*` variable, so a NATS connection would fail startup.
+#[tokio::test]
+async fn file_store_starts_without_nats_and_serves_http() {
+    let root = tempfile::tempdir().unwrap();
+    let token = root.path().join("token");
+    std::fs::write(&token, "x").unwrap();
+    let store = root.path().join("store");
+    let mut child = command(root.path())
+        .args(["--store", "files", "--store-dir"])
+        .arg(&store)
+        .env("HARNX_REVIEW_GITHUB_TOKEN_FILE", &token)
+        .env("HARNX_REVIEW_CACHE_ROOT", root.path().join("cache"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = stderr_lines(&mut child);
+    let base = next_line_after(&mut lines, LOCAL_LISTENING).await;
+    let rest = next_line_after(&mut lines, "harnx-review file store at ").await;
+    assert_eq!(
+        rest,
+        format!(
+            "{}; the reviews tools are not served in this mode",
+            store.display()
+        )
+    );
+    let response = client().get(format!("{base}healthz")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(store.join("documents/.lock").is_file());
+}
+
+/// The `documents` bucket exists before the process starts and holds a record from 2020, far
+/// past any retention.
+#[tokio::test]
+async fn startup_sweeps_expired_records_from_the_file_store() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    let documents = store.join("documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    std::fs::write(documents.join(".lock"), "").unwrap();
+    let old = documents.join("k-old.rec");
+    std::fs::write(
+        &old,
+        "{\"revision\":1,\"written_at\":\"2020-01-01T00:00:00Z\"}\nvalue",
+    )
+    .unwrap();
+    let mut child = command(root.path())
+        .args(["--store", "files", "--store-dir"])
+        .arg(&store)
+        .env("HARNX_REVIEW_CACHE_ROOT", root.path().join("cache"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    listening_base(&mut child).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while old.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the expired record was not swept");
+}
+
+#[tokio::test]
+async fn unusable_store_dir_fails_startup_naming_the_flag() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    let output = command(root.path())
+        .args(["--store", "files", "--store-dir"])
+        .arg(&file)
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--store-dir"), "{stderr}");
+    assert!(stderr.contains(&file.display().to_string()), "{stderr}");
 }
 
 /// Runs the `reviews` tool server in a child process. Unix-only: stopping it cleanly takes

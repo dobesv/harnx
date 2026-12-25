@@ -4,7 +4,7 @@ mod agent_feedback;
 mod agent_replies;
 mod anchors;
 mod boundaries;
-mod events;
+pub(crate) mod events;
 pub(crate) mod fixture;
 mod idempotency;
 mod metrics;

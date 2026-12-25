@@ -6,6 +6,7 @@ mod cache_privacy;
 mod cache_quota;
 mod config;
 mod edges;
+mod file_store;
 mod fixtures;
 mod git_provenance;
 #[path = "../support/github_objects.rs"]
