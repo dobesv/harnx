@@ -308,15 +308,24 @@ fn assert_no_init_sentinels(label: &str, text: &str) {
     }
 }
 
-/// B1: rmcp builds session-recovery errors *after* the HTTP adapter already
-/// ran. A session-bound POST gets 404 → `SessionExpired` → automatic
-/// re-initialization → the answer is an HTTP 200 JSON-RPC error echoing the
-/// presented token in message and data → `ReinitializationFailed`, whose
-/// Display the old catch-all forwarded verbatim. The complete downstream
-/// serialized frame must now carry only the static text, under hostile
-/// trace-level logging, with stderr drained to EOF.
+/// The serialized JSON-RPC error frame of an echo call that must fail.
+async fn failed_echo_frame(peer: &rmcp::Peer<rmcp::RoleClient>, text: &str) -> String {
+    match peer.call_tool(echo_args(text)).await {
+        Err(rmcp::service::ServiceError::McpError(frame)) => {
+            serde_json::to_string(&frame).expect("serialize downstream frame")
+        }
+        other => panic!("expected a JSON-RPC error frame, got: {other:?}"),
+    }
+}
+
+/// B1: a session-bound POST gets 404, so that call fails with rmcp's static
+/// session-expired text and is not sent again. The next call reconnects, and
+/// the upstream answers its `initialize` with an HTTP 200 JSON-RPC error
+/// echoing the presented token in message and data. The complete downstream
+/// frame must carry only the static text, under hostile trace-level logging,
+/// with stderr drained to EOF.
 #[tokio::test(flavor = "multi_thread")]
-async fn stateful_404_reinitialization_failure_is_replaced_with_safe_text() -> Result<()> {
+async fn stateful_404_reconnect_failure_is_replaced_with_safe_text() -> Result<()> {
     harnx_core::require_nextest();
     let upstream = ClientCredentialsUpstream::spawn_stateful().await;
     let (dir, secret) = write_client_secret_file();
@@ -325,33 +334,36 @@ async fn stateful_404_reinitialization_failure_is_replaced_with_safe_text() -> R
     let peer = proxy.peer().clone();
 
     peer.call_tool(echo_args("warm up")).await?;
-    assert!(
-        upstream.state.initialize_count.load(Ordering::SeqCst) >= 1,
-        "the warm-up connection must have initialized a session"
+    assert_eq!(
+        upstream.state.initialize_count.load(Ordering::SeqCst),
+        1,
+        "the warm-up connection must have initialized one session"
     );
     upstream.state.expire_sessions.store(true, Ordering::SeqCst);
     upstream.state.fail_initialize.store(true, Ordering::SeqCst);
 
-    let err = peer
-        .call_tool(echo_args("after session expiry"))
-        .await
-        .expect_err("session recovery failure must surface as an error");
-    let rmcp::service::ServiceError::McpError(frame) = err else {
-        panic!("expected the sanitized error frame, got: {err}");
-    };
-    let serialized = serde_json::to_string(&frame).expect("serialize downstream frame");
-    assert!(
-        serialized.contains(SAFE_UPSTREAM_FAILURE),
-        "downstream frame must carry the static text: {serialized}"
+    let expired = failed_echo_frame(&peer, "on the expired session").await;
+    assert!(expired.contains("Session expired (HTTP 404)"), "{expired}");
+    assert_no_init_sentinels("expired-session frame", &expired);
+    assert_eq!(
+        upstream.state.initialize_count.load(Ordering::SeqCst),
+        1,
+        "the call that lost the session must not reconnect or be replayed"
     );
-    assert_no_init_sentinels("downstream frame", &serialized);
 
-    // The 404 really drove a re-initialization, and it failed — that is the
-    // B1 recovery path, not a plain transport failure.
+    let refused = failed_echo_frame(&peer, "on the next session").await;
+    assert!(
+        refused.contains(SAFE_UPSTREAM_FAILURE),
+        "downstream frame must carry the static text: {refused}"
+    );
+    assert_no_init_sentinels("downstream frame", &refused);
+
+    // The second call really reconnected and was refused; this is not a
+    // plain transport failure.
     assert_eq!(
         upstream.state.initialize_count.load(Ordering::SeqCst),
         2,
-        "session expiry must trigger exactly one re-initialization"
+        "the next call must open exactly one new session"
     );
 
     proxy.cancel().await?;
@@ -363,6 +375,11 @@ async fn stateful_404_reinitialization_failure_is_replaced_with_safe_text() -> R
     assert!(
         drained.contains("starting in client-credentials mode"),
         "app positive control missing from drained stderr:\n{drained}"
+    );
+    assert_eq!(
+        drained.matches("the upstream connection was lost").count(),
+        1,
+        "{drained}"
     );
     assert_no_init_sentinels("drained stderr", &drained);
 

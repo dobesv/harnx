@@ -20,6 +20,7 @@ mod fake_mrtr_upstream;
 pub mod message_patches;
 pub mod native;
 pub mod server;
+mod session_loss;
 pub mod shared_nats;
 pub mod transport;
 

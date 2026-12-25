@@ -365,12 +365,13 @@ still leave the tool server unavailable, not just late. The tool catalog is fixe
 startup: restart the server to pick up upstream tool changes. In the stdio proxy,
 validation and token acquisition are lazy: `--healthz-addr` can report ready as
 soon as the proxy starts listening, before OAuth flags, URLs, the secret
-file, or the token endpoint are validated; endpoint validation and secret-file
-reading happen on the first upstream MCP connect (without contacting either
-endpoint on failure), and the first token exchange runs on the first
-authenticated upstream request. Each token exchange has a 30-second total
-deadline covering headers and body (1 MiB cap); MCP streams keep no request
-timeout. Tokens with `expires_in` refresh lazily inside the 60-second
+file, or the token endpoint are validated; endpoint validation and reading the
+secret and TLS files happen on every upstream MCP connect, including
+reconnects (without contacting either endpoint on failure), and a token
+exchange runs on each connection's first authenticated request. Each token
+exchange has a 30-second total deadline covering headers and body (1 MiB cap),
+but during a stdio reconnect it also counts toward the 10 seconds a request
+waits for the new connection; MCP streams keep no request timeout. Tokens with `expires_in` refresh lazily inside the 60-second
 pre-expiry window on the same upstream session (`expires_in: 0` refreshes on
 the next independent request), while responses omitting `expires_in` refresh
 only on an identifiable HTTP `401`. `POST` and SSE `GET` requests replay at most

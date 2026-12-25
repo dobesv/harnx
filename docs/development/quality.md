@@ -17,7 +17,10 @@ complexity, deeper nesting, more parameters or more `unwrap`s. A file already
 over the length limit may grow; only crossing the limit counts. The module
 limit (`srp_module`, 300 lines in production code) leaves comments out of the
 count, so deleting comments never clears it: move a cohesive piece of the
-module into a sibling one instead.
+module into a sibling one instead. It also stops counting at the first line
+whose trimmed text starts with `#[cfg(test)]` (outside block comments), so
+keep `#[cfg(test)]` items and test modules after production code or the check
+misses what follows.
 
 On a multi-commit branch, a per-task run with `--base HEAD` measures only the
 last commit's delta and misses findings earlier commits added — a branch

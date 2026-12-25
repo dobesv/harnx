@@ -29,3 +29,7 @@ mod client_credentials;
 // OTLP telemetry helpers, so they build and run on Unix only.
 #[cfg(unix)]
 mod shared_nats;
+
+// Uses the shared-NATS mock upstream, which is Unix-only with its module.
+#[cfg(unix)]
+mod stdio_reconnect;

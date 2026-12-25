@@ -31,9 +31,12 @@ fn free_port() -> Result<u16> {
         .port())
 }
 
-/// Binds a loopback port without listening on it: connects to it are
-/// refused, as with no broker running, and no other process (or ephemeral
-/// outbound socket) can take the port while the binary waits on it. A port
+/// Binds a loopback port without listening on it: connects to it fail, and
+/// no other process (or ephemeral outbound socket) can take the port while
+/// the binary waits on it. Linux refuses the connects, as with no broker
+/// running. macOS drops them, so there each one lasts until the client's own
+/// 2-second connect timeout; the 15-second recovery window the test waits
+/// for ends the same either way. A port
 /// freed right away could be taken by another test's broker during the
 /// 15-second NATS recovery window, and the binary would register there.
 fn hold_refusing_port() -> Result<(tokio::net::TcpSocket, u16)> {

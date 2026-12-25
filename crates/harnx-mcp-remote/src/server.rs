@@ -4,125 +4,26 @@ use rmcp::model::{
     InitializeRequestParams, ListPromptsResult, ListResourcesResult, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
-use rmcp::service::{RequestContext, RoleClient, RoleServer, RunningService, ServiceError};
-use rmcp::Peer;
+use rmcp::service::{RequestContext, RoleServer, ServiceError};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::authenticated_http::SafeHttpError;
 use crate::cli::Cli;
-use crate::client_handler::RemoteClientHandler;
 use crate::message_patches::{MessagePatchError, MessagePatches};
-use crate::transport::{build_client_credentials_transport, build_transport, UpstreamTransport};
-use rmcp::transport::streamable_http_client::StreamableHttpError;
 use stdio_bound::{finish_result, ResultLimits};
+use upstream_errors::proxy_error;
+pub(crate) use upstream_errors::{
+    oauth_connect_error_text, oauth_proxy_error, safe_tool_error, SAFE_UPSTREAM_FAILURE,
+};
+use upstream_session::{CurrentSession, UpstreamSession};
 
+mod connect;
+mod connect_errors;
 mod stdio_bound;
-
-/// Replaces untrusted upstream text in failed tool results and decoded MCP
-/// service errors under client-credentials mode. Upstream text can echo the
-/// presented token (including a token that was retired mid-flight by a
-/// rotation), so no part of it can be forwarded without a redaction
-/// guarantee we cannot give here.
-pub(crate) const SAFE_UPSTREAM_FAILURE: &str =
-    "remote MCP call failed; upstream error output was withheld";
-
-/// Maps service/transport errors to JSON-RPC error frames.
-/// Per SEP-1303, transport and lifecycle errors legitimately remain as
-/// `Err(ErrorData)` rather than passing through as domain errors.
-fn proxy_error(err: rmcp::service::ServiceError) -> ErrorData {
-    // Preserve the existing JSON-RPC error mapping and upstream message text.
-    ErrorData::internal_error(err.to_string(), None)
-}
-
-/// Renders the OAuth transport's positively identified safe diagnostic, or
-/// `None` when the chain is not one.
-///
-/// `AuthenticatedHttp::safe_error` reduces every HTTP failure to its own
-/// app-authored `SafeHttpError` text or to one of rmcp's static labels
-/// before rmcp's worker ever sees it. But rmcp also builds transport errors
-/// *after* the adapter already ran: session recovery wraps the upstream
-/// JSON-RPC error in `ReinitializationFailed` (its Display embeds the
-/// upstream message and data), and response parsing keeps a body preview in
-/// `UnexpectedServerResponse`. Those, and any unclassified chain, carry
-/// upstream-controlled text and must not be displayed.
-// qual:allow(coupling, deh) reason: "The downcast is the security boundary itself: only a transport chain positively identified as the shared adapter's own error type may display, and rmcp gives no other way to recover the concrete type from DynamicTransportError's boxed source."
-fn oauth_safe_transport_text(
-    chain: &(dyn std::error::Error + Send + Sync + 'static),
-) -> Option<String> {
-    match chain.downcast_ref::<StreamableHttpError<SafeHttpError>>()? {
-        // The adapter/provider's safe, status-bearing diagnostics.
-        StreamableHttpError::Client(safe) => Some(safe.to_string()),
-        // rmcp-owned static labels and numeric status metadata; none of it
-        // is upstream-derived.
-        StreamableHttpError::HttpStatus(_)
-        | StreamableHttpError::SessionExpired
-        | StreamableHttpError::SessionRecoveryTimeout
-        | StreamableHttpError::ServerDoesNotSupportSse
-        | StreamableHttpError::ServerDoesNotSupportDeleteSession
-        | StreamableHttpError::UnexpectedEndOfStream
-        | StreamableHttpError::ResponseBodyTooLarge { .. }
-        | StreamableHttpError::TransportChannelClosed
-        | StreamableHttpError::MissingSessionIdInResponse
-        | StreamableHttpError::ControlRequestTimeout => Some(chain.to_string()),
-        // Untrusted: upstream JSON-RPC error text (ReinitializationFailed),
-        // upstream body previews (UnexpectedServerResponse), upstream header
-        // values (UnexpectedContentType, AuthRequired, InsufficientScope) and
-        // everything unclassified fail closed.
-        _ => None,
-    }
-}
-
-/// Client-credentials mode error mapping. Decoded MCP service errors keep
-/// their error code with static text. Transport errors keep the shared
-/// adapter's safe status-bearing diagnostics only when positively identified
-/// as such; every other variant — including rmcp's session-recovery errors,
-/// whose Display embeds upstream JSON-RPC message and data — is replaced
-/// with the static fallback (B1).
-pub(crate) fn oauth_proxy_error(err: rmcp::service::ServiceError) -> ErrorData {
-    match err {
-        ServiceError::McpError(error) => ErrorData::new(error.code, SAFE_UPSTREAM_FAILURE, None),
-        ServiceError::TransportSend(transport) => {
-            match oauth_safe_transport_text(transport.error.as_ref()) {
-                Some(safe) => ErrorData::internal_error(safe, None),
-                None => ErrorData::internal_error(SAFE_UPSTREAM_FAILURE, None),
-            }
-        }
-        // Local lifecycle variants are rmcp-owned labels, but they are not
-        // audited against upstream-controlled content; fail closed.
-        other => {
-            let _ = other;
-            ErrorData::internal_error(SAFE_UPSTREAM_FAILURE, None)
-        }
-    }
-}
-
-/// Renders an initialize failure for the connect-path JSON-RPC frame under
-/// client-credentials mode. The transport chain is safe only when the
-/// adapter's own diagnostic can be positively identified; `ConnectionClosed`
-/// carries local rmcp stage labels only. Everything else — decoded JSON-RPC
-/// initialize errors (`JsonRpcError`), messages/results Debug-printed by
-/// `ExpectedInitResponse`/`ExpectedInitResult`, unknown future variants —
-/// gets the static fallback (B9).
-pub(crate) fn oauth_connect_error_text(err: &rmcp::service::ClientInitializeError) -> String {
-    match err {
-        rmcp::service::ClientInitializeError::TransportError { error, .. } => {
-            oauth_safe_transport_text(error.error.as_ref())
-        }
-        rmcp::service::ClientInitializeError::ConnectionClosed(_) => Some(err.to_string()),
-        _ => None,
-    }
-    .unwrap_or_else(|| SAFE_UPSTREAM_FAILURE.to_string())
-}
-
-/// Replace an `is_error: true` tool result's content with a static safe
-/// diagnostic, preserving the failure flag and result envelope. This is an
-/// `Ok` service response, so it never went through `proxy_error`; successful
-/// results are never touched.
-pub(crate) fn safe_tool_error() -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(SAFE_UPSTREAM_FAILURE)])
-}
+mod upstream_errors;
+mod upstream_session;
 
 /// Log a failed message patch: flag, stage and failure kind only. The tool
 /// name is left out because the client chose it and nothing has checked it.
@@ -160,7 +61,9 @@ pub struct RemoteProxyServer {
     cli: Cli,
     patches: MessagePatches,
     limits: ResultLimits,
-    connection: Mutex<Option<RunningService<RoleClient, RemoteClientHandler>>>,
+    /// Held for a whole connection attempt, so only one runs at a time.
+    connecting: Mutex<()>,
+    session: CurrentSession,
     shutdown: CancellationToken,
 }
 
@@ -172,7 +75,8 @@ impl RemoteProxyServer {
             patches: MessagePatches::from_flags(&cli)?,
             limits: ResultLimits::from_policies(cli.output.policies()),
             cli,
-            connection: Mutex::new(None),
+            connecting: Mutex::new(()),
+            session: CurrentSession::default(),
             shutdown: CancellationToken::new(),
         })
     }
@@ -182,6 +86,14 @@ impl RemoteProxyServer {
     /// untrusted upstream text is replaced with safe diagnostics.
     fn client_credentials_mode(&self) -> bool {
         self.cli.oauth_token_url.is_some()
+    }
+
+    /// Error for a request that failed on `session`, which is dropped if the
+    /// failure shows it is gone. The request is not retried: the upstream may
+    /// already have run it.
+    fn request_error(&self, session: &Arc<UpstreamSession>, err: ServiceError) -> ErrorData {
+        self.session.note_failure(session, &err);
+        self.proxy_error(err)
     }
 
     /// Error mapping for this server's mode.
@@ -197,89 +109,12 @@ impl RemoteProxyServer {
         // Wake the connecting caller before waiting for its lock. A stalled
         // upstream handshake must not block shutdown or permit a later reconnect.
         self.shutdown.cancel();
-        let service = self.connection.lock().await.take();
-        if let Some(service) = service {
-            service.cancel().await?;
-        }
-        Ok(())
-    }
-
-    /// Discover-flow clients skip initialize, so every forwarded request uses
-    /// this same single-flight connection path. Only successful attempts are kept.
-    ///
-    /// The upstream handshake has no deadline: a stalled upstream holds the
-    /// connection lock, blocking the first request and queueing the rest until
-    /// `shutdown_remote` cancels the token. Fixing that needs a timeout local
-    /// to the handshake; a transport-level (reqwest) timeout would also cut off
-    /// long-running tool streams.
-    async fn ensure_connected(&self) -> Result<Peer<RoleClient>, ErrorData> {
-        let mut connection = self.connection.lock().await;
-        if self.shutdown.is_cancelled() {
-            return Err(ErrorData::internal_error(
-                "remote MCP proxy is shut down",
-                None,
-            ));
-        }
-        if let Some(service) = connection.as_ref() {
-            return Ok(service.peer().clone());
-        }
-
-        let service = tokio::select! {
-            biased;
-            _ = self.shutdown.cancelled() => {
-                return Err(ErrorData::internal_error("remote MCP proxy is shut down", None));
-            }
-            result = self.connect() => match result {
-                Ok(service) => service,
-                Err(error) => {
-                    log::warn!("failed to connect to remote MCP server: {}", error.message);
-                    return Err(error);
-                }
-            },
-        };
-        let peer = service.peer().clone();
-        *connection = Some(service);
-        Ok(peer)
-    }
-
-    async fn connect(&self) -> Result<RunningService<RoleClient, RemoteClientHandler>, ErrorData> {
-        let transport = self.connect_transport().await.map_err(|err| {
-            ErrorData::internal_error(
-                format!("failed to build remote MCP transport: {err:#}"),
-                None,
-            )
-        })?;
-        // Two connect branches: client-credentials mode serves through the
-        // auth adapter transport, everything else keeps the plain proxy
-        // transport and its diagnostics unchanged.
-        let result = match transport {
-            UpstreamTransport::Plain(transport) => {
-                rmcp::service::serve_client(RemoteClientHandler, transport).await
-            }
-            UpstreamTransport::Authenticated(transport) => {
-                rmcp::service::serve_client(RemoteClientHandler, transport).await
-            }
-        };
-        result.map_err(|err| {
-            let rendered = if self.client_credentials_mode() {
-                oauth_connect_error_text(&err)
-            } else {
-                err.to_string()
-            };
-            ErrorData::internal_error(
-                format!("failed to connect to remote MCP server: {rendered}"),
-                None,
-            )
-        })
-    }
-
-    async fn connect_transport(&self) -> anyhow::Result<UpstreamTransport> {
-        if self.client_credentials_mode() {
-            Ok(UpstreamTransport::Authenticated(
-                build_client_credentials_transport(&self.cli).await?,
-            ))
-        } else {
-            Ok(UpstreamTransport::Plain(build_transport(&self.cli).await?))
+        // Only wait out a running attempt. Holding the lock while the session
+        // closes would hang new requests instead of failing them.
+        drop(self.connecting.lock().await);
+        match self.session.take() {
+            Some(session) => session.close().await,
+            None => Ok(()),
         }
     }
 }
@@ -303,13 +138,13 @@ impl ServerHandler for RemoteProxyServer {
         _request: InitializeRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::InitializeResult, ErrorData> {
-        let peer = self.ensure_connected().await?;
+        let session = self.ensure_connected().await?;
         // Forward what the remote negotiated, but answer under this proxy's own
         // identity. `peer_info` reports the identity as optional because a
         // discovery response need not carry one; it is dropped either way, so
         // only the negotiated fields are copied across.
         let mut info = self.get_info();
-        if let Some(peer_info) = peer.peer_info() {
+        if let Some(peer_info) = session.peer().peer_info() {
             info.protocol_version = peer_info.protocol_version.clone();
             info.capabilities = peer_info.capabilities.clone();
             info.instructions = peer_info.instructions.clone();
@@ -325,11 +160,12 @@ impl ServerHandler for RemoteProxyServer {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let peer = self.ensure_connected().await?;
-        let page = peer
+        let session = self.ensure_connected().await?;
+        let page = session
+            .peer()
             .list_tools(request)
             .await
-            .map_err(|err| self.proxy_error(err))?;
+            .map_err(|err| self.request_error(&session, err))?;
         // Each page is patched on its own and forwarded with its patched
         // cursor; the client drives pagination.
         self.patches.tools_list(page).map_err(|error| {
@@ -354,10 +190,12 @@ impl ServerHandler for RemoteProxyServer {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        let peer = self.ensure_connected().await?;
-        peer.list_prompts(request)
+        let session = self.ensure_connected().await?;
+        session
+            .peer()
+            .list_prompts(request)
             .await
-            .map_err(|err| self.proxy_error(err))
+            .map_err(|err| self.request_error(&session, err))
     }
 
     async fn list_resources(
@@ -365,10 +203,12 @@ impl ServerHandler for RemoteProxyServer {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let peer = self.ensure_connected().await?;
-        peer.list_resources(request)
+        let session = self.ensure_connected().await?;
+        session
+            .peer()
+            .list_resources(request)
             .await
-            .map_err(|err| self.proxy_error(err))
+            .map_err(|err| self.request_error(&session, err))
     }
 }
 
@@ -395,27 +235,12 @@ impl RemoteProxyServer {
             Ok(request) => request,
             Err(error) => return Ok(rejected_call(started, error)),
         };
-        let peer = self.ensure_connected().await?;
-        // `peer	call_tool` returns `Result<CallToolResult, ServiceError>`. The Ok path
-        // includes remote CallToolResults where `is_error==true`, which correctly
-        // propagates to callers. The Err path (transport/lifecycle failures) is mapped
-        // to ErrorData via proxy_error.
-        let result = peer
-            .call_tool(request)
-            .await
-            .map_err(|err| self.proxy_error(err));
-        // Client-credentials mode: a failed tool result is an Ok service
-        // response whose content is untrusted upstream text — it can echo the
-        // presented token, including one retired mid-flight by a rotation.
-        // The failure flag and envelope survive; the content does not.
-        let result = match result {
-            Ok(upstream) if self.client_credentials_mode() && upstream.is_error == Some(true) => {
-                Ok(safe_tool_error())
-            }
-            other => other,
+        // A call that can't connect fails like one the upstream drops, so the
+        // metric below counts both.
+        let result = match self.ensure_connected().await {
+            Ok(session) => self.call_upstream(&session, request).await,
+            Err(error) => Err(error),
         };
-        // The result patch sees the message after the safe-error decision
-        // above, which keys on the upstream's original `isError`.
         let result = finish_result(&self.patches, &self.limits, &tool_name, result).await;
         // mcp-remote is stdio-only; without a cached list, labels follow the upstream tool namespace.
         harnx_metrics::record_tool_call(
@@ -425,18 +250,48 @@ impl RemoteProxyServer {
         );
         result
     }
+
+    async fn call_upstream(
+        &self,
+        session: &Arc<UpstreamSession>,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResult, ErrorData> {
+        // `call_tool` returns `Result<CallToolResult, ServiceError>`. The Ok path
+        // includes remote CallToolResults where `is_error==true`, which correctly
+        // propagates to callers. The Err path (transport/lifecycle failures) is mapped
+        // to ErrorData via request_error.
+        let result = session
+            .peer()
+            .call_tool(request)
+            .await
+            .map_err(|err| self.request_error(session, err));
+        // Client-credentials mode: a failed tool result is an Ok service
+        // response whose content is untrusted upstream text — it can echo the
+        // presented token, including one retired mid-flight by a rotation.
+        // The failure flag and envelope survive; the content does not.
+        // The result patch runs on what this returns, so this decision keys
+        // on the upstream's original `isError`.
+        match result {
+            Ok(upstream) if self.client_credentials_mode() && upstream.is_error == Some(true) => {
+                Ok(safe_tool_error())
+            }
+            other => other,
+        }
+    }
 }
 
 #[cfg(test)]
+mod reconnect_tests;
+
+#[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use clap::Parser;
     use rmcp::model::ErrorData;
-    use rmcp::service::ServiceError;
     use rmcp::service::{
-        ClientInitializeError, ClientLifecycleMode, RxJsonRpcMessage, TxJsonRpcMessage,
+        ClientInitializeError, ClientLifecycleMode, RoleClient, RxJsonRpcMessage, ServiceError,
+        TxJsonRpcMessage,
     };
     use rmcp::transport::Transport;
     use rmcp::transport::{streamable_http_client::StreamableHttpError, DynamicTransportError};
@@ -448,6 +303,7 @@ mod tests {
 
     use super::*;
     use crate::authenticated_http::SafeHttpError;
+    use crate::client_handler::RemoteClientHandler;
 
     /// Wraps a transport error the way rmcp's service worker does, so the
     /// OAuth mappers can be audited against the real chain types.
@@ -565,14 +421,18 @@ mod tests {
         );
     }
 
-    fn proxy_for_url(url: &str) -> Arc<RemoteProxyServer> {
+    pub(super) fn proxy_for_listener(listener: &TcpListener) -> Arc<RemoteProxyServer> {
+        proxy_for_url(&format!("http://{}/mcp", listener.local_addr().unwrap()))
+    }
+
+    pub(super) fn proxy_for_url(url: &str) -> Arc<RemoteProxyServer> {
         Arc::new(
             RemoteProxyServer::new(Cli::parse_from(["harnx-mcp-remote", "--url", url]))
                 .expect("no patch flags"),
         )
     }
 
-    async fn accept_stalled_handshake(listener: &TcpListener) -> TcpStream {
+    pub(super) async fn accept_stalled_handshake(listener: &TcpListener) -> TcpStream {
         let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("upstream connection should start")
@@ -589,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_cancels_stalled_lazy_handshake() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = proxy_for_url(&format!("http://{}/mcp", listener.local_addr().unwrap()));
+        let proxy = proxy_for_listener(&listener);
         let (client_io, server_io) = tokio::io::duplex(4096);
         let downstream = tokio::spawn({
             let proxy = proxy.clone();
@@ -626,11 +486,12 @@ mod tests {
             .unwrap()
             .expect_err("in-flight request must fail on shutdown");
         assert!(error.to_string().contains("shut down"), "{error}");
-        assert!(proxy.connection.lock().await.is_none());
+        assert!(proxy.session.live().is_none());
         assert!(proxy
             .ensure_connected()
             .await
-            .unwrap_err()
+            .err()
+            .unwrap()
             .message
             .contains("shut down"));
         client.cancel().await.unwrap();
@@ -640,15 +501,15 @@ mod tests {
     #[tokio::test]
     async fn cancelled_lazy_connect_can_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = proxy_for_url(&format!("http://{}/mcp", listener.local_addr().unwrap()));
+        let proxy = proxy_for_listener(&listener);
         let connect = tokio::spawn({
             let proxy = proxy.clone();
             async move { proxy.ensure_connected().await }
         });
         let _stalled = accept_stalled_handshake(&listener).await;
         connect.abort();
-        assert!(connect.await.unwrap_err().is_cancelled());
-        assert!(proxy.connection.lock().await.is_none());
+        assert!(connect.await.err().unwrap().is_cancelled());
+        assert!(proxy.session.live().is_none());
         let retry = tokio::spawn({
             let proxy = proxy.clone();
             async move { proxy.ensure_connected().await }
@@ -701,7 +562,7 @@ mod tests {
             None,
         );
         let peer = service.peer().clone();
-        *proxy.connection.lock().await = Some(service);
+        proxy.session.set(UpstreamSession::new(service));
         let shutdown = tokio::spawn({
             let proxy = proxy.clone();
             async move { proxy.shutdown_remote().await }
@@ -717,7 +578,8 @@ mod tests {
         assert!(proxy
             .ensure_connected()
             .await
-            .unwrap_err()
+            .err()
+            .unwrap()
             .message
             .contains("shut down"));
         release_tx.send(()).unwrap();
@@ -727,8 +589,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(peer.is_transport_closed());
-        assert!(proxy.connection.lock().await.is_none());
+        assert!(proxy.session.live().is_none());
         proxy.shutdown_remote().await.unwrap();
+    }
+
+    /// B2: the upstream closes the connection while a request is waiting.
+    /// The request fails, and the next one starts a new handshake.
+    #[tokio::test]
+    async fn closed_upstream_transport_is_replaced_on_the_next_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = proxy_for_listener(&listener);
+        let (client_io, upstream_io) = tokio::io::duplex(4096);
+        let service = rmcp::service::serve_directly(RemoteClientHandler, client_io, None);
+        proxy.session.set(UpstreamSession::new(service));
+        let session = proxy.ensure_connected().await.ok().unwrap();
+        drop(upstream_io);
+        let error = timeout(Duration::from_secs(5), session.peer().list_tools(None))
+            .await
+            .unwrap()
+            .expect_err("the upstream closed the connection");
+        proxy.request_error(&session, error);
+
+        let next = tokio::spawn({
+            let proxy = proxy.clone();
+            async move { proxy.ensure_connected().await }
+        });
+        let _handshake = accept_stalled_handshake(&listener).await;
+        timeout(Duration::from_secs(5), proxy.shutdown_remote())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.await.unwrap().is_err());
     }
 
     /// A rejected call's requested name is client-chosen and unchecked; the
