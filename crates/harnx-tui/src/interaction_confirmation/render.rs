@@ -1,24 +1,25 @@
 //! Rendering of the interaction tray: modal geometry and body lines.
 
-use super::{footer::interaction_footer, InteractionModal, Tui};
+use super::{footer::interaction_footer, InteractionModal, PendingConfirmation, Tui};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 const NOTE_HEIGHT: u16 = 3;
 const BORDERS_HEIGHT: usize = 2;
 pub(crate) const MIN_MODAL_HEIGHT: u16 = 6;
 const A2UI_BODY_COLUMNS: u16 = 80;
+/// Index of the URL in [`url_body_lines`].
+const URL_LINE: usize = 2;
 
 // qual:allow(coupling, oi) reason: "Rendering and key handling extend the shared TUI, following the existing per-concern modules."
 impl Tui {
     pub(crate) fn interaction_modal_height(&self, width: u16, state: &InteractionModal) -> u16 {
-        let body = interaction_body(state);
-        let height = Paragraph::new(body)
-            .wrap(Wrap { trim: false })
-            .line_count(width.saturating_sub(2).max(1));
+        let body_width = width.saturating_sub(2).max(1);
+        let height = Paragraph::new(interaction_body(state))
+            .wrap(super::MODAL_WRAP)
+            .line_count(body_width);
         let footer = interaction_footer(
             state,
             self.interactions.read_error.as_deref(),
@@ -26,11 +27,11 @@ impl Tui {
         );
         let footer_height = Paragraph::new(footer)
             .wrap(Wrap { trim: false })
-            .line_count(width.saturating_sub(2).max(1));
+            .line_count(body_width);
         u16::try_from(
             height
                 .saturating_add(footer_height)
-                .saturating_add(usize::from(NOTE_HEIGHT) + BORDERS_HEIGHT),
+                .saturating_add(usize::from(note_height(state)) + BORDERS_HEIGHT),
         )
         .unwrap_or(u16::MAX)
     }
@@ -41,34 +42,30 @@ impl Tui {
         area: Rect,
         state: &mut InteractionModal,
     ) {
-        frame.render_widget(Clear, area);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(if state.child.is_some() {
-                "Child confirmation"
-            } else if state.a2ui.is_some() || state.pending.kind == "url" {
-                "Interaction"
-            } else {
-                "Middleware confirmation"
-            })
-            .border_style(Style::default().fg(Color::Yellow));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        // `url` interactions carry no note (decision 6: the stored response is
-        // the action alone), so their modal shows no note area.
-        let is_url = state.pending.kind == "url";
-        let note_area = super::render_modal_body(
+        let is_url = is_url(state);
+        let note_area = super::render_modal(
             frame,
-            inner,
-            super::ModalBodyParts {
+            area,
+            super::ModalParts {
+                title: if state.child.is_some() {
+                    "Child confirmation"
+                } else if state.a2ui.is_some() || is_url {
+                    "Interaction"
+                } else {
+                    "Middleware confirmation"
+                },
                 body: interaction_body(state),
+                link: is_url.then(|| super::BodyLink {
+                    line: URL_LINE,
+                    url: url(&state.pending),
+                }),
                 footer: interaction_footer(
                     state,
                     self.interactions.read_error.as_deref(),
                     self.app.footer_notice_text(),
                 )
                 .into(),
-                note_height: if is_url { 0 } else { NOTE_HEIGHT },
+                note_height: note_height(state),
             },
             &mut state.scroll,
         );
@@ -88,13 +85,27 @@ impl Tui {
     }
 }
 
+pub(crate) fn is_url(state: &InteractionModal) -> bool {
+    state.a2ui.is_none() && state.pending.kind == "url"
+}
+
+/// `url` interactions carry no note (decision 6: the stored response is the
+/// action alone), so their modal shows no note area.
+fn note_height(state: &InteractionModal) -> u16 {
+    if is_url(state) {
+        0
+    } else {
+        NOTE_HEIGHT
+    }
+}
+
 fn interaction_body(state: &InteractionModal) -> Vec<Line<'static>> {
     if let Some(form) = &state.a2ui {
         let mut lines = super::a2ui_render::render_form_lines(form, A2UI_BODY_COLUMNS);
         lines.extend(more_pending_lines(state));
         return lines;
     }
-    if state.pending.kind == "url" {
+    if is_url(state) {
         return url_body_lines(state);
     }
     confirm_body_lines(state)
@@ -116,18 +127,21 @@ fn more_pending_lines(state: &InteractionModal) -> Vec<Line<'static>> {
 }
 
 fn url_body_lines(state: &InteractionModal) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(state.pending.message.clone()), Line::from("")];
-    let url = state
-        .pending
+    let mut lines = vec![
+        Line::from(state.pending.message.clone()),
+        Line::from(""),
+        Line::from(url(&state.pending).to_string()),
+    ];
+    lines.extend(more_pending_lines(state));
+    lines
+}
+
+fn url(pending: &PendingConfirmation) -> &str {
+    pending
         .payload
         .get("url")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    // Plain text on screen; the OSC 8 wrapping is added by the terminal
-    // writer as the frame leaves (decision 6).
-    lines.push(crate::hyperlink::url_span(url));
-    lines.extend(more_pending_lines(state));
-    lines
+        .unwrap_or_default()
 }
 
 fn confirm_body_lines(state: &InteractionModal) -> Vec<Line<'static>> {

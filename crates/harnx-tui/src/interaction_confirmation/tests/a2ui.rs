@@ -258,3 +258,13 @@ async fn a2ui_deny_submits_empty_data_with_note() {
     assert!(modal(&mut tui).submitting);
     assert_eq!(tui.interactions.decisions.len(), 1);
 }
+
+#[tokio::test]
+async fn a2ui_dialog_pages_through_a_form_that_does_not_fit() {
+    let mut tui = tui_with_pending().await;
+    let entries = a2ui_round_entries("long", crate::test_utils::long_form("long"));
+    snapshot(&mut tui, super::pending_confirmation(&entries).unwrap());
+    assert!(modal(&mut tui).a2ui.is_some());
+
+    crate::test_utils::assert_form_pages(&mut tui).await;
+}

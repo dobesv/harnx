@@ -482,8 +482,7 @@ impl Tui {
             MouseEventKind::ScrollDown => false,
             _ => return,
         };
-        if let Some(ModalState::ConfirmToolUse(state)) = self.app.modal.as_mut() {
-            scroll_mouse_state(&mut state.scroll, up);
+        if self.scroll_modal((mouse.column, mouse.row), up) {
             return;
         }
         let state = if self.app.detail_view_open {
@@ -503,6 +502,25 @@ impl Tui {
             &mut self.app.scroll_state
         };
         scroll_mouse_state(state, up);
+    }
+
+    /// Scroll a tool confirmation, or the interaction or surface modal under the
+    /// mouse. False if there is none, so that the wheel still scrolls a view
+    /// beside those modals.
+    fn scroll_modal(&mut self, mouse: (u16, u16), up: bool) -> bool {
+        // The modal isn't drawn then.
+        if self.reading_view_holds_focus() {
+            return false;
+        }
+        match self.app.modal.as_mut() {
+            Some(ModalState::ConfirmToolUse(state)) => {
+                scroll_mouse_state(&mut state.scroll, up);
+                true
+            }
+            Some(ModalState::ConfirmInteraction(state)) => state.scroll.wheel(mouse, up),
+            Some(ModalState::SurfaceAction(state)) => state.scroll.wheel(mouse, up),
+            _ => false,
+        }
     }
 
     /// Preserve detail-view routing even when a page key reaches the composer

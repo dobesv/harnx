@@ -235,7 +235,7 @@ impl Tui {
                 // Explicit Answer focuses the tray; initial presentation
                 // semantics, no return guard.
                 decision_guard_until: None,
-                scroll: 0,
+                scroll: Default::default(),
                 submitting: false,
                 error: None,
             })));

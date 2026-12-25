@@ -1,4 +1,4 @@
-use crate::hyperlink::HyperlinkWriter;
+use crate::hyperlink::HyperlinkBackend;
 use crate::types::Tui;
 use anyhow::Result;
 use crossterm::cursor::{MoveTo, Show};
@@ -12,7 +12,6 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::ExecutableCommand;
-use ratatui::backend::CrosstermBackend;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders};
 use ratatui::Terminal;
@@ -333,6 +332,9 @@ impl Drop for PanicTerminalHookGuard {
     }
 }
 
+/// The terminal the TUI draws to.
+type TuiTerminal = Terminal<HyperlinkBackend<Stdout>>;
+
 impl Tui {
     pub(super) fn new_input() -> TextArea<'static> {
         let mut input = TextArea::default();
@@ -349,7 +351,7 @@ impl Tui {
         input
     }
 
-    pub(super) fn setup_terminal() -> Result<Terminal<CrosstermBackend<HyperlinkWriter<Stdout>>>> {
+    pub(super) fn setup_terminal() -> Result<TuiTerminal> {
         set_up_or_roll_back(
             enable_raw_mode,
             || {
@@ -360,18 +362,16 @@ impl Tui {
                     |_| capture_pre_alternate_cursor(),
                     supports_keyboard_enhancement,
                 )?;
-                Ok(Terminal::new(CrosstermBackend::new(HyperlinkWriter::new(
+                Ok(Terminal::new(HyperlinkBackend::new(
                     stdout,
                     hyperlink_emission_ok(),
-                )))?)
+                ))?)
             },
             cleanup_terminal_state,
         )
     }
 
-    pub(super) fn restore_terminal(
-        terminal: &mut Terminal<CrosstermBackend<HyperlinkWriter<Stdout>>>,
-    ) -> Result<()> {
+    pub(super) fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
         cleanup_terminal_state();
         terminal.show_cursor()?;
         Ok(())
@@ -450,8 +450,7 @@ fn enter_alternate_screen_modes<W: Write>(
 
 /// Whether the terminal can be assumed to render OSC 8 hyperlinks: same
 /// static gate as the terminal status indicator (TTY, TERM != dumb, CI unset).
-/// When false the hyperlink writer still strips its sentinel characters, so
-/// the URL text renders as plain text.
+/// When false, [`HyperlinkBackend`] draws links as plain text.
 fn hyperlink_emission_ok() -> bool {
     use std::io::IsTerminal;
     io::stdout().is_terminal()

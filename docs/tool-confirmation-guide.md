@@ -232,9 +232,15 @@ Rendering by frontend:
   buttons.
 - **TUI** shows the message and the URL as an OSC 8 hyperlink where the
   terminal supports it, with the plain-text URL as the always-present
-  fallback. `Enter` continues (same two-second idle gate as approvals) and
-  `Ctrl+D` cancels. URL modals have no note field: the response is the
-  action alone.
+  fallback. A non-ASCII URL shows as given and links to its encoded ASCII
+  form. A URL stays plain text if it is over 2,083 bytes (as given or
+  encoded), contains spaces or invisible characters, or if any part of it can't
+  be drawn inside the dialog's width. The dialog grows with its content up to
+  the height of the screen, over an open read view too. If the content still
+  doesn't fit, `PgUp`/`PgDn` and the mouse wheel scroll it, and the URL is a
+  link only while all of it is on screen. `Enter` continues (same two-second
+  idle gate as approvals) and `Ctrl+D` cancels. URL modals have no note field: the
+  response is the action alone.
 - **CLI** (`harnx interact list`) prints the URL and how to answer:
 
   ```

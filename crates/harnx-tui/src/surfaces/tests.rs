@@ -3,7 +3,9 @@
 //! state and outcome handling — all without blocking the composer.
 
 use super::*;
+use crate::test_utils::{assert_form_pages, drawn_rows, long_form, shown_form, wheel};
 use crate::types::{ModalState, TranscriptItem};
+use crossterm::event::MouseEventKind::{ScrollDown, ScrollUp};
 use harnx_core::session::SessionLogEntry;
 use harnx_runtime::surfaces::SurfaceActionOutcome;
 use serde_json::json;
@@ -413,4 +415,65 @@ async fn lowercase_c_is_text_in_fields_and_note_while_esc_closes() {
 
     tui.handle_surface_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(tui.app.modal.is_none(), "Esc closes the surface form");
+}
+
+fn open_surface_dialog(tui: &mut Tui) {
+    tui.app.transcript_focus = Some(focus_surface_row(tui));
+    assert!(tui.open_focused_root_surface());
+    assert!(matches!(tui.app.modal, Some(ModalState::SurfaceAction(_))));
+}
+
+#[tokio::test]
+async fn dialog_scrolls_a_form_that_does_not_fit() {
+    let config = crate::tests::test_config();
+    let mut tui = Tui::init(&config).await.unwrap();
+    tui.surfaces.target = Some(("origin-session".into(), "origin-cluster".into()));
+    let mut surface = snapshot("long", 3, None);
+    surface.payload = long_form("long");
+    feed(&mut tui, vec![surface]);
+    open_surface_dialog(&mut tui);
+
+    assert_form_pages(&mut tui).await;
+
+    // The top row, a body row and the bottom row of the screen.
+    for row in [0, 3, 11] {
+        wheel(&mut tui, ScrollDown, row);
+        let shown = shown_form(&mut tui);
+        assert_eq!((shown.lines[0], shown.more), (3, (true, true)), "row {row}");
+        wheel(&mut tui, ScrollUp, row);
+        let shown = shown_form(&mut tui);
+        assert_eq!(
+            (shown.lines[0], shown.more),
+            (0, (false, true)),
+            "row {row}"
+        );
+    }
+}
+
+/// The dialog covers the screen even if its form needs only a few rows.
+#[tokio::test]
+async fn wheel_over_any_row_of_the_dialog_leaves_the_transcript_alone() {
+    let mut tui = tui_with_surface().await;
+    for n in 0..60 {
+        tui.app.transcript.push(TranscriptItem::UserText {
+            text: format!("message {n}"),
+            seq: None,
+            timestamp: None,
+        });
+    }
+    let size = (120, 40);
+    let transcript = drawn_rows(&mut tui, size);
+
+    open_surface_dialog(&mut tui);
+    let dialog = drawn_rows(&mut tui, size);
+    assert!(dialog[0].contains("Surface action"), "{dialog:?}");
+    for row in 0..size.1 {
+        wheel(&mut tui, ScrollUp, row);
+        assert_eq!(drawn_rows(&mut tui, size), dialog, "row {row}");
+    }
+    tui.app.modal = None;
+    assert_eq!(drawn_rows(&mut tui, size), transcript);
+
+    wheel(&mut tui, ScrollUp, 0);
+    assert_ne!(drawn_rows(&mut tui, size), transcript);
 }

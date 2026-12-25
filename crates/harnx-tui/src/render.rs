@@ -629,18 +629,14 @@ impl Tui {
                 .min(screen_height);
             // A retained read view renders above the focused tray: bound the
             // tray to half the screen so it cannot obscure the view (plan
-            // decision 7).
-            if self.read_view_active() && self.app.interaction_focus == InteractionFocus::Tray {
+            // decision 7). A URL dialog may cover it: the user has to see the
+            // whole URL to judge it.
+            if self.tray_over_read_view() && !crate::interaction_confirmation::is_url(state) {
                 return height.min(
                     (screen_height / 2).max(crate::interaction_confirmation::MIN_MODAL_HEIGHT),
                 );
             }
             return height;
-        }
-        if let Some(ModalState::SurfaceAction(state)) = &self.app.modal {
-            return crate::surfaces::render::surface_modal_height(input_width, state)
-                .max(crate::interaction_confirmation::MIN_MODAL_HEIGHT)
-                .min(screen_height);
         }
         if let Some(modal @ ModalState::ConfirmToolUse(_)) = &self.app.modal {
             return self
@@ -676,17 +672,19 @@ impl Tui {
         frame: &mut Frame<'_>,
         area: ratatui::layout::Rect,
     ) -> bool {
+        let scrolls = matches!(
+            self.app.modal,
+            Some(ModalState::ConfirmInteraction(_) | ModalState::ConfirmToolUse(_))
+        );
+        // That view would hide a tray: `render_full_screen_modal` draws the modal
+        // over it instead.
+        if scrolls && self.full_screen_view_open() && !self.tray_over_read_view() {
+            return true;
+        }
         if matches!(self.app.modal, Some(ModalState::ConfirmInteraction(_))) {
             if let Some(ModalState::ConfirmInteraction(mut state)) = self.app.modal.take() {
                 self.render_interaction_modal(frame, area, &mut state);
                 self.app.modal = Some(ModalState::ConfirmInteraction(state));
-            }
-            return true;
-        }
-        if matches!(self.app.modal, Some(ModalState::SurfaceAction(_))) {
-            if let Some(ModalState::SurfaceAction(mut state)) = self.app.modal.take() {
-                crate::surfaces::render::render_surface_modal(frame, area, &mut state);
-                self.app.modal = Some(ModalState::SurfaceAction(state));
             }
             return true;
         }
@@ -764,7 +762,17 @@ impl Tui {
         render_bottom_notice(frame, area, notice_y, notice.as_deref());
     }
 
-    fn render_overlay_modal(&self, frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
+    /// Draw the open modal over the whole screen. It is drawn itself, not a
+    /// copy, because it keeps the scroll limits and the area that the mouse
+    /// wheel has to hit.
+    fn render_full_screen_modal(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if let Some(mut modal) = self.app.modal.take() {
+            self.render_modal(frame, area, &mut modal);
+            self.app.modal = Some(modal);
+        }
+    }
+
+    fn render_overlay_modal(&mut self, frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
         if self.app.modal.is_none() && self.app.pending_attachment_view.confirming_delete {
             self.render_simple_modal(frame, area, "Remove pending attachment? [y/N]");
             return;
@@ -776,7 +784,7 @@ impl Tui {
                     | ModalState::ConfirmInteraction(_)
                     | ModalState::ConfirmExit { .. }
             ) {
-                self.render_modal(frame, area, modal);
+                self.render_full_screen_modal(frame, area);
             }
         }
     }
@@ -842,10 +850,7 @@ impl Tui {
         let input_width = size.width.saturating_sub(2).max(1);
 
         let bottom_height = self.bottom_region_height(input_width, size.height);
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(bottom_height)])
-            .split(size);
+        let chunks = split_bottom(size, bottom_height);
 
         let show_seq = self.app.show_sequence_numbers;
         let show_ts = self.app.show_timestamps;
@@ -952,9 +957,7 @@ impl Tui {
         }
 
         if self.render_exclusive_transcript_area(frame, size, tray_over_read_view) {
-            if let Some(modal) = &self.app.modal.clone() {
-                self.render_modal(frame, size, modal);
-            }
+            self.render_full_screen_modal(frame, size);
             return;
         }
 
@@ -965,8 +968,14 @@ impl Tui {
     /// Reading focus while a read view is active: the active read view renders
     /// fullscreen — minus one hint row — and the pending confirmation never
     /// covers it (plan decision 7).
-    fn reading_view_holds_focus(&self) -> bool {
+    pub(super) fn reading_view_holds_focus(&self) -> bool {
         self.interaction_reading() && self.read_view_active()
+    }
+
+    /// Whether `render_exclusive_transcript` has a view to draw. Unlike
+    /// `read_view_active`, that includes browsing without a focused row.
+    fn full_screen_view_open(&self) -> bool {
+        self.read_view_active() || self.app.transcript_browsing
     }
 
     /// The pending tray has focus and a retained read view is still open
@@ -1206,7 +1215,7 @@ impl Tui {
         &self,
         frame: &mut Frame<'_>,
         screen_size: ratatui::layout::Rect,
-        modal: &ModalState,
+        modal: &mut ModalState,
     ) {
         if let Some(prompt) = modal.simple_confirmation_prompt() {
             self.render_simple_modal(frame, screen_size, &prompt);
@@ -1214,18 +1223,13 @@ impl Tui {
         }
         match modal {
             ModalState::ConfirmInteraction(state) => {
-                self.render_interaction_modal(frame, screen_size, &mut state.clone());
+                self.render_interaction_modal(frame, screen_size, state);
             }
             ModalState::SurfaceAction(state) => {
-                crate::surfaces::render::render_surface_modal(
-                    frame,
-                    screen_size,
-                    &mut state.clone(),
-                );
+                crate::surfaces::render::render_surface_modal(frame, screen_size, state);
             }
             ModalState::ConfirmToolUse(_) => {
-                let mut modal = modal.clone();
-                self.render_tool_confirm_overlay(frame, screen_size, &mut modal);
+                self.render_tool_confirm_overlay(frame, screen_size, modal);
             }
             ModalState::ConfirmExit { .. } => {
                 self.render_exit_confirm_overlay(frame, screen_size, modal);
@@ -2046,19 +2050,22 @@ fn list_modal_area(
     (modal_area, capacity)
 }
 
+/// The main region and the bottom one, `height` rows high. The main region keeps
+/// a row unless the bottom one needs the whole screen.
+fn split_bottom(screen: Rect, height: u16) -> [Rect; 2] {
+    Layout::vertical([
+        Constraint::Min(u16::from(height < screen.height)),
+        Constraint::Length(height),
+    ])
+    .areas(screen)
+}
+
 fn list_modal_block<'a>(
     title: &'a str,
     window: &std::ops::Range<usize>,
     count: usize,
 ) -> Block<'a> {
-    let mut block = Block::bordered().title(title);
-    if window.start > 0 {
-        block = block.title_top(Line::from(" ↑ more ").right_aligned());
-    }
-    if window.end < count {
-        block = block.title_bottom(Line::from(" ↓ more ").right_aligned());
-    }
-    block
+    crate::interaction_confirmation::more_titles(Block::bordered().title(title), window, count)
 }
 
 /// One logical picker row. Selection, navigation and scrolling treat both
