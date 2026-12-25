@@ -4,12 +4,19 @@
 //! `Arc<dyn KvBucket>`, given an empty bucket, so any implementation can run the same checks.
 
 use crate::nats_reviews::fixture::ReviewFixture;
-use harnx_review::reviews::bucket::{
-    nats::{BucketPolicy, NatsBucket},
-    DeleteOutcome, Entry, KvBucket, UpdateError,
+use harnx_review::{
+    model::ReviewTarget,
+    reviews::{
+        bucket::{
+            files::FileStore,
+            nats::{BucketPolicy, NatsBucket},
+            DeleteOutcome, Entry, KvBucket, UpdateError,
+        },
+        registrations::{Registration, Registrations, Route},
+    },
 };
 use ring::rand::{SecureRandom, SystemRandom};
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, task::Poll, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub async fn absent_key_reads_none(b: Arc<dyn KvBucket>) {
@@ -85,17 +92,12 @@ pub async fn watch_reports_each_change_to_its_key_only(b: Arc<dyn KvBucket>) {
     );
     let mut w = b.watch("k", permit).await.unwrap();
     b.put("other", "x".into()).await.unwrap();
-    b.put("k", "1".into()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), w.changed())
-        .await
-        .unwrap()
-        .unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(300), w.changed())
             .await
             .is_err()
     );
-    b.put("k", "2".into()).await.unwrap();
+    b.put("k", "1".into()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), w.changed())
         .await
         .unwrap()
@@ -172,6 +174,9 @@ pub async fn watch_reports_update_and_delete(b: Arc<dyn KvBucket>) {
         .await
         .unwrap()
         .unwrap();
+    // The update may be reported again, so only a watch opened after it isolates the delete.
+    let (_, permit) = watch_permit().await;
+    let mut w = b.watch("k", permit).await.unwrap();
     assert_eq!(b.delete("k", r).await.unwrap(), DeleteOutcome::Deleted);
     tokio::time::timeout(Duration::from_secs(5), w.changed())
         .await
@@ -191,6 +196,28 @@ pub async fn cancelled_wait_does_not_lose_a_change(b: Arc<dyn KvBucket>) {
         .await
         .unwrap()
         .unwrap();
+
+    // Cancel a wait that is already in flight while its change is on the way. The first watch may
+    // report the earlier change again, so only a fresh one isolates this change.
+    let (_, permit) = watch_permit().await;
+    let mut w = b.watch("k", permit).await.unwrap();
+    b.put("k", "2".into()).await.unwrap();
+    let pending = {
+        let mut wait = std::pin::pin!(w.changed());
+        match futures_util::poll!(wait.as_mut()) {
+            Poll::Ready(result) => {
+                result.unwrap();
+                false
+            }
+            Poll::Pending => true,
+        }
+    };
+    if pending {
+        tokio::time::timeout(Duration::from_secs(5), w.changed())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 pub async fn watch_holds_its_permit_until_dropped(b: Arc<dyn KvBucket>) {
     let (permits, permit) = watch_permit().await;
@@ -311,6 +338,161 @@ async fn nats_watch_holds_its_permit_until_dropped() {
     watch_holds_its_permit_until_dropped(nats_bucket(&f).await).await;
 }
 
+/// Opens an empty bucket. The caller keeps the directory until it's done.
+async fn file_bucket(dir: &tempfile::TempDir) -> Arc<dyn KvBucket> {
+    FileStore::open(dir.path(), Duration::from_secs(60))
+        .unwrap()
+        .bucket("contract", 4096)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn files_absent_key_reads_none() {
+    let dir = tempfile::tempdir().unwrap();
+    absent_key_reads_none(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_create_then_update_checks_the_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    create_then_update_checks_the_revision(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_update_past_its_deadline_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    update_past_its_deadline_is_refused(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_delete_only_at_the_expected_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    delete_only_at_the_expected_revision(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_recreate_after_delete_uses_the_marker_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    recreate_after_delete_uses_the_marker_revision(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_put_overwrites_and_keys_lists_by_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    put_overwrites_and_keys_lists_by_prefix(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_watch_reports_each_change_to_its_key_only() {
+    let dir = tempfile::tempdir().unwrap();
+    watch_reports_each_change_to_its_key_only(file_bucket(&dir).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_concurrent_updates_have_exactly_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    concurrent_updates_have_exactly_one_winner(file_bucket(&dir).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_delete_racing_update_has_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    delete_racing_update_has_one_winner(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_absent_key_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    absent_key_edges(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_watch_reports_update_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    watch_reports_update_and_delete(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_cancelled_wait_does_not_lose_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    cancelled_wait_does_not_lose_a_change(file_bucket(&dir).await).await;
+}
+
+#[tokio::test]
+async fn files_watch_holds_its_permit_until_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    watch_holds_its_permit_until_dropped(file_bucket(&dir).await).await;
+}
+
+/// Two stores on one directory, which share nothing in memory, as two processes would.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_two_instances_concurrent_updates_have_exactly_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let buckets = [file_bucket(&dir).await, file_bucket(&dir).await];
+    let expected = buckets[0]
+        .update("k", "start".into(), 0, None)
+        .await
+        .unwrap();
+    let mut writers = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let b = buckets[i % 2].clone();
+        writers.spawn(async move {
+            let value = format!("v{i}");
+            let result = b.update("k", value.clone().into(), expected, None).await;
+            (result, value)
+        });
+    }
+    let (mut winners, losers): (Vec<_>, Vec<_>) = writers
+        .join_all()
+        .await
+        .into_iter()
+        .partition(|(result, _)| result.is_ok());
+    assert_eq!(winners.len(), 1, "{winners:?}");
+    for (result, _) in losers {
+        assert_eq!(result, Err(UpdateError::Conflict));
+    }
+    let (revision, value) = winners.remove(0);
+    let revision = revision.unwrap();
+    for b in buckets {
+        let e = b.get("k").await.unwrap().unwrap();
+        assert_eq!(
+            (e.revision, e.value.as_deref()),
+            (revision, Some(value.as_bytes()))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_two_instances_delete_racing_update_has_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (deleter, updater) = (file_bucket(&dir).await, file_bucket(&dir).await);
+    for round in 0..8 {
+        let key = format!("k.{round}");
+        let r = updater.update(&key, "start".into(), 0, None).await.unwrap();
+        let delete = tokio::spawn({
+            let (b, key) = (deleter.clone(), key.clone());
+            async move { b.delete(&key, r).await }
+        });
+        let update = tokio::spawn({
+            let (b, key) = (updater.clone(), key.clone());
+            async move { b.update(&key, "v".into(), r, None).await }
+        });
+        let (deleted, updated) = (delete.await.unwrap(), update.await.unwrap());
+        let live = deleter.get(&key).await.unwrap();
+        match (deleted, updated) {
+            (Ok(DeleteOutcome::Conflict), Ok(revision)) => {
+                let e = live.expect("the update won, so the key is live");
+                assert_eq!(
+                    (e.revision, e.value.as_deref()),
+                    (revision, Some(&b"v"[..]))
+                );
+            }
+            (Ok(DeleteOutcome::Deleted), Err(UpdateError::Conflict)) => assert_eq!(live, None),
+            outcome => panic!("expected exactly one winner, got {outcome:?}"),
+        }
+    }
+}
+
 /// Not part of the shared contract: another store may report a deleted key as absent.
 #[tokio::test]
 async fn nats_deleted_key_reads_as_a_newer_marker() {
@@ -323,4 +505,29 @@ async fn nats_deleted_key_reads_as_a_newer_marker() {
         matches!(marker, Some(Entry { value: None, revision }) if revision > deleted),
         "{marker:?}"
     );
+}
+
+#[tokio::test]
+async fn oversized_session_link_is_refused_before_it_is_stored() {
+    let f = ReviewFixture::new().await;
+    let registrations = Registrations::with_bucket(nats_bucket(&f).await);
+    let target = ReviewTarget::Commit {
+        repo_id: 1,
+        head_sha: "a".repeat(40),
+    };
+    let row = Registration {
+        v: 1,
+        storage_key: "b".repeat(64),
+        session_id: "session".into(),
+        agent: Some("a".repeat(5_000)),
+        cluster: "__local__".into(),
+        route: Route::Cluster,
+        generation: "generation".into(),
+        session_created_at: chrono::Utc::now(),
+        registered_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let error = registrations.put_for(&target, &row).await.unwrap_err();
+    assert_eq!(error.code, "resource_limit");
+    assert_eq!(error.message, "record exceeds the review storage limit");
+    assert_eq!(registrations.list_for(&target).await.unwrap(), []);
 }

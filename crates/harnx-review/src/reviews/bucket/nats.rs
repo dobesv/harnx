@@ -2,7 +2,7 @@
 
 //! [`KvBucket`] on a NATS JetStream key-value bucket.
 
-use super::{DeleteOutcome, Entry, KeyWatch, KvBucket, Unavailable, UpdateError};
+use super::{check_deadline, DeleteOutcome, Entry, KeyWatch, KvBucket, Unavailable, UpdateError};
 use crate::reviews::{
     config::{WATCH_INACTIVE, WATCH_TIMEOUT},
     random_id,
@@ -257,25 +257,5 @@ impl Drop for WatchCleanup {
             let _permit = permit;
             let _ = tokio::time::timeout(WATCH_TIMEOUT, stream.delete_consumer(&name)).await;
         });
-    }
-}
-
-/// Runs before every send, so a write that is retried stops being resent once its deadline passes.
-fn check_deadline(not_after: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), UpdateError> {
-    if not_after.is_some_and(|not_after| chrono::Utc::now() >= not_after) {
-        Err(UpdateError::Expired)
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn expired_review_write_deadline_fences_every_cas_resend() {
-        use chrono::{Duration, Utc};
-        assert!(super::check_deadline(Some(Utc::now() - Duration::seconds(1))).is_err());
-        assert!(super::check_deadline(Some(Utc::now() + Duration::seconds(60))).is_ok());
-        assert!(super::check_deadline(None).is_ok());
     }
 }

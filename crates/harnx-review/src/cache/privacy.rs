@@ -49,7 +49,7 @@ pub(super) fn prepare_root(path: &Path) -> anyhow::Result<PathBuf> {
 
 /// Opens (creating if needed) a lock file without following a link at its name, and requires
 /// a regular file. The parent directory must already be checked by the caller.
-pub(super) fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]

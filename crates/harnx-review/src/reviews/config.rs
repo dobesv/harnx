@@ -53,7 +53,7 @@ impl Default for ReviewPolicy {
 impl ReviewPolicy {
     /// Event streams must reauthorize no later than this interval, in either access mode.
     pub const MAX_AUTH_INTERVAL: Duration = Duration::from_secs(AUTH_RECHECK_SECONDS);
-    pub(super) fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         let valid_retention = !self.retention.is_zero()
             && self.retention <= Duration::from_secs(MAX_RETENTION_SECONDS);
         let valid_reconcile = !self.reconcile_interval.is_zero()

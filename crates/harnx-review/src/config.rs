@@ -25,6 +25,16 @@ pub enum SourceMode {
     ConfiguredLocal,
 }
 
+/// Where reviews and viewed state are kept.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum StoreKind {
+    /// The harnx NATS server, which also serves the `reviews` tools.
+    #[default]
+    Nats,
+    /// A directory on this host. Needs no NATS server; local mode only.
+    Files,
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalRepo {
     pub repo: RepoName,
@@ -109,6 +119,15 @@ pub struct Cli {
     /// sessions on frontend-local workers can be linked.
     #[arg(long, env = "HARNX_REVIEW_SESSION_CLUSTER")]
     pub session_cluster: Option<String>,
+    /// Where reviews are kept. `files` runs without NATS, in local mode only, and doesn't serve
+    /// the `reviews` tools.
+    #[arg(long, value_enum, env = "HARNX_REVIEW_STORE", default_value = "nats")]
+    pub store: StoreKind,
+    /// Directory for --store files, default `harnx-review/store` under the local user data
+    /// directory.
+    /// Every harnx-review process on a host may share one; keep it on a local filesystem.
+    #[arg(long, env = "HARNX_REVIEW_STORE_DIR")]
+    pub store_dir: Option<PathBuf>,
     /// OAuth mode listen address, default 127.0.0.1:8086. Needs --auth-config: local mode always
     /// listens on 127.0.0.1 with a random port.
     #[arg(long, env = "HARNX_REVIEW_ADDR", requires = "auth_config")]
@@ -187,6 +206,16 @@ pub fn default_cache_root() -> anyhow::Result<PathBuf> {
     let base = user_temp_dir();
     claim_private_dir(&base)?;
     Ok(base.join("harnx-review"))
+}
+
+/// The file store's directory without `--store-dir`: `harnx-review/store` under the OS local user
+/// data directory, which doesn't roam between machines on Windows: the store's lock files only
+/// work on one host. Reviews must outlive a reboot, so there is no temp directory fallback.
+pub fn default_store_dir() -> anyhow::Result<PathBuf> {
+    let data = dirs::data_local_dir().context(
+        "no local user data directory to keep reviews in; pass --store-dir (HARNX_REVIEW_STORE_DIR)",
+    )?;
+    Ok(data.join("harnx-review").join("store"))
 }
 
 /// A temp directory only this user uses. On Unix the temp dir is usually shared `/tmp`, where
@@ -337,28 +366,43 @@ impl GithubArgs {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use clap::CommandFactory;
     use std::ffi::OsString;
     use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    struct EnvGuard {
-        key: &'static str,
+    pub(crate) struct EnvGuard {
+        key: OsString,
         prev: Option<OsString>,
+    }
+
+    /// Unsets the variable behind every [`Cli`] option until the guards are dropped. Hold
+    /// [`ENV_LOCK`] meanwhile.
+    pub(crate) fn clear_cli_env() -> Vec<EnvGuard> {
+        Cli::command()
+            .get_arguments()
+            .filter_map(|arg| arg.get_env())
+            .map(EnvGuard::remove)
+            .collect()
     }
 
     impl EnvGuard {
         fn set(key: &'static str, value: &str) -> Self {
             let prev = std::env::var_os(key);
             std::env::set_var(key, value);
-            Self { key, prev }
+            Self {
+                key: key.into(),
+                prev,
+            }
         }
 
-        fn remove(key: &'static str) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::remove_var(key);
+        pub(crate) fn remove(key: impl Into<OsString>) -> Self {
+            let key = key.into();
+            let prev = std::env::var_os(&key);
+            std::env::remove_var(&key);
             Self { key, prev }
         }
     }
@@ -366,8 +410,8 @@ mod tests {
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
+                Some(v) => std::env::set_var(&self.key, v),
+                None => std::env::remove_var(&self.key),
             }
         }
     }
@@ -421,6 +465,23 @@ mod tests {
             "/keys/app.pem"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn store_defaults_to_nats_and_files_takes_a_directory() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = clear_cli_env();
+        let cli = Cli::try_parse_from(["harnx-review"]).unwrap();
+        assert_eq!((cli.store, cli.store_dir), (StoreKind::Nats, None));
+        let cli =
+            Cli::try_parse_from(["harnx-review", "--store", "files", "--store-dir", "/s"]).unwrap();
+        assert_eq!(
+            (cli.store, cli.store_dir),
+            (StoreKind::Files, Some("/s".into()))
+        );
+        let _store = EnvGuard::set("HARNX_REVIEW_STORE", "files");
+        let cli = Cli::try_parse_from(["harnx-review"]).unwrap();
+        assert_eq!(cli.store, StoreKind::Files);
     }
 
     #[test]

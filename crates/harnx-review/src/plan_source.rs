@@ -2,16 +2,20 @@
 
 //! Read-only access to plan content for plan reviews.
 //!
-//! [`PlanSource`] is the seam plan reviews read through. Both modes use
-//! [`NatsPlanSource`], which reads the `harnx_plans` KV bucket and the
-//! attachments object store. A git-backed source is tracked separately (#3518)
+//! [`PlanSource`] is the seam plan reviews read through. With the NATS store it
+//! is [`NatsPlanSource`], which reads the `harnx_plans` KV bucket and the
+//! attachments object store. With the file store it is [`FilePlanSource`], which
+//! reads lists of local files. A git-backed source is tracked separately (#3518)
 //! and would implement the same trait.
 //!
-//! Items are returned as their stored records (YAML front matter plus body),
-//! each with its own KV revision, so editing a task changes only that task's
-//! revision. Attachments are the `cid:media:` URLs linked from item bodies.
-//! The source never creates buckets: a missing bucket means the plan store is
-//! unavailable on this broker.
+//! Every item has its own revision, so editing one changes only that one's.
+//! NATS items are returned as their stored records (YAML front matter plus body)
+//! with their KV revisions, and their attachments are the `cid:media:` URLs
+//! linked from item bodies. File items are the files' text, with revisions
+//! derived from it, and have no attachments.
+//!
+//! The NATS source never creates buckets: a missing bucket means the plan store
+//! is unavailable on this broker.
 
 use async_trait::async_trait;
 use harnx_core::cid_url::{CidUrl, PlanItem};
@@ -19,9 +23,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{error::Error, reviews::model::PlanQuote};
 
+mod files;
 mod links;
 mod nats;
 
+pub(crate) use files::PLAN_RECORD_BYTES;
+pub use files::{FilePlanSource, FilePlans};
 pub use nats::NatsPlanSource;
 
 /// `url` parsed as a `cid:` URL, only when it is already in canonical spelling, so each item
@@ -89,13 +96,13 @@ pub enum PlanItemKind {
     Note,
 }
 
-/// One plan document as stored, with its KV revision.
+/// One plan document as stored, with its revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemContent {
     pub url: String,
     pub kind: PlanItemKind,
     pub title: String,
-    /// The stored record: YAML front matter followed by the markdown body.
+    /// The stored record (YAML front matter, then the markdown body), or a local file's text.
     pub content: String,
     pub revision: u64,
 }
@@ -120,7 +127,8 @@ pub struct AttachmentInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanContent {
     pub plan_url: String,
-    /// The index first, then tasks, then notes, each ordered by creation time.
+    /// The index first, then tasks, then notes, each ordered by creation time. A file plan's
+    /// notes are in the order they were registered.
     pub items: Vec<ItemContent>,
     pub attachments: Vec<AttachmentInfo>,
 }
@@ -135,11 +143,13 @@ pub struct AttachmentBytes {
 pub enum PlanSourceError {
     #[error("invalid plan URL")]
     InvalidUrl,
+    #[error("invalid plan file paths: {0}")]
+    InvalidPaths(&'static str),
     #[error("plan content not found: {0}")]
     NotFound(String),
     #[error("plan store unavailable")]
     Unavailable,
-    #[error("attachment is {size} bytes, over the {max} byte limit")]
+    #[error("plan content is {size} bytes, over the {max} byte limit")]
     TooLarge { size: u64, max: u64 },
     #[error("plan store read failed: {0:#}")]
     Read(anyhow::Error),
@@ -150,6 +160,7 @@ impl From<PlanSourceError> for Error {
         use axum::http::StatusCode;
         match error {
             PlanSourceError::InvalidUrl => Error::invalid("invalid plan URL"),
+            PlanSourceError::InvalidPaths(message) => Error::invalid(message),
             PlanSourceError::NotFound(_) => Error::new(
                 StatusCode::NOT_FOUND,
                 "plan_not_found",
@@ -160,7 +171,9 @@ impl From<PlanSourceError> for Error {
                 "plan_store_unavailable",
                 "plan store unavailable",
             ),
-            PlanSourceError::TooLarge { .. } => Error::limit("attachment exceeds size limit"),
+            PlanSourceError::TooLarge { .. } => {
+                Error::limit("plan file or attachment exceeds size limit")
+            }
             PlanSourceError::Read(error) => {
                 eprintln!("harnx-review: plan store read failed: {error:#}");
                 Error::new(
@@ -267,6 +280,11 @@ mod tests {
         assert_eq!(
             Error::from(PlanSourceError::Unavailable).code,
             "plan_store_unavailable"
+        );
+        let error = Error::from(PlanSourceError::InvalidPaths("a plan file is listed twice"));
+        assert_eq!(
+            (error.code, error.message),
+            ("invalid_request", "a plan file is listed twice")
         );
     }
 }

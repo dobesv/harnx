@@ -216,7 +216,7 @@ mod jobs;
 mod layout;
 mod local;
 mod locks;
-mod privacy;
+pub(crate) mod privacy;
 mod publication;
 mod writer;
 pub use local::normalize_origin;

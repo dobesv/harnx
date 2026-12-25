@@ -4,6 +4,7 @@
 //! revision it created, and a later write names the revision it expects to replace, so two
 //! writers can't silently overwrite each other.
 
+pub mod files;
 pub mod nats;
 
 use async_trait::async_trait;
@@ -42,6 +43,22 @@ pub enum UpdateError {
     /// The store couldn't confirm the write; it may have been applied.
     #[error("review store unavailable")]
     Unavailable,
+}
+
+impl From<Unavailable> for UpdateError {
+    fn from(_: Unavailable) -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Refuses a write whose deadline has passed. Runs right before each attempt to store it, so a
+/// write that waited or is retried isn't stored late.
+fn check_deadline(not_after: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), UpdateError> {
+    if not_after.is_some_and(|not_after| chrono::Utc::now() >= not_after) {
+        Err(UpdateError::Expired)
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -114,4 +131,17 @@ pub trait KeyWatch: Send + Sync {
     /// watch may have missed changes and must not be relied on again: the caller opens a new
     /// one and rereads, or closes its stream.
     async fn changed(&mut self) -> Result<(), Unavailable>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_deadline;
+    use chrono::{Duration, Utc};
+
+    #[test]
+    fn expired_review_write_deadline_is_refused() {
+        assert!(check_deadline(Some(Utc::now() - Duration::seconds(1))).is_err());
+        assert!(check_deadline(Some(Utc::now() + Duration::seconds(60))).is_ok());
+        assert!(check_deadline(None).is_ok());
+    }
 }

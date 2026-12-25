@@ -149,7 +149,7 @@ async fn serve_tools(
     let review_tools = ReviewTools::open(ToolDeps {
         service: runtime.service.clone(),
         store: runtime.store.clone(),
-        nats: runtime.nats.clone(),
+        nats: runtime.nats.clone().expect("nats store"),
         replicas: 1,
         retention: RETENTION,
         access: runtime.access.clone(),
@@ -161,7 +161,7 @@ async fn serve_tools(
     tokio::spawn(tools::serve(
         review_tools,
         NatsConnection {
-            client: runtime.nats.clone(),
+            client: runtime.nats.clone().expect("nats store"),
             replicas: 1,
         },
         ServerScope::from_string(SHARED_SCOPE),

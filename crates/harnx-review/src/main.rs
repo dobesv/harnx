@@ -3,10 +3,11 @@
 use std::process::ExitCode;
 
 use clap::Parser;
+use futures_util::future::BoxFuture;
 use harnx_nats_common::connect::NatsConnection;
 use harnx_review::{
     config::Cli,
-    reviews::ReviewStore,
+    reviews::{bucket::files::FileStore, ReviewStore},
     runtime::{self, Runtime},
     tools::{self, ReviewTools, ToolDeps},
     Service,
@@ -59,43 +60,75 @@ async fn run() -> anyhow::Result<()> {
     serve(Cli::parse()).await
 }
 
-/// Starts the runtime --auth-config selects, then serves HTTP and the `reviews` tools until
-/// shutdown.
-async fn serve(mut cli: Cli) -> anyhow::Result<()> {
-    let session_cluster = cli.session_cluster.take();
+/// Starts the runtime --auth-config and --store select, then serves HTTP and, on NATS, the
+/// `reviews` tools until shutdown.
+async fn serve(cli: Cli) -> anyhow::Result<()> {
+    let session_cluster = cli.session_cluster.clone();
     let settings = runtime::settings_from_cli(cli).await?;
     let retention = settings.policy.retention;
     let (runtime, listeners) = Runtime::start(settings).await?;
-    let tools = ReviewTools::open(ToolDeps {
-        service: runtime.service.clone(),
-        store: runtime.store.clone(),
-        nats: runtime.nats.clone(),
-        replicas: runtime.replicas,
-        retention,
-        access: runtime.access.clone(),
-        session_cluster,
-        plans: runtime.plans.clone(),
-    })
-    .await?;
-    let connection = NatsConnection {
-        client: runtime.nats.clone(),
-        replicas: runtime.replicas,
+    let tool_server = match runtime.nats.clone() {
+        Some(client) => {
+            let deps = ToolDeps {
+                service: runtime.service.clone(),
+                store: runtime.store.clone(),
+                nats: client,
+                replicas: runtime.replicas,
+                retention,
+                access: runtime.access.clone(),
+                session_cluster,
+                plans: runtime.plans.clone(),
+            };
+            Some(open_tool_server(deps).await?)
+        }
+        None => None,
     };
     announce(runtime.access.auth_required(), runtime.addr);
     announce_attachments(runtime.attachments.as_ref().map(|serving| serving.addr));
-    let sweeper = maintenance(runtime.service.clone(), runtime.store.clone());
-    let tool_server = move |stop: CancellationToken| {
-        tools::serve(tools, connection, tools::scope_from_env(), stop)
-    };
+    announce_file_store(runtime.file_store.as_deref());
+    let sweeper = maintenance(
+        runtime.service.clone(),
+        runtime.store.clone(),
+        runtime.file_store.clone(),
+    );
     let result = tools::serve_with_http(
         runtime.servers(listeners),
         Some(runtime.store.clone()),
-        Some(tool_server),
+        tool_server,
         shutdown(),
     )
     .await;
     sweeper.abort();
     result
+}
+
+/// Opens the `reviews` tools and returns how to serve them until cancelled.
+async fn open_tool_server(
+    deps: ToolDeps,
+) -> anyhow::Result<impl FnOnce(CancellationToken) -> BoxFuture<'static, anyhow::Result<()>>> {
+    let connection = NatsConnection {
+        client: deps.nats.clone(),
+        replicas: deps.replicas,
+    };
+    let tools = ReviewTools::open(deps).await?;
+    Ok(move |stop: CancellationToken| -> BoxFuture<'static, _> {
+        Box::pin(tools::serve(
+            tools,
+            connection,
+            tools::scope_from_env(),
+            stop,
+        ))
+    })
+}
+
+/// Where reviews are kept, when that is a directory.
+fn announce_file_store(store: Option<&FileStore>) {
+    if let Some(store) = store {
+        eprintln!(
+            "harnx-review file store at {}; the reviews tools are not served in this mode",
+            store.root().display()
+        );
+    }
 }
 
 /// Where plan attachments are served, when they are.
@@ -116,7 +149,11 @@ fn announce(oauth: bool, addr: std::net::SocketAddr) {
 
 const CACHE_SWEEP_SECONDS: u64 = 3600;
 
-fn maintenance(service: Arc<Service>, reviews: Arc<ReviewStore>) -> tokio::task::JoinHandle<()> {
+fn maintenance(
+    service: Arc<Service>,
+    reviews: Arc<ReviewStore>,
+    files: Option<Arc<FileStore>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(CACHE_SWEEP_SECONDS));
         loop {
@@ -126,6 +163,11 @@ fn maintenance(service: Arc<Service>, reviews: Arc<ReviewStore>) -> tokio::task:
             }
             if reviews.sweep().await.is_err() {
                 eprintln!("harnx-review annotation cleanup failed");
+            }
+            if let Some(files) = &files {
+                if files.sweep().await.is_err() {
+                    eprintln!("harnx-review store cleanup failed");
+                }
             }
         }
     })

@@ -2,6 +2,7 @@
 
 use super::{
     bucket::{
+        files::FileStore,
         nats::{BucketPolicy, NatsBucket},
         KvBucket,
     },
@@ -50,6 +51,14 @@ impl ReviewStore {
         let docs = open("harnx_review_documents", REVIEW_BYTES).await?;
         let viewed = open("harnx_review_viewed", VIEWED_BYTES).await?;
         Self::with_buckets(Arc::new(docs), Arc::new(viewed), policy)
+    }
+    /// Review documents and viewed state in `store`'s `documents` and `viewed` buckets.
+    pub fn open_files(store: &FileStore, policy: ReviewPolicy) -> anyhow::Result<Arc<Self>> {
+        // Checked again in `with_buckets`; an invalid policy must not create any bucket.
+        policy.validate()?;
+        let docs = store.bucket("documents", REVIEW_BYTES)?;
+        let viewed = store.bucket("viewed", VIEWED_BYTES)?;
+        Self::with_buckets(docs, viewed, policy)
     }
     /// A store over already open buckets, whatever implements them. Both must expire records
     /// after `policy.retention`.

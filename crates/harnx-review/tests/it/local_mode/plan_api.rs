@@ -185,7 +185,7 @@ pub(super) async fn seed(js: &async_nats::jetstream::Context) -> Seeded {
 }
 
 /// Links the plan the way `reviews_link_plan` will: a review document at the page URL.
-async fn link(local: &Local, plan: &PlanUrl) -> Value {
+pub(super) async fn link(local: &Local, plan: &PlanUrl) -> Value {
     let url = plan_page_url(&local.base().parse().unwrap(), plan);
     let review = local
         .runtime
@@ -243,7 +243,7 @@ pub(super) fn lines(start: u32, end: u32) -> Value {
     json!({"start": start, "end": end})
 }
 
-fn comments(review: &Value) -> &Vec<Value> {
+pub(super) fn comments(review: &Value) -> &Vec<Value> {
     review["review"]["comments"].as_array().unwrap()
 }
 
@@ -343,7 +343,7 @@ impl Fixture {
 }
 
 /// The view's review generation and the seeded task's revision.
-fn draft_basis(view: &Value, task: &CidUrl) -> (Value, u64) {
+pub(super) fn draft_basis(view: &Value, task: &CidUrl) -> (Value, u64) {
     let generation = view["review"]["review"]["generation"].clone();
     (generation, item(view, task)["revision"].as_u64().unwrap())
 }
