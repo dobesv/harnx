@@ -130,18 +130,17 @@ impl Delivery {
         repo_id: u64,
         head_sha: &str,
     ) {
-        let committed = committed.rebased(&self.url_base);
-        let generation = committed.review.generation.clone();
-        let revision = committed.revision;
-        let Some(text) = prompt(&committed, repo_id, head_sha) else {
+        let Some(text) = self.text(&committed).await else {
             eprintln!(
                 "harnx-review delivery failed: review of {} has no repository",
                 reserved.key()
             );
             return;
         };
+        let generation = &committed.review.generation;
+        let revision = committed.revision;
         self.fenced_send(reserved, &committed, &text, |storage_key| {
-            admission_id(repo_id, head_sha, &generation, revision, storage_key)
+            admission_id(repo_id, head_sha, generation, revision, storage_key)
         })
         .await;
     }
@@ -152,15 +151,19 @@ impl Delivery {
         reserved: fence::Reserved,
         plan_url: &str,
     ) {
-        let committed = committed.rebased(&self.url_base);
-        let generation = committed.review.generation.clone();
+        let Some(text) = self.text(&committed).await else {
+            return;
+        };
+        let generation = &committed.review.generation;
         let revision = committed.revision;
-        let current = plan::current_revisions(self.plans.as_deref(), &committed).await;
-        let text = plan::plan_prompt(&committed, plan_url, &current);
         self.fenced_send(reserved, &committed, &text, |storage_key| {
-            plan::plan_admission_id(plan_url, &generation, revision, storage_key)
+            plan::plan_admission_id(plan_url, generation, revision, storage_key)
         })
         .await;
+    }
+
+    async fn text(&self, committed: &ReviewVersion) -> Option<String> {
+        feedback_text(committed, &self.url_base, self.plans.as_deref()).await
     }
 
     /// Sends `text` for `committed` unless a newer revision of the same review already went
@@ -210,8 +213,10 @@ impl Delivery {
         // Rows from an earlier generation belong to a review that expired and was reopened;
         // their sessions must link again before they hear about this one.
         for row in rows.into_iter().filter(|row| row.generation == generation) {
+            let Some(row) = target(row) else {
+                continue;
+            };
             let id = admission(&row.storage_key);
-            let row = target(row);
             match self.outbox.deliver_text(&row, &id, text).await {
                 Ok(DeliveryOutcome::Enqueued {
                     activation_error, ..
@@ -245,20 +250,41 @@ impl Delivery {
     }
 }
 
-/// The delivery target a registration row names.
-fn target(row: Registration) -> DeliveryTarget {
-    DeliveryTarget {
+/// The text a linked session gets for `committed`, with URLs on `url_base`. `None` for a
+/// target that is never delivered or a commit review without a repository.
+pub(crate) async fn feedback_text(
+    committed: &ReviewVersion,
+    url_base: &url::Url,
+    plans: Option<&dyn PlanSource>,
+) -> Option<String> {
+    let committed = committed.clone().rebased(url_base);
+    match &committed.review.target {
+        ReviewTarget::Commit { repo_id, head_sha } => prompt(&committed, *repo_id, head_sha),
+        ReviewTarget::Plan { plan_url } => {
+            let current = plan::current_revisions(plans, &committed).await;
+            Some(plan::plan_prompt(&committed, plan_url, &current))
+        }
+        _ => None,
+    }
+}
+
+/// The delivery target a registration row names, or `None` for a session that polls for its
+/// feedback and so must not be prompted.
+fn target(row: Registration) -> Option<DeliveryTarget> {
+    let route = match row.route {
+        Route::Local { worker_id } => DeliveryRoute::Local { worker_id },
+        Route::Cluster => DeliveryRoute::Cluster {
+            cluster: row.cluster,
+        },
+        Route::Wait => return None,
+    };
+    Some(DeliveryTarget {
         storage_key: row.storage_key,
         session_id: row.session_id,
         agent: row.agent,
         session_created_at: row.session_created_at,
-        route: match row.route {
-            Route::Local { worker_id } => DeliveryRoute::Local { worker_id },
-            Route::Cluster => DeliveryRoute::Cluster {
-                cluster: row.cluster,
-            },
-        },
-    }
+        route,
+    })
 }
 
 /// One id per (review revision, session): a delivery repeated for the same committed revision

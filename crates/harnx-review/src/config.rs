@@ -4,7 +4,7 @@ mod base;
 mod limits;
 
 use crate::policy;
-pub(crate) use base::{attachment_base, validate_public_base};
+pub(crate) use base::{attachment_base, public_base, validate_public_base};
 pub use limits::Limits;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -81,9 +81,7 @@ pub struct ServiceConfig {
 
 impl ServiceConfig {
     pub fn validate(&mut self) -> anyhow::Result<()> {
-        validate_public_base(&self.public_base)?;
-        let path = format!("{}/", self.public_base.path().trim_end_matches('/'));
-        self.public_base.set_path(&path);
+        self.public_base = public_base(self.public_base.clone())?;
         for (i, local) in self.local_repos.iter().enumerate() {
             local.repo.validate()?;
             if self.local_repos[..i]
@@ -105,7 +103,8 @@ impl ServiceConfig {
 #[derive(Parser, Debug)]
 #[command(
     version,
-    about = "GitHub diff and harnx plan review service, served as the `reviews` harnx tool server"
+    about = "GitHub diff and harnx plan review service, served as the `reviews` harnx tool server",
+    after_help = "Run `harnx-review wait --help` for the command that waits for submitted feedback."
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -119,8 +118,8 @@ pub struct Cli {
     /// sessions on frontend-local workers can be linked.
     #[arg(long, env = "HARNX_REVIEW_SESSION_CLUSTER")]
     pub session_cluster: Option<String>,
-    /// Where reviews are kept. `files` runs without NATS, in local mode only, and doesn't serve
-    /// the `reviews` tools.
+    /// Where reviews are kept. `files` runs without NATS, in local mode only, and serves the
+    /// `reviews` tools only with --mcp-stdio.
     #[arg(long, value_enum, env = "HARNX_REVIEW_STORE", default_value = "nats")]
     pub store: StoreKind,
     /// Directory for --store files, default `harnx-review/store` under the local user data
@@ -128,6 +127,14 @@ pub struct Cli {
     /// Every harnx-review process on a host may share one; keep it on a local filesystem.
     #[arg(long, env = "HARNX_REVIEW_STORE_DIR")]
     pub store_dir: Option<PathBuf>,
+    /// Serve the reviews tools over MCP on stdin and stdout, for one agent session. Needs
+    /// --store files. The process exits when stdin closes.
+    #[arg(long)]
+    pub mcp_stdio: bool,
+    /// Another directory, besides the working directory, that reviews_link_plan may read plan files
+    /// from. Repeat it for more. Needs --mcp-stdio.
+    #[arg(long, value_name = "DIR")]
+    pub plan_dir: Vec<PathBuf>,
     /// OAuth mode listen address, default 127.0.0.1:8086. Needs --auth-config: local mode always
     /// listens on 127.0.0.1 with a random port.
     #[arg(long, env = "HARNX_REVIEW_ADDR", requires = "auth_config")]
@@ -170,7 +177,7 @@ pub struct Cli {
     pub git_processes: usize,
     #[arg(long, default_value_t = 120)]
     pub git_timeout_seconds: u64,
-    #[arg(long, default_value_t = 1_048_576)]
+    #[arg(long, default_value_t = policy::RENDER_FILE_BYTES)]
     pub max_file_bytes: usize,
     #[arg(long, default_value_t = 2000)]
     pub max_files: usize,

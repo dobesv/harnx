@@ -2,7 +2,7 @@
 
 //! `reply` and `resolve`: a linked session answering or completing a submitted comment.
 
-use super::{caller::principal, specs, Caller, ReviewTools, COMMIT_ID_LEN, NOT_LINKED};
+use super::{specs, Caller, ReviewTools, COMMIT_ID_LEN, NOT_LINKED};
 use crate::{
     error::{Error, Result},
     model::ReviewTarget,
@@ -26,7 +26,8 @@ impl ReviewTools {
     }
 
     /// [`Self::linked`] for a review and generation given directly, also returning the stored
-    /// review it checked.
+    /// review it checked. A standalone session's plan is renewed, so that it lasts as long as it
+    /// is being answered.
     pub(super) async fn linked_review(
         &self,
         caller: &Caller,
@@ -48,7 +49,8 @@ impl ReviewTools {
             .filter(|review| review.review.generation == row.generation)
             .ok_or(NOT_LINKED)?;
         // A session deleted and recreated under the same id is a different session.
-        self.incarnation(&row.storage_key)
+        self.host
+            .incarnation(&row.storage_key)
             .await?
             .filter(|created_at| *created_at == row.session_created_at)
             .ok_or(NOT_LINKED)?;
@@ -60,13 +62,16 @@ impl ReviewTools {
         }))
         .await
         .transpose()?;
+        if let Some(standalone) = &self.standalone {
+            standalone.renew(&target).await;
+        }
         Ok((target, stored))
     }
 
     pub(super) async fn reply(&self, caller: &Caller, args: specs::ReplyArgs) -> Result<Value> {
         let target = self.linked(caller, &args.thread).await?;
         let author = ReviewAuthor::Machine {
-            principal: principal(caller),
+            principal: self.host.principal(caller),
         };
         let request = AddReply {
             generation: args.thread.generation,

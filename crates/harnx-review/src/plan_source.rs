@@ -27,8 +27,8 @@ mod files;
 mod links;
 mod nats;
 
-pub(crate) use files::PLAN_RECORD_BYTES;
-pub use files::{FilePlanSource, FilePlans};
+pub(crate) use files::MAX_PATHS;
+pub use files::{FilePlanSource, FilePlans, PlanRoots};
 pub use nats::NatsPlanSource;
 
 /// `url` parsed as a `cid:` URL, only when it is already in canonical spelling, so each item
@@ -145,6 +145,13 @@ pub enum PlanSourceError {
     InvalidUrl,
     #[error("invalid plan file paths: {0}")]
     InvalidPaths(&'static str),
+    /// A plan file that can't be part of a plan. `path` is as the caller gave it.
+    #[error("plan file {path}: {reason}")]
+    InvalidFile { path: String, reason: String },
+    /// Plan files that each fit but together are more than one page can show. `size` counts the
+    /// files read before giving up.
+    #[error("the plan's files are too large together: those read so far take {size} bytes as JSON, over the {max} byte limit")]
+    FilesTooLarge { size: u64, max: u64 },
     #[error("plan content not found: {0}")]
     NotFound(String),
     #[error("plan store unavailable")]
@@ -161,6 +168,12 @@ impl From<PlanSourceError> for Error {
         match error {
             PlanSourceError::InvalidUrl => Error::invalid("invalid plan URL"),
             PlanSourceError::InvalidPaths(message) => Error::invalid(message),
+            PlanSourceError::InvalidFile { .. } => {
+                Error::invalid("a plan file can't be read as plan text")
+            }
+            PlanSourceError::FilesTooLarge { .. } => {
+                Error::invalid("the plan's files are too large together")
+            }
             PlanSourceError::NotFound(_) => Error::new(
                 StatusCode::NOT_FOUND,
                 "plan_not_found",

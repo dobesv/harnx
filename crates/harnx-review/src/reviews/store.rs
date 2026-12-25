@@ -176,6 +176,7 @@ impl ReviewStore {
                 reviewers: Default::default(),
                 created_at: now,
                 updated_at: now,
+                submits: 0,
                 idempotency: Vec::new(),
                 access_token: match target {
                     ReviewTarget::Plan { .. } => {

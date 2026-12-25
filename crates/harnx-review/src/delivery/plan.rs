@@ -479,4 +479,44 @@ mod tests {
             assert_ne!(id, other);
         }
     }
+
+    /// `wait` has the agent's access, and a sandbox may deny it a file that is still there. For the
+    /// server, a path it can't resolve is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_file_in_a_closed_directory_is_unknown_to_wait_and_gone_for_the_server() {
+        use crate::{
+            plan_source::{FilePlanSource, FilePlans, PlanRoots},
+            reviews::bucket::files::FileStore,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::write(closed.join("plan.md"), "x").unwrap();
+        let retention = Duration::from_secs(3600);
+        let store = FileStore::open(&dir.path().join("store"), retention).unwrap();
+        let plans = Arc::new(FilePlans::open(&store, 64).unwrap());
+        let roots = PlanRoots::open(dir.path(), &[]).unwrap();
+        let paths = ["closed/plan.md".into()];
+        let plan = plans.register(dir.path(), &paths, &roots).await.unwrap();
+        let wait = FilePlanSource::unrestricted(plans.clone());
+        let server = FilePlanSource::within(plans, roots);
+        let current = async |source: &FilePlanSource| {
+            let found = current_revision(source, plan.to_string(), Duration::from_secs(60));
+            found.await.1
+        };
+        assert!(matches!(current(&wait).await, Current::Revision(_)));
+
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        // Permission bits don't stop root.
+        let denied = fs::read(closed.join("plan.md")).is_err();
+        let found = (current(&wait).await, current(&server).await);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        if denied {
+            assert!(matches!(found, (Current::Unknown, Current::Gone)));
+        }
+        fs::remove_file(closed.join("plan.md")).unwrap();
+        assert!(matches!(current(&wait).await, Current::Gone));
+    }
 }

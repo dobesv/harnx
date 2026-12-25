@@ -1,6 +1,7 @@
 # Review state API
 
-Stores shared saved feedback and each reviewer's current readiness in NATS. Use browser
+Stores shared saved feedback and each reviewer's current readiness in NATS, or in a
+local directory with [`--store files`](../README.md#file-store). Use browser
 routes for all saved feedback; agents read currently submitted feedback through the
 `reviews_feedback` tool. Reads don't
 consume feedback, create a review round, or imply an agent received it.
@@ -267,6 +268,23 @@ necessarily browser save order. Reply/resolve require a currently submitted comm
 check that predicate in the same CAS. Draft ids return `comment_not_submitted`.
 Success never returns a shared document containing other reviewers' unsubmitted text.
 
+### Standalone sessions
+
+With `--mcp-stdio --store files` the same tools serve one MCP client over stdio, on the file store
+instead of NATS (see [Use from an MCP client](../README.md#use-from-an-mcp-client-no-harnx)).
+Generations, versions and errors work as described here. These parts differ:
+
+- A link is a row in the file store's `registrations` bucket with `route: {"kind": "wait"}` and
+  `cluster: "standalone"`. Its session key is a hash of the client's name and working directory, so
+  a restarted server keeps its links. The machine principal is `<client>.<process id>`.
+- Nothing is delivered on submit: delivery skips `wait` rows. The session polls the store with
+  `harnx-review wait`, which compares the review's cursor with `--since`. The cursor is a digest of
+  the generation and `submits`, a count in the stored review document. Every submit adds one, except
+  a repeat of the reviewer's current submit. A document without the field counts as zero, and API
+  responses leave it out.
+- `reviews_link_plan` takes file paths and registers them as a plan, described in
+  [File plans](#file-plans).
+
 ### Feedback pagination
 
 GET `api/plans/{encoded_plan_url}/feedback` shares the submitted-feedback reader with
@@ -422,6 +440,27 @@ Read view:
   (`current_revision: null`). Their stored quote stays as written; show it with an "item
   changed since comment" flag and never re-anchor.
 
+### File plans
+
+With the file store, a plan is a list of local files and its URL is `cid:plan:files/<hash>/<slug>`.
+The hash covers the canonical paths, in order. The `plans` bucket holds one record per plan:
+
+```typescript
+type FilePlanRecord = {
+  v: 1;
+  slug: string;
+  paths: string[]; // canonical, the index first, then the notes
+  renewed_at?: string; // when the record was last written; absent in older records
+};
+```
+
+Items are read from these paths on every request, and an item's `revision` is derived from its
+content. A server treats a path outside its own allowed directories as a missing file, whoever
+linked it. The record expires with review retention. Loading the plan, or using `reviews_feedback`,
+`reviews_reply` or `reviews_resolve` on its review, rewrites the record when `renewed_at` is absent
+or further from now, in either direction, than a day or a quarter of the retention, whichever is
+shorter. Linking the files again always rewrites it. File plans have no attachments.
+
 ### Attachment origin
 
 Attachments are never served by the review listener. A second listener with its own origin
@@ -537,7 +576,8 @@ Reconciliation/auth intervals are fixed in production, configurable only through
 `ReviewPolicy` for tests. The browser state routes keep no submission journal, sequence, cursor or consumption file;
 agents reach the same documents through the natively registered `reviews` toolset, and
 submit delivery prompts the linked session (see the deployment guide's
-[Agent tools](../../../docs/deployment/review.md#agent-tools-reviews-toolset)).
+[Agent tools](../../../docs/deployment/review.md#agent-tools-reviews-toolset)). With the file store
+there is no delivery; see [Standalone sessions](#standalone-sessions).
 
 ## Upgrade from mixed-source committed keys
 

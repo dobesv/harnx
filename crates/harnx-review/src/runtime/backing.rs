@@ -4,7 +4,7 @@
 
 use super::{probe_plan_stores, StoreSettings};
 use crate::{
-    plan_source::{FilePlanSource, FilePlans, NatsPlanSource, PlanSource, PLAN_RECORD_BYTES},
+    plan_source::{FilePlanSource, FilePlans, NatsPlanSource, PlanRoots, PlanSource},
     reviews::{bucket::files::FileStore, ReviewPolicy, ReviewStore},
 };
 use anyhow::Context;
@@ -24,7 +24,10 @@ pub(super) enum Backing {
         js: Box<async_nats::jetstream::Context>,
         replicas: usize,
     },
-    Files(Arc<FileStore>),
+    Files {
+        store: Arc<FileStore>,
+        plan_roots: PlanRoots,
+    },
 }
 
 impl Backing {
@@ -41,13 +44,13 @@ impl Backing {
                     replicas: endpoint.resolved_replicas(),
                 })
             }
-            StoreSettings::Files { dir } => {
+            StoreSettings::Files { dir, plan_roots } => {
                 // First, so that a bad policy creates no directory and isn't reported as a
                 // problem with it.
                 policy.validate()?;
-                FileStore::open(&dir, policy.retention)
-                    .map(Self::Files)
-                    .with_context(|| store_dir_error(&dir))
+                let store = FileStore::open(&dir, policy.retention)
+                    .with_context(|| store_dir_error(&dir))?;
+                Ok(Self::Files { store, plan_roots })
             }
         }
     }
@@ -55,28 +58,35 @@ impl Backing {
     pub(super) fn client(&self) -> Option<async_nats::Client> {
         match self {
             Self::Nats { client, .. } => Some(client.clone()),
-            Self::Files(_) => None,
+            Self::Files { .. } => None,
         }
     }
 
     pub(super) fn files(&self) -> Option<Arc<FileStore>> {
         match self {
             Self::Nats { .. } => None,
-            Self::Files(store) => Some(store.clone()),
+            Self::Files { store, .. } => Some(store.clone()),
+        }
+    }
+
+    pub(super) fn plan_roots(&self) -> Option<PlanRoots> {
+        match self {
+            Self::Nats { .. } => None,
+            Self::Files { plan_roots, .. } => Some(plan_roots.clone()),
         }
     }
 
     pub(super) fn replicas(&self) -> usize {
         match self {
             Self::Nats { replicas, .. } => *replicas,
-            Self::Files(_) => 1,
+            Self::Files { .. } => 1,
         }
     }
 
     pub(super) async fn reviews(&self, policy: ReviewPolicy) -> anyhow::Result<Arc<ReviewStore>> {
         match self {
             Self::Nats { js, replicas, .. } => ReviewStore::open(js, *replicas, policy).await,
-            Self::Files(store) => ReviewStore::open_files(store, policy)
+            Self::Files { store, .. } => ReviewStore::open_files(store, policy)
                 .with_context(|| store_dir_error(store.root())),
         }
     }
@@ -92,13 +102,12 @@ impl Backing {
                     files: None,
                 })
             }
-            Self::Files(store) => {
-                let bucket = store
-                    .bucket("plans", PLAN_RECORD_BYTES)
+            Self::Files { store, plan_roots } => {
+                let files = FilePlans::open(store, max_file_bytes)
                     .with_context(|| store_dir_error(store.root()))?;
-                let files = Arc::new(FilePlans::new(bucket, max_file_bytes));
+                let files = Arc::new(files);
                 Ok(Plans {
-                    source: Arc::new(FilePlanSource::new(files.clone())),
+                    source: Arc::new(FilePlanSource::within(files.clone(), plan_roots.clone())),
                     files: Some(files),
                 })
             }
