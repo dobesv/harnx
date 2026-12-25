@@ -20,7 +20,7 @@ use_tools:
 description: Customer feedback and product usage analyst — analyzes supplied feedback or queries
   Pendo Listen when connected. Synthesizes findings into structured reports with demand
   analysis and customer quotes.
-version: '0.6.4'
+version: '0.6.5'
 variables:
 - name: core
   description: pendo role and workflow

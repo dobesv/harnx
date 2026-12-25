@@ -16,7 +16,7 @@ use_tools:
 - harnx_agent_session_history_read
 description: School administrator persona (Dr. Marcus Williams) — evaluates features from the perspective
   of a principal focused on district-wide analytics, standards alignment, ROI, and accountability.
-version: '0.6.4'
+version: '0.6.5'
 variables:
 - name: core
   description: chorus-admin role and workflow

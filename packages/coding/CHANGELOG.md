@@ -1,6 +1,71 @@
 # Changelog
 
 All notable changes to the `coding` agent package will be documented here.
+## 0.6.4 (2026-12-25)
+
+### Features
+
+- plan and deliver work as small sequential pull requests (#3610)
+- point plan reads at section lookups and slim note listings (#3608)
+- add opt-in ranked search to fs_grep (#3605)
+- use Claude Sonnet 5.6 in agent packages and examples (#3716)
+- add a file store so harnx-review runs without NATS (#3721)
+
+### Fixes
+
+- keep assistant and checkout details visible in session pickers (#3603)
+- drop empty option labels and show script shebangs in call rows (#3614)
+- start without keyboard probe support and undo failed setup (#3619)
+- return an error for session identities SessionRef refuses (#3620)
+- keep unreported token counts unset in usage (#3631)
+- keep proxy credentials out of the startup log (#3615)
+- keep the attachment thumbnail off the file name (#3650)
+- stack sub-agent status cards on narrow screens (#3652)
+- keep user-only data out of retained tool results (#3623)
+- keep recorded results when a tool round fails (#3625)
+- stop credential leaks through redirects and native challenges (#3618)
+- count repeated failures whose partial results differ (#3626)
+- decode go-keyring values in the Jira auth hook (#3639)
+- start middleware helper servers for direct tool calls (#3640)
+- refresh the CSRF token when sign-out is rejected (#3642)
+- keep a file's header at the top while scrolling its diff (#3648)
+- infer tools for Python-shebang scripts in call bash (#3654)
+- report why a local session ID reservation failed (#3637)
+- keep session/get row IDs the same across reads (#3638)
+- report a missing agent as not found (#3661)
+- raise replicas on an existing activation stream (#3666)
+- show a warning when a lifecycle hook fails to run (#3667)
+- measure context against the fallback model after a fallback (#3663)
+- say what a broken jq filter expected and where (#3664)
+- hold client timeouts to the agent limit the worker resolves (#3665)
+- use the widest history grep row that fits (#3668)
+- make long diff lines readable in the review UI (#3670)
+- open the system editor on Linux when none is configured (#3671)
+- keep tracing spans out of the info log (#3673)
+- answer 503 for retryable AG-UI actor errors (#3674)
+- keep a proven status when a sub-agent wait expires mid-scan (#3677)
+- recover workers after the activation stream is recreated (#3678)
+- keep sub-agent links when a transcript is rebuilt (#3679)
+- log in with a user and password (#3681)
+- keep drafts when GitHub rejects the backend credential twice (#3675)
+- raise activation stream replicas when a worker starts (#3682)
+- keep admission recovery off the worker stack (#3684)
+- keep serving cached comparisons when the cache is full (#3685)
+- run manual compaction on the local session's worker (#3687)
+- tell scripts when a tool needs approval or user input (#3688)
+- report a first interaction answer as applied when the reply is slow (#3690)
+- report a timeout when the stopped command panics (#3692)
+- report a worker lost before the first lease check (#3693)
+- index a document again after an outline runs out of time (#3698)
+- run a reconciliation that the access recheck cut off (#3700)
+- report your own answer as applied when its round ends first (#3701)
+- stop child processes on Windows when harnx exits (#3706)
+- retry NATS and upstream at shared-mode startup (#3712)
+- stop retrying a session record that can't be read (#3710)
+- reconnect stdio mode after losing the upstream (#3717)
+- `jira-auth-hook.py` now decodes the `go-keyring-base64:` and `go-keyring-encoded:` values that acli stores in the macOS keychain, instead of sending them to Atlassian as the API token.
+- Add Claude Sonnet 5.6 for the Claude API and US Bedrock. Pantheon and coding agents now use Sonnet 5.6 wherever they used Sonnet 5.5, keeping the same fallback order. Sonnet 5.6 defaults to medium effort.
+
 ## 0.6.3 (2026-12-22)
 
 ### Features

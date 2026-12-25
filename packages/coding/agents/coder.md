@@ -60,7 +60,7 @@ description: >
   the web for docs, and manages local plans to track multi-step tasks.
   Designed for solo coding sessions without the full Pantheon orchestration
   overhead.
-version: '0.6.3'
+version: '0.6.4'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

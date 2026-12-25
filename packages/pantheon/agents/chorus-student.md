@@ -16,7 +16,7 @@ use_tools:
 - harnx_agent_session_history_read
 description: High school student persona (Alex Rivera) — evaluates features from the perspective of a
   tech-savvy 16-year-old focused on visual engagement, mobile experience, instant feedback, and gamification.
-version: '0.6.4'
+version: '0.6.5'
 variables:
 - name: core
   description: chorus-student role and workflow

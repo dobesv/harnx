@@ -6,7 +6,7 @@ model_fallbacks:
 - bedrock:us.openai.gpt-6-luna
 - gemini:gemini-3.5-flash-lite
 - claude:claude-haiku-5-5
-version: '0.6.4'
+version: '0.6.5'
 variables:
 - name: compaction_progress_check
   description: Progress check section the summarizer adds before the sources list

@@ -71,7 +71,7 @@ description: Feature design specialist — transforms validated problems into co
   acceptance criteria and interactive HTML mockups. Delegates deep competitive research to Scout, mockup
   creation to Iris, gathers design feedback from edtech user personas, and reviews quality via Aporia.
   Named after Techne (TEK-nee), the Greek spirit of art, craft, and technical skill.
-version: '0.6.4'
+version: '0.6.5'
 variables:
 - name: core
   description: techne role and workflow

@@ -5,6 +5,132 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.37.5 (2026-12-25)
+
+### Features
+
+- plan and deliver work as small sequential pull requests (#3610)
+- point plan reads at section lookups and slim note listings (#3608)
+- add opt-in ranked search to fs_grep (#3605)
+- use Claude Sonnet 5.6 in agent packages and examples (#3716)
+- add a file store so harnx-review runs without NATS (#3721)
+- Add opt-in ranked search to fs_grep. Set `mode: "ranked"` to find representative matches across code, docs, and tests using literal terms. Regex search remains the default.
+- `harnx-review --store files` keeps review state in a local directory and runs without NATS (single user, local mode). The `reviews` tools are not served in this mode yet, so agents can't link reviews or read feedback. Linking, feedback and review of plans held in local files arrive with the MCP mode.
+- Add Claude Sonnet 5.6 for the Claude API and US Bedrock. Pantheon and coding agents now use Sonnet 5.6 wherever they used Sonnet 5.5, keeping the same fallback order. Sonnet 5.6 defaults to medium effort.
+
+### Fixes
+
+- keep assistant and checkout details visible in session pickers (#3603)
+- drop empty option labels and show script shebangs in call rows (#3614)
+- start without keyboard probe support and undo failed setup (#3619)
+- return an error for session identities SessionRef refuses (#3620)
+- keep unreported token counts unset in usage (#3631)
+- keep proxy credentials out of the startup log (#3615)
+- keep the attachment thumbnail off the file name (#3650)
+- stack sub-agent status cards on narrow screens (#3652)
+- keep user-only data out of retained tool results (#3623)
+- keep recorded results when a tool round fails (#3625)
+- stop credential leaks through redirects and native challenges (#3618)
+- count repeated failures whose partial results differ (#3626)
+- decode go-keyring values in the Jira auth hook (#3639)
+- start middleware helper servers for direct tool calls (#3640)
+- refresh the CSRF token when sign-out is rejected (#3642)
+- keep a file's header at the top while scrolling its diff (#3648)
+- infer tools for Python-shebang scripts in call bash (#3654)
+- report why a local session ID reservation failed (#3637)
+- keep session/get row IDs the same across reads (#3638)
+- report a missing agent as not found (#3661)
+- raise replicas on an existing activation stream (#3666)
+- show a warning when a lifecycle hook fails to run (#3667)
+- measure context against the fallback model after a fallback (#3663)
+- say what a broken jq filter expected and where (#3664)
+- hold client timeouts to the agent limit the worker resolves (#3665)
+- use the widest history grep row that fits (#3668)
+- make long diff lines readable in the review UI (#3670)
+- open the system editor on Linux when none is configured (#3671)
+- keep tracing spans out of the info log (#3673)
+- answer 503 for retryable AG-UI actor errors (#3674)
+- keep a proven status when a sub-agent wait expires mid-scan (#3677)
+- recover workers after the activation stream is recreated (#3678)
+- keep sub-agent links when a transcript is rebuilt (#3679)
+- log in with a user and password (#3681)
+- keep drafts when GitHub rejects the backend credential twice (#3675)
+- raise activation stream replicas when a worker starts (#3682)
+- keep admission recovery off the worker stack (#3684)
+- keep serving cached comparisons when the cache is full (#3685)
+- run manual compaction on the local session's worker (#3687)
+- tell scripts when a tool needs approval or user input (#3688)
+- report a first interaction answer as applied when the reply is slow (#3690)
+- report a timeout when the stopped command panics (#3692)
+- report a worker lost before the first lease check (#3693)
+- index a document again after an outline runs out of time (#3698)
+- run a reconciliation that the access recheck cut off (#3700)
+- report your own answer as applied when its round ends first (#3701)
+- stop child processes on Windows when harnx exits (#3706)
+- retry NATS and upstream at shared-mode startup (#3712)
+- stop retrying a session record that can't be read (#3710)
+- reconnect stdio mode after losing the upstream (#3717)
+- Running workers now recover when their NATS activation stream or consumer is deleted or recreated. Before, they retried a consumer that no longer existed until they were restarted, so sessions on that cluster stalled. Workers also detect a consumer left past the end of a recreated stream, which received nothing even after a restart, and replace it.
+- A worker starts work on a long session faster. The checks it makes before calling the model each read the session's whole log again; they now share one copy, and each later read fetches only the entries written since.
+- harnx now raises the replica count of an existing cluster activation stream (`WORK_NOTIFY_<cluster>`) to the configured `replicas`. Before, a stream first created with one replica kept it, so no session on that cluster could be activated while the server holding the stream was down. harnx never lowers the count, and if the NATS server refuses the raise it logs a warning, keeps using the stream, and waits 10 minutes before trying again.
+- More AG-UI requests that a retry can fix now answer HTTP 503 instead of an error that looks final. Resuming a run returned 500 when the server never got an answer about the approval decision, and a prompt returned 409 when its session was deleted just before the prompt was admitted. When a request is refused because the server could not read the session, the server log now names the session and the cause.
+- Keep credentials out of the MCP bridge's startup log. Proxy and npm registry URLs still appear there, with any username and password replaced by `***`.
+- `harnx call bash` runs a script that starts with a Python shebang without needing `--tools`. It finds the tools the script calls as `tools.NAME` instead of failing with a Bash syntax error.
+- `harnx call tool` and `harnx call bash` now start the tool servers that middleware helper tools need. Before, a call through middleware such as `aws-creds` failed with "middleware tool ... is not allowlisted" unless something else had already started the helper's server.
+- A `timeout_secs` that a client sends to `harnx-serve` no longer extends an agent's shorter `run_limits.timeout_secs` when only the workers have the agent files. The worker now uses the shorter of the two. A client timeout longer than `harnx-serve`'s own global limit is also no longer ignored when the agent's limit is longer still. Update workers before `harnx-serve`: an older worker still lets the client's value replace the agent's limit.
+- After a model fallback, context checks use the context window of the model that answered. Before, `harnx_agent_session_compact` could tell an agent to keep working when the fallback model was nearly full, `harnx_agent_session_history_read` could return more than the fallback had room for, and compaction could keep a prompt too large for it.
+- A sub-agent `session_wait`, or a `session_send` with `wait`, whose time ran out while it was re-reading the child's log reported `unknown` for a child it had already seen running. It now reports `pending`, as other expired waits do.
+- When recording one call's result fails partway through a parallel tool round, the calls that already finished and were recorded keep their results. Before, the transcript reported every call in the round as failed, so the model could redo work that had already been done.
+- The first answer to an interaction is no longer reported as already applied when the worker is slow to reply. The command is sent again after half a second, and harnx took the worker's reply to that second send, which had found the first one's answer recorded, for the outcome. An answer that really was recorded earlier is now also reported as already applied when the worker's reply never arrives.
+- Searching an earlier tool result with `grep` in the session history tool shows as much of a long matching line as `max_output_bytes` allows. A row could come out narrower than necessary when a slightly wider one reached the start or end of the line and fit.
+- A lifecycle hook that fails to run, for example because its script calls a command that doesn't exist, now shows a warning that names the event, the hook and the reason. Before, a hook with the default `on_error: allow` failed with only a line in the worker log. The Web UI now also shows the warnings and errors that a turn reports, such as a prompt rejected by a hook, which it used to drop.
+- Answering an interaction no longer reports `after_complete` when your own answer was recorded and its tool round finished before the worker's reply arrived. It now reports the answer as applied.
+- `jira-auth-hook.py` now decodes the `go-keyring-base64:` and `go-keyring-encoded:` values that acli stores in the macOS keychain, instead of sending them to Atlassian as the API token.
+- Compacting a local session now runs. `.compact session`, the web UI's **Compact session** and `harnx compact session` sent the request where no local worker listens, so it never ran, and after the first two every later prompt was refused with "session busy". A session already stuck that way recovers when you compact it again. `harnx compact session` also no longer submits requests that workers refuse to run, and interrupting it or letting it time out on a local session doesn't block the next prompt.
+- Loop detection now counts a call that keeps failing with the same error when each attempt records a different partial result, such as a sub-agent call that starts a new child session and times out every time.
+- Tool servers started with `--mcp-http --port 0` now log the address they are listening on. Before, the "serving MCP HTTP at" line showed port 0, so there was no way to tell which port the system had picked.
+- Stop two credential leaks in `harnx-mcp-remote`. The `--mcp-stdio` proxy no longer follows HTTP redirects, which could send `--header` values and tool arguments to another host; if your upstream redirects, set `--url` to the final address. Native mode now redacts the credential in use from an upstream's input requests, and withholds a request whose link or form structure contains it.
+- `harnx-mcp-remote` in shared NATS mode no longer exits when NATS or the upstream MCP server is unavailable at startup. It retries both with a backoff that starts at 1 second and doubles up to 60 seconds, logging a warning for each failed attempt, and registers its tools once both are reachable. NATS warnings name only the kind of failure; upstream warnings carry the same redacted diagnostic startup failures printed before, with configured credentials removed and no upstream text in client-credentials mode. Before, it exited non-zero, so a Kubernetes pod went into CrashLoopBackOff. Under `harnx worker` the worker's 15-second registration timeout still applies, so there the retry only covers dependencies that come back within it. `/healthz` stays 503 while it retries, and SIGTERM or SIGINT during the retries exits cleanly without registering.
+- `harnx-mcp-remote --mcp-stdio` now reconnects after the upstream MCP server restarts, expires the session or closes the connection, instead of failing requests until the proxy is restarted. The request that hits the loss returns an error and is no longer resent automatically, since the upstream may already have run it; the next request opens a new connection and fails if that takes more than 10 seconds. The first connection still has no time limit. Without `--oauth-token-url`, the error and log line for a failed connection attempt no longer include the username, password and query string of `--url`, and redact those and the `--bearer-token` and `--header` values if the upstream quotes them back. Quoted usernames and query values under 4 bytes are not redacted, and a `--header` without a colon is still shown in its configuration error. Tool calls that fail because the proxy can't connect count as errors in `harnx_tool_calls_total`.
+- Report a misspelled or missing agent as `agent '<name>' not found`. The error used to say `Unknown built-in agent`, but harnx has no built-in agents.
+- Traces no longer show a token count as zero when an OpenAI-compatible or Gemini provider didn't report it. A request missing its input or output count now gets cost status `partial` instead of `priced`, and one with no usage at all gets `no_usage`.
+- harnx can log in to a NATS broker with a user and password: set `user` and `password` in `nats_servers/<cluster>.yaml`, or `HARNX_NATS_USER` and `HARNX_NATS_PASSWORD` for workers and tool servers. Credentials written in the URL (`nats://user:password@host` or `nats://token@host`) are now sent too. They were ignored before, so a broker that lets unauthenticated clients in accepted harnx as its default user. If a URL of yours holds credentials that were never used, check them before you upgrade. Harnx no longer prints a broker URL's credentials when a connection fails.
+- When a tool result is too large for the session log, the original saved for `attachment_read` no longer includes user-only data such as interactive surfaces, so the model can't read them there. The session still keeps the surfaces, and frontends show them as before.
+- In the web UI, an attachment waiting to be sent shows a paperclip icon next to its file name. The file extension used to be drawn there and ran over the name.
+- Make long plans cheaper to work with. `plans_list_notes` now returns each note's summary, capped at 200 characters, with a null `body`; only notes without a summary get a body preview. The plan, task and note getters now say how to read one section or search with `attachment_read`, and Atlas reads the whole plan once, then looks up the parts it needs.
+- With trace export off, the default `info` log of `harnx-serve`, the worker and the tool servers no longer has a line for every tracing span and span field (`tool_call`, `llm_request`, `agent_activation` and so on). Failed model requests and failed tool calls now get their own log lines. Set `HARNX_LOG_LEVEL=debug` to see the span lines again.
+- A jq filter that doesn't compile now reports what the parser expected, what it found, and the line and column, with a short excerpt, instead of a debug dump that printed the whole filter twice. This covers package patches, agent `patches`, client request patches and the session history `jaq` option. A failed tool server patch also names the package and its patch file.
+- Fixed a panic when prompting a session whose agent name or session ID contains characters harnx can't use, such as a `.`, or whose session ID is shorter than 6 characters. The prompt now fails with an error that names the allowed characters or the minimum length, and a new session with such a name or ID is refused before anything is stored.
+- Starting a session on the local broker reports why it failed. An error that retrying can't fix, such as a refused write or a bucket that can't be created, is shown at once instead of after 15 seconds as a bare "Timed out reserving a new NATS session ID". When the reservation does time out, the message includes the last failure.
+- In plan reviews, tapping an attachment's name, its "opens in new tab" label or its image preview now opens the attachment in a new tab. Before, nothing on the attachment's card was a link.
+- `harnx-review` keeps serving a comparison it already has when corrupt cache directories leave no room to refresh it. Before, the request failed with HTTP 413 as soon as the refresh was due. A cleanup that finishes while another repository is being admitted also no longer produces a false "unbound repositories require operator removal" error. The cached clone's own `committer.name` and `committer.email` settings can no longer push its reflogs past the size the cache reserved.
+- In the diff review UI, a new "Wrap lines" button shows long lines whole instead of making you scroll sideways. With wrapping off, the horizontal scroll bar is larger and stays at the bottom of the window while any part of the file's diff is on screen, so you no longer have to go to the end of the file to reach it.
+- `harnx-review` infers the head branch for reviews linked by commit id when exactly one eligible remote branch points at the reviewed commit. A pull request link additionally requires a base branch label. With an inferred head, the review page shows its name in the header, and "Open PR" (or the existing pull request) appears as it does for reviews linked by branch name.
+- Fix signing out of the diff-review UI after another tab replaced the session's security token. Sign-out now fetches the current token and retries once, instead of failing repeatedly and leaving the session active.
+- `harnx-review` now shows the pull request link next to the submit button once your approval (with 0 selected comments) is saved. It shows a secondary link to an existing PR (`PR #<n> (<state>)`), a primary "Open pull request" link when no PR exists and the remote branch still matches the pinned commit, or a "Branch moved past pin" badge if the branch has moved. When a PR link or badge is shown beside it, the "Already ready (0)" button uses the secondary style while staying clickable. Nothing is shown for plan or worktree reviews, when the PR lookup fails, or when the comparison has no branch labels.
+- The diff-review UI no longer discards unsaved drafts when GitHub rejects the review server's own credential twice in a row. The server now reports this as `401 authentication_required` instead of `403 repository_access_denied`, so the UI asks you to sign in again and keeps your drafts. Drafts are still cleared when you really lose access to the repository.
+- An open review page in `harnx-review` no longer skips its 15-second reconciliation when that falls due at the same moment as the access recheck. Before, the recheck cancelled the reconciliation, so a change whose live notification was lost could take another 15 seconds to show up.
+- `harnx-review` now refuses a session link record that is too large with a storage limit error, before sending it to NATS.
+- In the diff review UI, a file's header (its name, collapse button and Viewed checkbox) now stays at the top of the page while you scroll through that file. Collapsing a file partway through, or marking it viewed, keeps you at that file, and Comment on file brings the comment editor into view.
+- A script that calls a tool needing a person now says what is missing. The command exits 126 with `needs approval: <tool>` or `needs user input: <tool>`, and Python raises a `RuntimeError` with the same reason. The message tells the model to call the tool directly, unless only scripts may use that tool. Before, both cases read as `blocked` or as a plain tool error.
+- A script that reaches its time limit is now always reported as timed out. Before, if a tool panicked while the timeout was stopping it, the script could be reported as failed, with no mention of the time limit.
+- `session/get` returns the same row IDs each time it reads an unchanged session. Tool rounds, tool results, runtime notes and other rows with no stored ID used to get a new random ID on every read, so a client couldn't look up a row it had saved earlier. `session/history` now also keeps the IDs of cancel and sub-agent notes.
+- Structural reads recover after an outline runs out of time. Indexing a large document stops after about 2 seconds, which a busy machine can exceed, and the partial result was cached. Every later outline or `select` of the same content then failed in that process, even once the machine was idle. The next read now indexes the document again.
+- The Web UI's sub-agent status cards are readable on narrow screens. The spinner, status and buttons now sit below the agent name, session ID and metrics, instead of squeezing the session ID into a column one character wide.
+- On Linux, editing a message or config file without an editor configured now opens the system's `sensible-editor` or `editor` command before trying `nano`. An editor that can't be found is now named in the error, and an empty `VISUAL` or `EDITOR` counts as unset.
+- Tool call rows for `bash_exec`, `bash_read_exec_log` and `fs_read` no longer show empty labels such as `[head:]` for omitted options. Commands that start with a shebang, such as Python scripts, now show that line and no longer have a `$` shell prompt.
+- Show the selectable agent before the session title in TUI resume suggestions. Both pickers now show repository and branch details on a separate line so long titles can't hide them.
+- Keep sub-agents linked correctly when the TUI rebuilds a transcript, for example after opening a session or compacting it. A failed or interrupted sub-agent call keeps the row that opens its child session. When two prompts run on one child at once, the child's view stays on the newer prompt instead of moving to the older one.
+- The TUI now starts with ordinary keyboard input when the terminal doesn't answer the keyboard-enhancement query, instead of exiting. If terminal setup fails partway, harnx restores the terminal before it reports the error.
+- A worker that gives up on a session whose metadata record can't be read now hands the activation back at once. It used to retry reading the same record for 45 seconds on every attempt, holding the session's lease meanwhile.
+- A turn whose worker claimed the session and then stopped within the first couple of seconds now fails after about 15 seconds with "The worker handling this session stopped without answering". Before, the client waited the full claim timeout (60 seconds by default) and then reported that no worker had claimed the session.
+- On Windows, the local `nats-server`, workers and tool servers that harnx starts now stop when harnx exits, including after a crash or a forced stop. Before, a `harnx-serve` that had started the local `nats-server` left it running.
+- A starting worker now creates the cluster activation stream (`WORK_NOTIFY_<cluster>`) with the configured `replicas`, or raises an existing stream to that count. Before, it always asked for one replica, so the stream had no failover until something published an activation.
+
+#### Links in the TUI's URL confirmation dialog keep their full target when only part of the link is redrawn. URLs with non-ASCII characters now link to their encoded ASCII form, which OSC 8 requires; the dialog still shows the URL as given. A URL over 2,083 bytes, as given or once encoded, is no longer a link. Neither is one that contains invisible characters or spaces, or one that isn't completely on screen, because it could open a different address than the dialog appears to show. The URL also stays plain text if any part of it can't be drawn inside the dialog's width.
+
+The URL dialog now grows up to the height of the screen to show the whole URL, also over an open read view. If the content still doesn't fit, scroll it with PgUp/PgDn or the mouse wheel; the URL becomes a link once all of it is in view. In this dialog and in the other interaction and surface action dialogs, PgUp/PgDn no longer skip rows when the dialog is short, the mouse wheel scrolls the dialog under it, and the border shows when there is more above or below.
+
 ## 0.37.4 (2026-12-22)
 
 ### Features

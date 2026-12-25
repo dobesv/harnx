@@ -68,7 +68,7 @@ use_tools:
 description: Problem validation and opportunity assessment — enriches raw ideas with customer demand signals
   (supplied feedback or Pendo), prior work (JIRA/GitHub), competitive prior art, and simulated user feedback from edtech personas.
   Produces decision briefs for prioritization. Named after Coeus (SEE-us), the Titan of inquiry and intellect.
-version: '0.6.4'
+version: '0.6.5'
 variables:
 - name: core
   description: coeus role and workflow
