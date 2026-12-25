@@ -7,6 +7,7 @@ import type {
   ReviewTarget,
 } from '../types.ts';
 import { shortSha } from '../lib/reviewState.ts';
+import { PrAction } from './PrAction.tsx';
 
 export type LiveConnectionState = 'connecting' | 'live' | 'reconnecting' | 'offline';
 
@@ -189,7 +190,7 @@ export function HeaderBar({
         )}
         {comparison && (
           <>
-            <PrActionLink comparison={comparison} />
+            <PrAction comparison={comparison} placement="header" />
 
             {onCopyPermalink && (
               <button
@@ -271,55 +272,6 @@ export function HeaderBar({
       </div>
     </header>
   );
-}
-
-function PrActionLink({ comparison }: { comparison: Comparison }) {
-  const { pr, target } = comparison;
-  if (pr.pull_request) {
-    return (
-      <a
-        className="rv-btn rv-btn-secondary"
-        href={pr.pull_request.url}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        {`PR #${pr.pull_request.number} (${pr.pull_request.state})`}
-      </a>
-    );
-  }
-  if (pr.open_url) {
-    return (
-      <a
-        className="rv-btn rv-btn-secondary"
-        href={pr.open_url}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        Open PR
-      </a>
-    );
-  }
-  if (pr.unavailable) {
-    return (
-      <span className="rv-badge rv-badge-muted" title="GitHub PR lookup failed">
-        PR status unavailable
-      </span>
-    );
-  }
-  if (target.kind === 'worktree' || target.kind === 'local_commit') {
-    return null;
-  }
-  if (comparison.branches.head && !comparison.branches.remote_head_matches_pin) {
-    return (
-      <span
-        className="rv-badge rv-badge-muted"
-        title="Remote branch moved past this pinned commit"
-      >
-        Branch moved past pin
-      </span>
-    );
-  }
-  return null;
 }
 
 function liveLabel(state: LiveConnectionState): string {
