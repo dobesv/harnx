@@ -219,7 +219,7 @@ Patch files use **jq filter strings** to modify package configurations. Each ent
 
 ```yaml
 agents:
-  - '.model = "claude:claude-sonnet-5-5"'          # applies to every agent
+  - '.model = "claude:claude-sonnet-5-6"'          # applies to every agent
   - 'if .name == "coder" then .model_fallbacks = ["openai:gpt-6.2-sol"] end'
 
 clients:

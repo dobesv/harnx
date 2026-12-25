@@ -5,7 +5,7 @@ model_fallbacks:
 - gemini:gemini-helium
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
-- claude:claude-sonnet-5-5
+- claude:claude-sonnet-5-6
 compaction_agent: compact-reviewer
 max_compactions_without_input: 20
 compress_threshold: 200000

@@ -100,7 +100,7 @@ An agent with access to filesystem and shell tools:
 
 ```markdown
 ---
-model: claude:claude-sonnet-5-5
+model: claude:claude-sonnet-5-6
 use_tools:
   - fs_*
   - bash_exec

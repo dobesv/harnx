@@ -7,6 +7,8 @@ The implementer ladder, the compactor order, the Erato and Iris Bedrock
 fallbacks, and the chains of the agents that started on GLM 5.3 were revised
 on 2026-11-29. On 2026-12-21, Opus 5.6 and Gemini Helium replaced Opus 5.5
 and Gemini 4 Hydrogen in the same positions, preserving effort settings.
+On 2026-12-24, all Sonnet routes moved to [Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide)
+at its default medium effort, down from high.
 This policy covers Pantheon and the standalone coding package. It is a selection
 based on provider documentation and the agents' responsibilities, not a measured
 Harnx performance benchmark.
@@ -27,12 +29,12 @@ Harnx performance benchmark.
   | Agent | Claude | Codex / OpenAI | Gemini | Bedrock |
   |-------|--------|----------------|--------|---------|
   | `hermes` | Haiku 5.5 | Luna | Helium | Luna |
-  | `arachne` | Sonnet 5.5 | Sol 6.2 | Helium | GLM 5.3 |
+  | `arachne` | Sonnet 5.6 | Sol 6.2 | Helium | GLM 5.3 |
   | `hephaestus` | Opus 5.6 | Sol 6.2 at high effort | Neon | Kimi K3 |
   | `plato` | Fable 5.2 at max effort | Astra 6.2 at max effort | Carbon | Kimi K3 |
 
   Hephaestus is the default, on Opus 5.6 at its default effort. Arachne takes
-  well-specified work on Sonnet 5.5, and replaces Athena, whose prompt described
+  well-specified work on Sonnet 5.6, and replaces Athena, whose prompt described
   a last-resort agent while its GLM 5.3 chain was the mid tier. Hestia shared
   Hermes's Luna chain and tools; its maintenance work now goes to Hermes or
   Arachne by difficulty. Hermes and Arachne share Helium for routine edits.
@@ -95,20 +97,20 @@ Codex immediately precedes the same OpenAI model and reasoning setting.
 
 | Agents | Primary → fallbacks |
 |--------|---------------------|
-| `coder`, `aristarchus`, `arachne` | `claude:claude-sonnet-5-5` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-helium` → `bedrock:us.zai.glm-5.3` |
+| `coder`, `aristarchus`, `arachne` | `claude:claude-sonnet-5-6` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-helium` → `bedrock:us.zai.glm-5.3` |
 | All nine `compact-*` agents (including coding) | `codex:gpt-6-luna` → `openai:gpt-6-luna` → `bedrock:us.openai.gpt-6-luna` → `gemini:gemini-3.5-flash-lite` → `claude:claude-haiku-5-5` |
-| `aeacus` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-helium` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
-| `apollo`, `argus`, `calliope`, `clio`, `euterpe`, `terpsichore`, `thalia`, `tyche` | `gemini:gemini-helium` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
-| `minos` | `gemini:gemini-4-neon` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
+| `aeacus` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-helium` → `claude:claude-sonnet-5-6` → `bedrock:us.zai.glm-5.3` |
+| `apollo`, `argus`, `calliope`, `clio`, `euterpe`, `terpsichore`, `thalia`, `tyche` | `gemini:gemini-helium` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-6` → `bedrock:us.zai.glm-5.3` |
+| `minos` | `gemini:gemini-4-neon` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-6` → `bedrock:us.zai.glm-5.3` |
 | `laocoon` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `claude:claude-opus-5-6:xhigh` → `bedrock:us.moonshotai.kimi-k3` |
-| `rhadamanthus` | `bedrock:us.zai.glm-5.3` → `gemini:gemini-helium` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` |
+| `rhadamanthus` | `bedrock:us.zai.glm-5.3` → `gemini:gemini-helium` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-6` |
 | `atlas` | `claude:claude-opus-5-6` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `bedrock:us.zai.glm-5.3` |
 | `aporia`, `coeus`, `daedalus`, `metis`, `nemesis`, `sisyphus`, `techne`, `urania` | `claude:claude-opus-5-6` → `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
-| `librarian`, `mnemosyne`, `peitho`, `pendo`, `pytheas`, `scout` | `gemini:gemini-helium` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-5` → `bedrock:us.zai.glm-5.3` |
-| `erato`, `iris` | `gemini:gemini-helium` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-5` → `bedrock:us.moonshotai.kimi-k3` |
+| `librarian`, `mnemosyne`, `peitho`, `pendo`, `pytheas`, `scout` | `gemini:gemini-helium` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-6` → `bedrock:us.zai.glm-5.3` |
+| `erato`, `iris` | `gemini:gemini-helium` → `codex:gpt-6.1-terra` → `openai:gpt-6.1-terra` → `claude:claude-sonnet-5-6` → `bedrock:us.moonshotai.kimi-k3` |
 | `hephaestus` | `claude:claude-opus-5-6` → `codex:gpt-6.2-sol:high` → `openai:gpt-6.2-sol:high` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
 | `hermes` | `codex:gpt-6-luna` → `openai:gpt-6-luna` → `minimax:MiniMax-M3.1-Flash` → `gemini:gemini-helium` → `claude:claude-haiku-5-5` → `bedrock:us.openai.gpt-6-luna` |
-| `melpomene`, `momus`, `opis`, `polyhymnia`, `zosimus` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-5` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
+| `melpomene`, `momus`, `opis`, `polyhymnia`, `zosimus` | `codex:gpt-6.2-sol` → `openai:gpt-6.2-sol` → `claude:claude-sonnet-5-6` → `gemini:gemini-4-neon` → `bedrock:us.moonshotai.kimi-k3` |
 | `oracle`, `plato` | `codex:gpt-6.2-astra:max` → `openai:gpt-6.2-astra:max` → `claude:claude-fable-5-2:max` → `gemini:gemini-4-carbon` → `bedrock:us.moonshotai.kimi-k3` |
 
 ## Cost and provider evidence
@@ -123,7 +125,8 @@ cost also depends on reasoning tokens, caching, retries, and tool turns.
 | GPT-6.2 Sol / GPT-6 Luna | $2 / $10; $0.10 / $0.50 | [OpenAI model catalog](https://developers.openai.com/api/docs/models) |
 | GPT-6.1 Terra | $1 / $5 | [OpenAI model catalog](https://developers.openai.com/api/docs/models) |
 | Claude Opus 5.6 | $4 / $20 | [Opus 5.6 specifications](https://platform.claude.com/docs/en/models/opus-5-6/overview) |
-| Fable 5.2 / Sonnet 5.5 | $8 / $40; $2 / $10 | [Fable 5.2 overview](https://platform.claude.com/docs/en/models/fable-5-2/overview) |
+| Fable 5.2 | $8 / $40 | [Fable 5.2 overview](https://platform.claude.com/docs/en/models/fable-5-2/overview) |
+| Claude Sonnet 5.6 | $2 / $10 | [Sonnet 5.6 specifications](https://platform.claude.com/docs/en/models/sonnet-5-6/overview) |
 | Haiku 5.5 | $0.10 / $0.50 up to 100K prompt tokens; $0.50 / $2.50 above 100K | [Haiku specifications](https://platform.claude.com/docs/en/models/haiku-5-5/overview) |
 | Gemini Helium | $1.50 / $7.50 | [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) |
 | Gemini 4 Neon | $3 / $15 | [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) |
@@ -283,8 +286,8 @@ requires 30-day retention unless the organization qualifies for zero data
 retention. Check eligibility before switching. Ineligible Claude API requests
 return HTTP 400.
 
-Opus 5.6, Fable 5.2 and Haiku 5.5 need adaptive thinking and an explicit output
-limit. The Claude and Vertex patch generator requests summarized thinking and
+Opus 5.6, Sonnet 5.6, Fable 5.2 and Haiku 5.5 need adaptive thinking and an
+explicit output limit. The Claude and Vertex patch generator requests summarized thinking and
 the binding-controls beta so the API drops thinking invalidated by dynamic
 prompts or compaction instead of rejecting the turn.
 Vertex accepts the same comma-separated `anthropic-beta` header; preserve other

@@ -3,7 +3,7 @@ role: subagent
 model: codex:gpt-6.2-sol
 model_fallbacks:
 - openai:gpt-6.2-sol
-- claude:claude-sonnet-5-5
+- claude:claude-sonnet-5-6
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reliability

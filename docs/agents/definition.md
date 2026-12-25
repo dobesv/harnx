@@ -69,7 +69,7 @@ The current OS is {{__os__}} and the shell is {{__shell__}}.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `model` | `string` | global default | LLM model ID (e.g. `openai:gpt-6.2-sol`, `claude:claude-sonnet-5-5`). If omitted, uses the globally configured model. |
+| `model` | `string` | global default | LLM model ID (e.g. `openai:gpt-6.2-sol`, `claude:claude-sonnet-5-6`). If omitted, uses the globally configured model. |
 | `role` | `string` | `assistant` | Agent purpose: `assistant` (interactive agent shown in menus), `subagent` (internal agent invoked via delegation), or `compaction` (session compaction agent). |
 | `temperature` | `float` | global default | Controls randomness (0 = deterministic, 1 = creative). Inherited from global config when `model` is omitted. |
 | `top_p` | `float` | global default | Nucleus sampling parameter. Alternative to temperature. Inherited from global config when `model` is omitted. |

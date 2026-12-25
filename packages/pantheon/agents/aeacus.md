@@ -4,7 +4,7 @@ model: codex:gpt-6.2-sol
 model_fallbacks:
 - openai:gpt-6.2-sol
 - gemini:gemini-helium
-- claude:claude-sonnet-5-5
+- claude:claude-sonnet-5-6
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-reviewer
 max_compactions_without_input: 20

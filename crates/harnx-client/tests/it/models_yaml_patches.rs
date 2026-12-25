@@ -286,6 +286,25 @@ fn prefix_bound_claude_models_use_adaptive_thinking_and_an_output_limit() {
             Some("max"),
             128000,
         ),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6", None, 128000),
+        (
+            "claude-sonnet-5-6:thinking",
+            "claude-sonnet-5-6",
+            None,
+            24000,
+        ),
+        (
+            "claude-sonnet-5-6:xhigh",
+            "claude-sonnet-5-6",
+            Some("xhigh"),
+            128000,
+        ),
+        (
+            "claude-sonnet-5-6:max",
+            "claude-sonnet-5-6",
+            Some("max"),
+            128000,
+        ),
     ] {
         let model = Model::from_config("claude", &claude.models)
             .into_iter()
@@ -819,6 +838,7 @@ fn bedrock_adaptive_thinking_preserves_output_limits() {
     let models = Model::from_config("bedrock", &bedrock.models);
     for name in [
         "us.anthropic.claude-opus-5-6",
+        "us.anthropic.claude-sonnet-5-6",
         "us.anthropic.claude-sonnet-5-5",
         "us.anthropic.claude-haiku-5-5",
     ] {
