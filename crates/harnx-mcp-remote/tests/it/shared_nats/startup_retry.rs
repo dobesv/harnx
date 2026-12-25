@@ -35,10 +35,10 @@ fn free_port() -> Result<u16> {
 /// no other process (or ephemeral outbound socket) can take the port while
 /// the binary waits on it. Linux refuses the connects, as with no broker
 /// running. macOS drops them, so there each one lasts until the client's own
-/// 2-second connect timeout; the 15-second recovery window the test waits
-/// for ends the same either way. A port
-/// freed right away could be taken by another test's broker during the
-/// 15-second NATS recovery window, and the binary would register there.
+/// 2-second connect timeout, so a connect can time out before the 15-second
+/// recovery window expires. Keeping the port bound prevents another test's
+/// broker from taking it during that window and accepting this binary's
+/// connection.
 fn hold_refusing_port() -> Result<(tokio::net::TcpSocket, u16)> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
@@ -295,16 +295,16 @@ async fn nats_absent_at_startup_is_retried_until_it_registers() -> Result<()> {
         .wait_for_stderr(NATS_RETRY, 1, NATS_RETRY_WAIT)
         .await?;
     assert!(remote.is_running()?, "{}", remote.stderr.text());
-    // The whole line is fixed text: nothing from the error chain, which
-    // names the URL, reaches it. A refused connect ends as an IO error, or
-    // as the connect's recovery deadline when that cuts the last try short.
+    // Match the whole fixed line: nothing from the error chain, which names
+    // the URL, reaches it. A failed connect can end as an IO error, a
+    // timeout, or the recovery deadline cutting the last try short.
     let text = remote.stderr.text();
     let warning = text
         .lines()
         .find(|line| line.contains(NATS_RETRY))
         .context("NATS warning line")?;
     assert!(
-        ["IO error", "recovery deadline exceeded"]
+        ["IO error", "timed out", "recovery deadline exceeded"]
             .iter()
             .any(|kind| {
                 warning.ends_with(&format!(
