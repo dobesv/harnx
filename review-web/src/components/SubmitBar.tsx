@@ -2,6 +2,7 @@
 
 import type {
   BrowserActor,
+  Comparison,
   ReviewDoc,
   ReviewTarget,
 } from '../types.ts';
@@ -12,6 +13,8 @@ import {
   normalizeSelection,
 } from '../lib/reviewState.ts';
 import type { FormErrorState } from './CommentThread.tsx';
+import { PrAction } from './PrAction.tsx';
+import { resolvePrAction } from '../lib/prAction.ts';
 
 export interface SubmitConflictState {
   generation: string;
@@ -29,6 +32,7 @@ interface SubmitBarProps {
   review: ReviewDoc | null;
   reviewRevision: number | null;
   target: ReviewTarget | null;
+  comparison?: Comparison | null;
   actor: BrowserActor | null;
   selectedIds: Set<string>;
   onSelectAllMine: () => void;
@@ -45,6 +49,7 @@ export function SubmitBar({
   review,
   reviewRevision,
   target,
+  comparison = null,
   actor,
   selectedIds,
   onSelectAllMine,
@@ -81,6 +86,18 @@ export function SubmitBar({
         : 'Submit approval (0 comments)';
 
   const isLocalOnlyTarget = target?.kind === 'worktree' || target?.kind === 'local_commit';
+  const effectiveTargetKind = target?.kind ?? comparison?.target.kind;
+  const canShowPrAction =
+    comparison !== null &&
+    effectiveTargetKind !== 'plan' &&
+    effectiveTargetKind !== 'worktree' &&
+    readiness.isReadyOnServer &&
+    readiness.serverSelected.length === 0;
+  const resolvedPrAction = canShowPrAction ? resolvePrAction(comparison) : null;
+  const hasSubmitPrAction =
+    resolvedPrAction !== null && resolvedPrAction.kind !== 'unavailable';
+  const submitButtonIsAlreadyReady =
+    readiness.isReadyOnServer && readiness.matchesLocalSelection;
   const sectionTitle =
     target?.kind === 'plan'
       ? 'Plan Review Readiness'
@@ -138,16 +155,24 @@ export function SubmitBar({
           {!activeSubmitConflict && (
             <button
               type="button"
-              className="rv-btn rv-btn-primary"
+              className={
+                hasSubmitPrAction && submitButtonIsAlreadyReady
+                  ? 'rv-btn rv-btn-secondary'
+                  : 'rv-btn rv-btn-primary'
+              }
               disabled={submitBusy || reviewRevision === null || rateLimitActive}
               onClick={() => void onSubmit()}
             >
               {submitBusy
                 ? 'Submitting...'
-                : readiness.isReadyOnServer && readiness.matchesLocalSelection
+                : submitButtonIsAlreadyReady
                   ? `Already ready (${selected.length})`
                   : buttonLabel}
             </button>
+          )}
+
+          {comparison && hasSubmitPrAction && (
+            <PrAction comparison={comparison} placement="submit" />
           )}
         </div>
       </div>

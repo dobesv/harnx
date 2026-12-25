@@ -2184,6 +2184,14 @@ describe('Review App UX & contract invariants', () => {
       review: currentReview,
     };
     const submitPayloads: { id: string; content_version: number }[][] = [];
+    let releaseSecondSubmit!: () => void;
+    const secondSubmitGate = new Promise<void>((resolve) => {
+      releaseSecondSubmit = resolve;
+    });
+    let secondSubmitStarted!: () => void;
+    const secondSubmitInFlight = new Promise<void>((resolve) => {
+      secondSubmitStarted = resolve;
+    });
 
     vi.stubGlobal(
       'fetch',
@@ -2242,6 +2250,10 @@ describe('Review App UX & contract invariants', () => {
             selected: { id: string; content_version: number }[];
           };
           submitPayloads.push(body.selected);
+          if (submitPayloads.length === 2) {
+            secondSubmitStarted();
+            await secondSubmitGate;
+          }
           currentReview = {
             revision: currentReview.revision + 1,
             review: {
@@ -2296,6 +2308,11 @@ describe('Review App UX & contract invariants', () => {
     expect(readmeBtn).toHaveAttribute('aria-current', 'location');
 
     // Explicit Submit selection: uncheck c1, submit only c2, then Clear (empty approval), then Select all mine (2)
+    const submitBar = screen.getByRole('region', { name: 'Review submission and readiness' });
+    expect(
+      within(submitBar).queryByRole('link', { name: 'Open pull request' }),
+    ).not.toBeInTheDocument();
+
     const c1Card = screen.getByText('First own comment').closest('article')!;
     const c2Card = screen.getByText('Second own comment').closest('article')!;
     await user.click(within(c1Card).getByLabelText(/Include in Submit/i));
@@ -2307,13 +2324,34 @@ describe('Review App UX & contract invariants', () => {
     expect(submitPayloads[0]).toEqual([{ id: c2.id, content_version: 1 }]);
     expect(within(c2Card).getByText('Ready for agent')).toBeInTheDocument();
     expect(within(c1Card).getByText('Saved (not submitted)')).toBeInTheDocument();
+    expect(
+      within(submitBar).queryByRole('link', { name: 'Open pull request' }),
+    ).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Clear \(empty approval\)/i }));
+    expect(
+      within(submitBar).queryByRole('link', { name: 'Open pull request' }),
+    ).not.toBeInTheDocument();
+
     await user.click(screen.getByRole('button', { name: /Submit approval \(0 comments\)/i }));
+    await secondSubmitInFlight;
+    expect(
+      within(submitBar).queryByRole('link', { name: 'Open pull request' }),
+    ).not.toBeInTheDocument();
+
+    releaseSecondSubmit();
     await waitFor(() => {
       expect(screen.getByText('Ready (approved, 0 comments)')).toBeInTheDocument();
     });
     expect(submitPayloads[1]).toEqual([]);
+    const submitPrLink = within(submitBar).getByRole('link', { name: 'Open pull request' });
+    expect(submitPrLink).toHaveAttribute('href', comp.pr.open_url);
+    expect(submitPrLink).toHaveAttribute('target', '_blank');
+    expect(submitPrLink).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(within(submitBar).getByRole('button', { name: 'Already ready (0)' })).toHaveClass(
+      'rv-btn',
+      'rv-btn-secondary',
+    );
 
     await user.click(screen.getByRole('button', { name: /Select all mine \(2\)/i }));
     await user.click(screen.getByRole('button', { name: /Submit feedback \(2\)/i }));
@@ -2324,6 +2362,13 @@ describe('Review App UX & contract invariants', () => {
       { id: c1.id, content_version: 1 },
       { id: c2.id, content_version: 1 },
     ]);
+    expect(
+      within(submitBar).queryByRole('link', { name: 'Open pull request' }),
+    ).not.toBeInTheDocument();
+    expect(within(submitBar).getByRole('button', { name: 'Already ready (2)' })).toHaveClass(
+      'rv-btn',
+      'rv-btn-primary',
+    );
   });
 
   it('ignores stale same-generation GET rollbacks and recovers when generation changes with old-gen 410 viewed', async () => {

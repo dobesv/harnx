@@ -80,7 +80,10 @@ async fn commit_id_review_infers_its_only_branch() {
 #[tokio::test]
 async fn commit_id_review_infers_nothing_from_shared_default_base_or_moved_tips() {
     let fixture = Fixture::new().await;
-    let service = fixture.service("cache-a").await;
+    let mut config = fixture.config("cache-a");
+    // The default 30s interval could expire mid-test and trigger a refetch.
+    config.limits.fetch_interval = std::time::Duration::from_secs(300);
+    let service = Service::new(config, fixture.github()).await.unwrap();
     let original = service.compare(request(&fixture), 42).await.unwrap();
     let uninferred = |comparison: Comparison| {
         assert_eq!(comparison.snapshot, original.snapshot);

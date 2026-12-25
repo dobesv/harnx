@@ -3758,6 +3758,7 @@ export function App() {
                 review={visibleReviewVersion.review}
                 reviewRevision={visibleReviewVersion.revision}
                 target={visibleTarget}
+                comparison={visibleComparison}
                 actor={session.actor}
                 selectedIds={selectedSubmitIds}
                 onSelectAllMine={() => {
