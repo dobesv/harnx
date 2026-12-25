@@ -68,6 +68,7 @@ jobs:
               - '!.github/workflows/release.yaml'
               - '!.github/workflows/release-prepare.yaml'
               - '!.github/workflows/publish-packages.yaml'
+              - '!.github/workflows/ci-rerun.yaml'
 
   # Each OS builds once and runs its test archive in ci-rust.yaml. Linux
   # exercises all affected tests; macOS and Windows focus on OS-sensitive
