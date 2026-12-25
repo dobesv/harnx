@@ -5,7 +5,7 @@ use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -57,14 +57,11 @@ async fn lose_a_session(proxy: &RemoteProxyServer) {
     assert!(session.peer().is_transport_closed());
 }
 
-/// An address that refuses connections while the socket is held. Closing a
-/// listener instead would let a test running in parallel take the port.
-fn refusing_address() -> (TcpSocket, std::net::SocketAddr) {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    let address = socket.local_addr().unwrap();
-    (socket, address)
-}
+/// An address nothing can listen on, since binding port 0 picks another
+/// port. Connecting fails at once: Linux refuses it, macOS and Windows
+/// reject the address. A bound socket that doesn't listen is no substitute:
+/// macOS leaves connects to it hanging.
+const UNREACHABLE: &str = "127.0.0.1:0";
 
 type Connected = Result<Arc<UpstreamSession>, ErrorData>;
 
@@ -184,13 +181,12 @@ async fn first_connection_waits_as_long_as_it_takes() {
     assert!(failure(first).await.contains("shut down"));
 }
 
-/// A refused connection names the reason, but not the URL's credentials.
+/// A failed connection names the reason, but not the URL's credentials.
 #[tokio::test]
 async fn refused_connection_keeps_url_secrets_out() {
     capture_warnings();
-    let (_held, address) = refusing_address();
     let proxy = proxy_for_url(&format!(
-        "http://user-1101:password-2202@{address}/mcp?api_key=query-3303"
+        "http://user-1101:password-2202@{UNREACHABLE}/mcp?api_key=query-3303"
     ));
     let error = failure(request(&proxy)).await;
     assert!(error.contains("tcp connect error"), "{error}");
@@ -227,8 +223,7 @@ async fn failed_connects_are_counted_as_failed_calls() {
     // The test runtime runs every task on this thread.
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let (_held, address) = refusing_address();
-    let proxy = proxy_for_url(&format!("http://{address}/mcp"));
+    let proxy = proxy_for_url(&format!("http://{UNREACHABLE}/mcp"));
     let (client_io, server_io) = tokio::io::duplex(4096);
     let server = rmcp::service::serve_directly(proxy, server_io, None);
     let client = rmcp::service::serve_directly((), client_io, None);

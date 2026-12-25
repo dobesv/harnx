@@ -9,7 +9,6 @@ use anyhow::{Context, Result};
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceError};
 use serde_json::{json, Value};
-use url::Url;
 
 use crate::common::{
     spawn_proxy_client_env, stderr_wait_eof, text_content, tool_args, CapturedStderr,
@@ -170,15 +169,29 @@ async fn bearer_stays_secret_across_loss_and_reconnect() -> Result<()> {
     Ok(())
 }
 
+/// A loopback listener, and a connection already accepted from it. Once the
+/// listener closes, the connection keeps the port in use, so no parallel
+/// test is given it, and new connects are refused. A bound socket that
+/// doesn't listen would hold the port too, but macOS leaves connects to it
+/// hanging.
+fn listener_with_held_port() -> Result<(tokio::net::TcpListener, [std::net::TcpStream; 2])> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let connecting = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (accepted, _) = listener.accept()?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    Ok((listener, [connecting, accepted]))
+}
+
 /// The credentials in `--url` stay out of errors and logs when a reconnect
 /// fails, while the reason stays in: the upstream refuses the handshake and
 /// echoes them, answers with a status, or isn't there.
 #[tokio::test(flavor = "multi_thread")]
 async fn url_secrets_stay_out_of_failed_reconnects() -> Result<()> {
-    let upstream = MockUpstream::spawn().await?;
+    let (listener, _held_port) = listener_with_held_port()?;
+    let upstream = MockUpstream::spawn_on(listener)?;
     let state = &upstream.state;
     let address = upstream.url.strip_prefix("http://").context("http URL")?;
-    let socket_address = Url::parse(&upstream.url)?.socket_addrs(|| None)?[0];
     let url = format!("http://url-user-1101:url-pass-2202@{address}?api_key=url-key-3303");
     // `url-user-1101:url-pass-2202`, as reqwest sends it.
     let basic = "dXJsLXVzZXItMTEwMTp1cmwtcGFzcy0yMjAy";
@@ -197,11 +210,6 @@ async fn url_secrets_stay_out_of_failed_reconnects() -> Result<()> {
     let status = proxy.echo_error("status").await;
     assert!(status.contains("401"), "{status}");
     upstream.shutdown().await;
-    // Bound but not listening, so connects are refused and no parallel test
-    // can take the port.
-    let held = tokio::net::TcpSocket::new_v4()?;
-    held.set_reuseaddr(true)?;
-    held.bind(socket_address)?;
     let unreachable = proxy.echo_error("unreachable").await;
     assert!(unreachable.contains("tcp connect error"), "{unreachable}");
 

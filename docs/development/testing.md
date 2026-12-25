@@ -276,10 +276,25 @@ this: it passes `--port 0` and returns the URL the server logged.
 When a test must point a child at a port where nothing listens yet and bring a
 server up on it later (such as `harnx_test_bins::spawn_nats_server_on_port`),
 hold a bound, non-listening socket (`tokio::net::TcpSocket::bind` without
-`listen`) and drop it only just before spawning the server. Connects are
-refused as with no server running, and no other process or ephemeral outbound
-socket can take the port during the wait (`hold_refusing_port` in
-`crates/harnx-mcp-remote/tests/it/shared_nats/startup_retry.rs`).
+`listen`) and drop it only just before spawning the server. No other process or
+ephemeral outbound socket can take the port during the wait (`hold_refusing_port`
+in `crates/harnx-mcp-remote/tests/it/shared_nats/startup_retry.rs`). Only do this
+when the client under test has its own short connect timeout: Linux refuses
+connects to such a socket at once, as with no server running, but macOS drops
+them, so they hang (about 8 seconds in CI) before they fail.
+
+When a test needs connects to fail promptly on every platform:
+
+- If any address will do, connect to `127.0.0.1:0`. Nothing can listen on port 0:
+  Linux refuses the connect, and macOS and Windows reject the address
+  (`UNREACHABLE` in `crates/harnx-mcp-remote/src/server/reconnect_tests.rs`).
+- If it must be the address a server just used, accept one connection on the
+  listener before the server takes it over, and keep both ends open. After the
+  server closes the listener, new connects are refused, and the open connection
+  keeps the port from being handed to anyone who binds port 0
+  (`listener_with_held_port` in `crates/harnx-mcp-remote/tests/it/stdio_reconnect.rs`,
+  Unix only). Windows is untested, and may be slower: there, connects to a bound,
+  non-listening socket took about 2 seconds to fail in CI.
 
 ### NATS/GC tests: CI coverage and isolation
 
