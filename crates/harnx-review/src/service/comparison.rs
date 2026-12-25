@@ -5,10 +5,13 @@ use crate::model::Source;
 use super::memo::CommittedKey;
 use crate::{
     auth::RepoAccess,
-    cache::CacheHandle,
+    cache::{CacheHandle, TRACKING},
     diff,
     error::{Error, Result},
-    model::{is_oid, BranchContext, CompareRequest, Comparison, Snapshot, WorktreePin},
+    model::{
+        is_oid, validate_branch_label, BranchContext, CompareRequest, Comparison, Snapshot,
+        WorktreePin,
+    },
     Service,
 };
 
@@ -137,24 +140,72 @@ impl Service {
         let base = request
             .base_label
             .or_else(|| (!is_oid(&base_label)).then_some(base_label));
-        let head = request.head_label.or_else(|| {
-            (!is_oid(&request.head) && request.head != "WORKTREE").then_some(request.head)
-        });
-        let remote_head_matches_pin =
-            if let Some(head) = head.as_ref().filter(|_| snapshot.worktree.is_none()) {
-                self.git
-                    .resolve(&handle.path, &format!("refs/remotes/origin/{head}"))
-                    .await?
-                    .as_deref()
-                    == Some(&snapshot.head_sha)
+        let inferred =
+            if request.head_label.is_none() && is_oid(&request.head) && snapshot.worktree.is_none()
+            {
+                // A review linked by commit id carries no head label. When exactly one tracking
+                // branch sits on the pinned commit, treat the review as that branch's so the page
+                // can offer its pull request. Symbolic refs, the base label and the default
+                // branch don't count, and a name that isn't a valid label skips inference. The
+                // listing already proved the tip equals the pin.
+                self.inferred_head(snapshot, base.as_deref(), handle).await
             } else {
-                false
+                None
             };
+        let (head, remote_head_matches_pin) = match inferred {
+            Some(head) => (Some(head), true),
+            None => {
+                let head = request.head_label.or_else(|| {
+                    (!is_oid(&request.head) && request.head != "WORKTREE").then_some(request.head)
+                });
+                let matches = match head.as_ref().filter(|_| snapshot.worktree.is_none()) {
+                    Some(head) => {
+                        self.git
+                            .resolve(&handle.path, &format!("{TRACKING}{head}"))
+                            .await?
+                            .as_deref()
+                            == Some(&snapshot.head_sha)
+                    }
+                    None => false,
+                };
+                (head, matches)
+            }
+        };
         Ok(BranchContext {
             base,
             head,
             remote_head_matches_pin,
         })
+    }
+
+    /// The one tracking branch whose tip is the pinned head, other than the base and default
+    /// branches. Like the `remote_head_matches_pin` resolve, this reads whatever refs the cache
+    /// holds now, without the publish seqlock; a listing failure only skips inference.
+    async fn inferred_head(
+        &self,
+        snapshot: &Snapshot,
+        base: Option<&str>,
+        handle: &CacheHandle,
+    ) -> Option<String> {
+        let points_at = format!("--points-at={}", snapshot.head_sha);
+        let listing = self
+            .git
+            .run(
+                Some(&handle.path),
+                &[
+                    "for-each-ref",
+                    &points_at,
+                    "--format=%(refname)%09%(symref)",
+                    TRACKING,
+                ],
+                None,
+                None,
+            )
+            .await
+            .and_then(|output| output.checked())
+            .and_then(|output| output.text().map(str::to_owned));
+        let excluded = [base, Some(snapshot.repo.default_branch.as_str())];
+        unique_branch(listing, &excluded)
     }
 
     pub fn snapshot_url(&self, snapshot: &Snapshot, branches: &BranchContext) -> Result<String> {
@@ -189,5 +240,82 @@ impl Service {
             }
         }
         Ok(url.into())
+    }
+}
+
+/// Returns the branch name when a `for-each-ref` listing of `<refname>\t<symref>` lines holds
+/// exactly one non-symbolic tracking ref outside `excluded`, and that name is a valid branch
+/// label. Invalid names still count, so they make the listing ambiguous rather than letting
+/// another branch win. A failed listing is logged and yields `None`.
+fn unique_branch(listing: Result<String>, excluded: &[Option<&str>]) -> Option<String> {
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(error) => {
+            eprintln!(
+                "harnx-review: head branch inference skipped: {}",
+                error.message
+            );
+            return None;
+        }
+    };
+    let mut branches = listing.lines().filter_map(|line| {
+        let (reference, symbolic) = line.split_once('\t')?;
+        let branch = reference.strip_prefix(TRACKING)?;
+        (symbolic.is_empty() && !excluded.contains(&Some(branch))).then_some(branch)
+    });
+    let branch = branches.next()?;
+    if branches.next().is_some() || validate_branch_label(branch).is_err() {
+        return None;
+    }
+    Some(branch.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_branch;
+    use crate::error::Error;
+
+    fn pick(listing: &str, excluded: &[Option<&str>]) -> Option<String> {
+        unique_branch(Ok(listing.to_owned()), excluded)
+    }
+
+    #[test]
+    fn picks_only_a_single_non_symbolic_unexcluded_branch() {
+        let topic = "refs/remotes/origin/topic/a\t\n";
+        assert_eq!(pick(topic, &[None]).as_deref(), Some("topic/a"));
+        let with_head = format!("refs/remotes/origin/HEAD\trefs/remotes/origin/topic/a\n{topic}");
+        assert_eq!(
+            pick(&with_head, &[Some("main")]).as_deref(),
+            Some("topic/a")
+        );
+        let two = format!("{topic}refs/remotes/origin/topic/b\t\n");
+        assert_eq!(pick(&two, &[None]), None);
+        let defaults = format!("{topic}refs/remotes/origin/main\t\nrefs/remotes/origin/dev\t\n");
+        assert_eq!(
+            pick(&defaults, &[Some("dev"), Some("main")]).as_deref(),
+            Some("topic/a")
+        );
+        assert_eq!(
+            pick("refs/remotes/origin/main\t\n", &[None, Some("main")]),
+            None
+        );
+        assert_eq!(pick("", &[None]), None);
+    }
+
+    #[test]
+    fn a_name_the_compare_api_rejects_as_a_label_is_never_inferred() {
+        let oid = "a".repeat(40);
+        assert_eq!(pick("refs/remotes/origin/WORKTREE\t\n", &[None]), None);
+        assert_eq!(
+            pick(&format!("refs/remotes/origin/{oid}\t\n"), &[None]),
+            None
+        );
+        let mixed = "refs/remotes/origin/WORKTREE\t\nrefs/remotes/origin/topic/a\t\n";
+        assert_eq!(pick(mixed, &[None]), None);
+    }
+
+    #[test]
+    fn a_failed_listing_skips_inference() {
+        assert_eq!(unique_branch(Err(Error::internal()), &[None]), None);
     }
 }

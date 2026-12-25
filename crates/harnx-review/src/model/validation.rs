@@ -64,13 +64,19 @@ impl CompareRequest {
             return Err(Error::invalid("WORKTREE requires configured-local source"));
         }
         for label in [&self.base_label, &self.head_label].into_iter().flatten() {
-            validate_ref(label)?;
-            if is_oid(label) || label == "WORKTREE" {
-                return Err(Error::invalid("branch label must be a branch, not a pin"));
-            }
+            validate_branch_label(label)?;
         }
         Ok(())
     }
+}
+
+/// Checks a `base_label`/`head_label`: a valid ref name that can't be mistaken for a pin.
+pub fn validate_branch_label(label: &str) -> Result<()> {
+    validate_ref(label)?;
+    if is_oid(label) || label == "WORKTREE" {
+        return Err(Error::invalid("branch label must be a branch, not a pin"));
+    }
+    Ok(())
 }
 
 impl Snapshot {

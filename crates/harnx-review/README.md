@@ -259,7 +259,11 @@ GET/POST compare returns `model::Comparison`:
   Local ephemeral links also carry the full snapshot query parameter and reopen through
   `POST api/snapshot`, not by resolving moving refs.
 - `branches` and `pr`: original labels, cached remote-head match, matching PR view link or
-  prefilled open-PR link. SHA-only comparisons never invent branch creation actions.
+  prefilled open-PR link. A committed comparison opened by commit id without `head_label`
+  takes its head label from the cache when exactly one `origin` tracking branch other than
+  the base label and the default branch points at the pinned head, and that name is a valid
+  label (not `WORKTREE` or a 40-hex id). Otherwise it gets no head label, and PR actions need
+  both labels, so a SHA-only comparison never invents a branch creation action.
 
 File requests include `{snapshot,file}` using an unchanged returned file entry. Server
 reconstructs the comparison and rejects altered paths, ids or modes. Stats/status/placeholder
