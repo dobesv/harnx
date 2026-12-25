@@ -9,6 +9,18 @@ pub(crate) fn validate_public_base(base: &Url) -> anyhow::Result<()> {
     validate_base(base, "public base")
 }
 
+/// `base`, which must be a valid public base, with the trailing slash that URLs are appended to.
+pub(crate) fn public_base(mut base: Url) -> anyhow::Result<Url> {
+    validate_public_base(&base)?;
+    add_trailing_slash(&mut base);
+    Ok(base)
+}
+
+fn add_trailing_slash(base: &mut Url) {
+    let path = format!("{}/", base.path().trim_end_matches('/'));
+    base.set_path(&path);
+}
+
 /// Checks `--attachment-base` like the public base, adds the trailing slash, and refuses a host
 /// the public base also uses: the port doesn't make a separate site for cookies.
 pub(crate) fn attachment_base(mut base: Url, public_base: &Url) -> anyhow::Result<Url> {
@@ -16,8 +28,7 @@ pub(crate) fn attachment_base(mut base: Url, public_base: &Url) -> anyhow::Resul
     if base.host() == public_base.host() {
         bail!("attachment base must use a host other than the public base's, so attachments never run on the review UI's site");
     }
-    let path = format!("{}/", base.path().trim_end_matches('/'));
-    base.set_path(&path);
+    add_trailing_slash(&mut base);
     Ok(base)
 }
 

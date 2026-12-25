@@ -3,10 +3,15 @@
 use crate::nats_auth::fixture::AuthFixture;
 use axum::http::StatusCode;
 use harnx_review::auth::config::OAuthProvider;
-use std::{path::Path, process::Stdio, time::Duration};
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader, Lines},
-    process::{Child, ChildStderr, Command},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStderr, ChildStdout, Command},
 };
 
 pub(crate) fn command(root: &Path) -> Command {
@@ -313,6 +318,516 @@ async fn unusable_store_dir_fails_startup_naming_the_flag() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--store-dir"), "{stderr}");
     assert!(stderr.contains(&file.display().to_string()), "{stderr}");
+}
+
+/// Runs `wait` on `store` for a review it doesn't hold, with a 1 second timeout.
+async fn wait_on(root: &Path, store: &Path) -> std::process::Output {
+    command(root)
+        .args(["wait", "--url-base", "http://127.0.0.1:1/"])
+        .args(["--repo-id", "1", "--head-sha", &"a".repeat(40)])
+        .args(["--timeout-seconds", "1", "--store-dir"])
+        .arg(store)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn wait_on_a_missing_store_directory_fails_and_creates_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing");
+    let output = wait_on(root.path(), &missing).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--store-dir"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!missing.exists());
+}
+
+#[tokio::test]
+async fn wait_on_an_empty_store_times_out() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let output = wait_on(root.path(), &store).await;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Run the same command again"), "{stdout}");
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wait_refuses_an_argument_that_is_not_utf_8() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let root = tempfile::tempdir().unwrap();
+    let output = command(root.path())
+        .args(["wait", "--store-dir", "/s", "--plan-url", "p", "--url-base"])
+        .arg(OsStr::from_bytes(b"\xff"))
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plan_dir_that_is_not_utf_8_does_not_crash_startup() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let root = tempfile::tempdir().unwrap();
+    let mut command = mcp_command(root.path());
+    command
+        .arg("--plan-dir")
+        .arg(OsStr::from_bytes(b"missing-\xff"))
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(Duration::from_secs(60), command.output());
+    let output = output.await.expect("the process exits").unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--plan-dir missing-"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// `--mcp-stdio` on a store directory under `root`, with piped stdout.
+fn mcp_command(root: &Path) -> Command {
+    let mut command = command(root);
+    command
+        .args(["--mcp-stdio", "--store", "files", "--store-dir"])
+        .arg(root.join("store"))
+        .env("HARNX_REVIEW_CACHE_ROOT", root.join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    command
+}
+
+/// A `--mcp-stdio` process, and what it has written to stdout.
+struct McpProcess {
+    child: Child,
+    stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    stdout: Lines<BufReader<ChildStdout>>,
+    written: Vec<String>,
+}
+
+impl McpProcess {
+    /// Starts the process and sends the `initialize` handshake.
+    async fn start(root: &Path) -> Self {
+        let mut process = Self::spawn(root);
+        process.initialize().await;
+        process
+    }
+
+    fn spawn(root: &Path) -> Self {
+        Self::new(mcp_command(root).spawn().unwrap())
+    }
+
+    /// `child` has a pipe for stdin.
+    fn new(mut child: Child) -> Self {
+        let stdin = child.stdin.take().unwrap();
+        Self::with_stdin(child, Box::new(stdin))
+    }
+
+    /// `child` reads what is written to `stdin`.
+    fn with_stdin(mut child: Child, stdin: Box<dyn AsyncWrite + Send + Unpin>) -> Self {
+        Self {
+            stdin,
+            stdout: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            written: Vec::new(),
+        }
+    }
+
+    async fn initialize(&mut self) {
+        let params = json!({
+            "protocolVersion": "2026-07-28",
+            "capabilities": {},
+            "clientInfo": {"name": "claude-code", "version": "1.0.0"},
+        });
+        self.request(1, "initialize", params).await;
+        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        self.send(initialized).await;
+    }
+
+    /// Asks for far more than the pipe and the process's own buffers hold, and reads one reply:
+    /// the process is then writing the others, which nobody reads.
+    async fn leave_replies_unread(&mut self) {
+        for id in 100..300 {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"});
+            self.send(request).await;
+        }
+        self.stdout.next_line().await.unwrap().unwrap();
+    }
+
+    /// Sends SIGTERM and returns the exit code.
+    #[cfg(target_os = "linux")]
+    async fn terminate(&mut self) -> Option<i32> {
+        let pid = self.child.id().unwrap();
+        handles_sigterm(pid).await;
+        let kill = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        assert!(kill.await.unwrap().success());
+        exit_code(&mut self.child).await
+    }
+
+    async fn send(&mut self, message: Value) {
+        let line = format!("{message}\n");
+        self.stdin.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    /// The result of a request, which is the next line the process writes.
+    async fn request(&mut self, id: u32, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send(request).await;
+        let line = tokio::time::timeout(Duration::from_secs(60), self.stdout.next_line());
+        let line = line.await.expect("a response").unwrap();
+        let line = line.expect("stdout is open");
+        let mut response: Value = serde_json::from_str(&line).unwrap();
+        self.written.push(line);
+        assert_eq!(response["id"], id, "{response}");
+        response["result"].take()
+    }
+
+    /// Lists the tools as a client of protocol 2026-07-28 does: `initialize` can't agree on that
+    /// version, so each request names it.
+    async fn list_tools(&mut self) -> Value {
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1.0.0"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        self.request(2, "tools/list", json!({"_meta": meta})).await
+    }
+
+    /// Closes stdin and returns every line written to stdout, once the process has exited with
+    /// code 0.
+    async fn close(mut self) -> Vec<String> {
+        drop(self.stdin);
+        assert_eq!(exit_code(&mut self.child).await, Some(0));
+        while let Some(line) = self.stdout.next_line().await.unwrap() {
+            self.written.push(line);
+        }
+        self.written
+    }
+}
+
+async fn exit_code(child: &mut Child) -> Option<i32> {
+    let exit = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    exit.expect("the process exits").unwrap().code()
+}
+
+/// Claude Code drops a server whose `tools/list` result lacks them.
+#[tokio::test]
+async fn tools_list_carries_the_cache_fields_claude_code_requires() {
+    let root = tempfile::tempdir().unwrap();
+    let mut initialized = McpProcess::start(root.path()).await;
+    assert_listed(&initialized.list_tools().await);
+    // Clients of that protocol version may open the session with any request.
+    let mut uninitialized = McpProcess::spawn(root.path());
+    assert_listed(&uninitialized.list_tools().await);
+}
+
+fn assert_listed(listed: &Value) {
+    assert!(listed["ttlMs"].is_number(), "{listed}");
+    let scope = listed["cacheScope"].as_str();
+    assert!(matches!(scope, Some("public" | "private")), "{listed}");
+    assert!(!listed["tools"].as_array().unwrap().is_empty(), "{listed}");
+}
+
+#[tokio::test]
+async fn stdout_carries_only_json_rpc() {
+    let root = tempfile::tempdir().unwrap();
+    let mut process = McpProcess::start(root.path()).await;
+    process.list_tools().await;
+    assert_json_rpc(&process.close().await);
+}
+
+/// `written` is the replies to two requests.
+fn assert_json_rpc(written: &[String]) {
+    assert_eq!(written.len(), 2, "{written:?}");
+    for line in written {
+        let message: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(message["jsonrpc"], "2.0", "{line}");
+    }
+}
+
+#[tokio::test]
+async fn the_process_exits_when_stdin_closes() {
+    let root = tempfile::tempdir().unwrap();
+    McpProcess::start(root.path()).await.close().await;
+
+    // Also when the client never said anything.
+    let mut child = mcp_command(root.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let served = listening_line(&mut child, "harnx-review file store at ").await;
+    assert!(served.ends_with("over MCP on stdio"), "{served}");
+    drop(child.stdin.take());
+    assert_eq!(exit_code(&mut child).await, Some(0));
+}
+
+/// A page request that is never finished, on a connection that stays open until it is dropped.
+async fn unfinished_request(base: &str) -> tokio::net::TcpStream {
+    let addr = base.trim_start_matches("http://").trim_end_matches('/');
+    let mut request = tokio::net::TcpStream::connect(addr).await.unwrap();
+    request.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    // The server has to have begun reading it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    request
+}
+
+/// As when a client closes stdin while the server is busy. Both would take at least 10 seconds.
+#[tokio::test]
+async fn unfinished_work_does_not_keep_the_process() {
+    let root = tempfile::tempdir().unwrap();
+    // The sweep at startup waits for this lock.
+    let bucket = root.path().join("store/registrations");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let lock = std::fs::File::create(bucket.join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let mut command = mcp_command(root.path());
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    let base = listening_base(&mut child).await;
+    let mut process = McpProcess::new(child);
+    process.initialize().await;
+
+    let _request = unfinished_request(&base).await;
+
+    let closed = Instant::now();
+    drop(process.stdin);
+    assert_eq!(exit_code(&mut process.child).await, Some(0));
+    let took = closed.elapsed();
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+/// Unlike a client that closed the pipe, one that can't be written to has lost replies it wants.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_write_to_stdout_fails_the_process() {
+    for page_request_open in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let mut command = mcp_command(root.path());
+        command.stdout(full.unwrap()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stderr = stderr_lines(&mut child);
+        let base = next_line_after(&mut stderr, LOCAL_LISTENING).await;
+        let _request = if page_request_open {
+            Some(unfinished_request(&base).await)
+        } else {
+            None
+        };
+
+        let started = Instant::now();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+            .await
+            .unwrap();
+        let mut printed = String::new();
+        while let Some(line) = stderr.next_line().await.unwrap() {
+            printed.push_str(&line);
+        }
+        assert_eq!(exit_code(&mut child).await, Some(1), "{printed}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(6), "{took:?}");
+        let full = std::io::Error::from_raw_os_error(libc::ENOSPC).to_string();
+        assert!(printed.contains(&full), "{printed}");
+    }
+}
+
+/// Waits until the process has a SIGTERM handler, which it installs while it starts serving: an
+/// answered request doesn't show that. Linux lists the signals a process handles.
+#[cfg(target_os = "linux")]
+async fn handles_sigterm(pid: u32) {
+    const SIGTERM_BIT: u64 = 1 << (libc::SIGTERM - 1);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            let caught = status.lines().find_map(|line| line.strip_prefix("SigCgt:"));
+            let caught = u64::from_str_radix(caught.unwrap().trim(), 16).unwrap();
+            if caught & SIGTERM_BIT != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the process handles SIGTERM");
+}
+
+/// Some clients, such as those on Node, connect a socket and keep it open while they stop the
+/// server.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_stops_the_process_while_stdin_is_open() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let root = tempfile::tempdir().unwrap();
+    let (client, stdin) = UnixStream::pair().unwrap();
+    client.set_nonblocking(true).unwrap();
+    let client = tokio::net::UnixStream::from_std(client).unwrap();
+    let mut command = mcp_command(root.path());
+    let child = command.stdin(OwnedFd::from(stdin)).spawn().unwrap();
+    let mut process = McpProcess::with_stdin(child, Box::new(client));
+    process.initialize().await;
+    assert_eq!(process.terminate().await, Some(0));
+}
+
+#[tokio::test]
+async fn unread_replies_do_not_keep_the_process_after_stdin_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut process = McpProcess::start(root.path()).await;
+    process.leave_replies_unread().await;
+    drop(process.stdin);
+    assert_eq!(exit_code(&mut process.child).await, Some(0));
+}
+
+/// The process answers a malformed request before it takes another one, so with replies unread it
+/// takes none of those that follow.
+#[tokio::test]
+async fn requests_that_are_not_taken_do_not_hide_that_stdin_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut process = McpProcess::start(root.path()).await;
+    process.leave_replies_unread().await;
+    process
+        .send(json!({"jsonrpc": "2.0", "id": 300, "method": 5}))
+        .await;
+    // More than the 64 KiB that the process once held back, and little enough to be written here
+    // even if it reads no more than that.
+    let padding = "x".repeat(1000);
+    for id in 301..401 {
+        process
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": "ping", "params": {"padding": padding}}))
+            .await;
+    }
+    let closed = Instant::now();
+    drop(process.stdin);
+    assert_eq!(exit_code(&mut process.child).await, Some(0));
+    assert!(closed.elapsed() < Duration::from_secs(6));
+}
+
+/// A client whose requests can't be read hasn't closed the session.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_read_from_stdin_fails_the_process() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = mcp_command(root.path());
+    command
+        .stdin(std::fs::File::open(root.path()).unwrap())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut printed = String::new();
+    stderr.read_to_string(&mut printed).await.unwrap();
+    assert_eq!(exit_code(&mut child).await, Some(1), "{printed}");
+    assert!(printed.contains("from stdin"), "{printed}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unread_replies_do_not_keep_the_process_after_sigterm() {
+    let root = tempfile::tempdir().unwrap();
+    let mut process = McpProcess::start(root.path()).await;
+    process.leave_replies_unread().await;
+    assert_eq!(process.terminate().await, Some(0));
+}
+
+/// Stdin stays open: such a client can't get another reply, so there is nothing left to serve.
+#[tokio::test]
+async fn the_process_exits_when_only_stdout_is_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let McpProcess {
+        mut child,
+        mut stdin,
+        stdout,
+        ..
+    } = McpProcess::start(root.path()).await;
+    drop(stdout);
+    // The closed pipe is noticed when a reply is written to it.
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(exit_code(&mut child).await, Some(0));
+}
+
+/// Linking needs GitHub to accept the token, which a child process can't get from the fixture, so
+/// the call ends in the token error.
+#[tokio::test]
+async fn a_tool_call_writes_only_json_rpc_to_stdout() {
+    let root = tempfile::tempdir().unwrap();
+    let plan = root.path().join("plan.md");
+    std::fs::write(&plan, "# Ship it\n").unwrap();
+    let mut process = McpProcess::start(root.path()).await;
+    let params = json!({"name": "reviews_link_plan", "arguments": {"paths": [plan]}});
+    let called = process.request(2, "tools/call", params).await;
+    assert_eq!(called["isError"], true, "{called}");
+    let text = called["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("HARNX_REVIEW_GITHUB_TOKEN_FILE"), "{text}");
+    assert_json_rpc(&process.close().await);
+}
+
+#[tokio::test]
+async fn mcp_stdio_without_the_file_store_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = command(root.path())
+        .arg("--mcp-stdio")
+        .env("HARNX_NATS_URL", "nats://127.0.0.1:1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(exit_code(&mut child).await, Some(1));
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let pipes = (child.stdout.as_mut(), child.stderr.as_mut());
+    pipes.0.unwrap().read_to_string(&mut stdout).await.unwrap();
+    pipes.1.unwrap().read_to_string(&mut stderr).await.unwrap();
+    assert_eq!(stdout, "");
+    let message = "--mcp-stdio needs --store files (HARNX_REVIEW_STORE)";
+    assert!(stderr.contains(message), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_missing_plan_dir_fails_startup_and_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing");
+    let mut command = mcp_command(root.path());
+    command
+        .arg("--plan-dir")
+        .arg(&missing)
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(Duration::from_secs(60), command.output());
+    let output = output.await.expect("the process exits").unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let named = format!("--plan-dir {}", missing.display());
+    assert!(stderr.contains(&named), "{stderr}");
+    // Nothing was created before the check.
+    assert!(!root.path().join("store").exists());
+}
+
+#[tokio::test]
+async fn startup_names_the_directories_plans_may_come_from() {
+    let root = tempfile::tempdir().unwrap();
+    let plans = root.path().join("plans");
+    std::fs::create_dir(&plans).unwrap();
+    let mut command = mcp_command(root.path());
+    command
+        .current_dir(root.path())
+        .arg("--plan-dir")
+        .arg(&plans);
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    let named = listening_line(&mut child, "harnx-review plan files may come from ").await;
+    let canonical = |dir: &Path| dir.canonicalize().unwrap().display().to_string();
+    assert_eq!(
+        named,
+        format!("{}, {}", canonical(root.path()), canonical(&plans))
+    );
 }
 
 /// Runs the `reviews` tool server in a child process. Unix-only: stopping it cleanly takes

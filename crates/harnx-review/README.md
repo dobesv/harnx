@@ -20,7 +20,9 @@ private ingress boundary; never expose it around that boundary.
 Agents use the `reviews` toolset (`reviews_link`, `reviews_link_plan`, `reviews_reply`,
 `reviews_resolve`, `reviews_feedback`); a
 submitted review arrives in the linked harnx session as a new message. See
-[Agent tools](../../docs/deployment/review.md#agent-tools-reviews-toolset).
+[Agent tools](../../docs/deployment/review.md#agent-tools-reviews-toolset). Agents in other MCP
+clients can use the same tools without harnx or NATS; see
+[Use from an MCP client](#use-from-an-mcp-client-no-harnx).
 
 ## Run the foundation
 
@@ -190,16 +192,165 @@ harnx-review --store files
 - It needs no NATS server.
 - It is for a single user in local mode. It has no OAuth: startup refuses `--auth-config`,
   and also refuses `--session-cluster`.
-- It doesn't serve the `reviews` tools yet, so agents can't link reviews or read and answer
-  feedback in this mode.
+- It serves the review tools only with `--mcp-stdio`, to one MCP client. See
+  [Use from an MCP client](#use-from-an-mcp-client-no-harnx).
 - `--store-dir` (`HARNX_REVIEW_STORE_DIR`) chooses the directory. The default is
   `harnx-review/store` under the local user data directory (on Linux,
   `~/.local/share/harnx-review/store`). If the OS reports no such directory, you must
   pass `--store-dir`. The flag needs `--store files`.
 - Several local instances may share one directory and see the same reviews. Give them the
   same `--review-retention-seconds`, and keep the directory on a local filesystem.
-- A plan here is a list of local files, registered by the server. You can't open a file by
-  putting its path in a URL. No tool registers plans yet.
+- A plan here is a list of local files that `reviews_link_plan` registered. You can't open a file
+  by putting its path in a URL, and only files in the allowed directories are served: the working
+  directory, and with `--mcp-stdio` every `--plan-dir`. See
+  [Plans in local files](#plans-in-local-files).
+- Let the agent read the store directory (`wait` needs that) but not write it. An agent that can
+  write the store can change what reviews and links say.
+- The store holds plan review links and their access tokens. Anything that can read it can open
+  those reviews through a running server.
+
+### Use from an MCP client (no harnx)
+
+`--mcp-stdio` serves the review tools over MCP on stdin and stdout, so an agent in a client such
+as Claude Code or Codex can link reviews and answer feedback without harnx or NATS. It needs
+`--store files`. Configure the client to start this command, with
+`HARNX_REVIEW_GITHUB_TOKEN_FILE` set to the path of your token file:
+
+```sh
+harnx-review --mcp-stdio --store files
+```
+
+The command starts the local mode review service and page as well as the tools. Only MCP messages
+go to stdout; the page's address and all logs go to stderr. This repository has no example skill
+or client configuration yet; those arrive separately.
+
+The tools are `reviews_link`, `reviews_link_plan`, `reviews_feedback`, `reviews_reply` and
+`reviews_resolve`. A review goes like this:
+
+1. The agent pushes a branch and calls `reviews_link`, or calls `reviews_link_plan` for a
+   [plan in local files](#plans-in-local-files).
+2. It gives the user the returned `url` and runs the returned `wait_command` in the background.
+3. The user comments on the page and submits. The command prints the feedback and exits.
+4. The agent answers each comment with `reviews_reply` and `reviews_resolve`.
+5. To wait for the next submit, it runs the command that `wait` printed after the feedback.
+
+Both link tools return three fields for waiting: `cursor`, which marks what had been submitted
+when the link was made; `wait_command`, a POSIX shell command line; and `wait_args`, the same
+arguments as an array, starting with the program.
+
+#### Sessions and restarts
+
+The process exits when stdin closes, and on SIGTERM or Ctrl-C. A tool call or page request that is
+still running then has at most about 3 seconds to finish. The review page stops with it, so it's
+gone when the agent session ends. A new process listens on a new port, so old review URLs don't
+open. Call `reviews_link` or `reviews_link_plan` again for a fresh URL. Comments and session links
+stay in the store until they expire.
+
+`reviews_feedback`, `reviews_reply` and `reviews_resolve` only work on reviews the session has
+linked. The same client started in the same directory is the same session, so it keeps its links
+after a restart. The session is identified by the MCP client's name and the server's working
+directory. The first tool call fixes the name; a client that gives none is called `mcp`.
+
+#### The wait command
+
+`harnx-review wait` polls the store directory once a second. It returns when both of these hold:
+
+- the review's cursor differs from `--since`, or there is no `--since`;
+- at least one reviewer currently has a submitted selection.
+
+The cursor changes with every recorded submit and when the review is reopened as a new generation.
+Submitting again while the same selection is still submitted records nothing, so the wait goes on.
+Submitting the same comments after the earlier submit was withdrawn does record one. An approval with no comments counts as a submitted
+selection. A reviewer who adds a comment, or edits or deletes a submitted one, withdraws their
+submit. That alone doesn't end the wait, and neither does a reply or a resolve. With more than one
+reviewer, a submit that is withdrawn before the wait sees it can make the wait return the other
+reviewers' feedback again.
+
+Without `--since`, feedback that is already submitted is returned at once. The link tools leave
+`--since` out of `wait_command` when the review already has submitted feedback, so the session
+gets that feedback straight away.
+
+The wait is for the review, whichever session linked it. If `reviews_feedback`, `reviews_reply` or
+`reviews_resolve` then answers that the session isn't linked, because its link expired or another
+session reopened the review, call `reviews_link` or `reviews_link_plan` again.
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--store-dir` | Required | The server's store directory. |
+| `--url-base` | Required | Base of the review URLs in the printed feedback: HTTPS, or HTTP on a loopback host. |
+| `--repo-id` and `--head-sha` | None | The review of a pushed commit. Give both, or `--plan-url`. |
+| `--plan-url` | None | The review of a plan. |
+| `--since` | None | The cursor from a link tool or from the last `wait`. |
+| `--timeout-seconds` | `21600` (6 hours) | How long to wait before giving up. |
+| `--retention-seconds` | `2592000` (30 days) | The server's `--review-retention-seconds`. |
+| `--max-file-bytes` | `1048576` (1 MiB) | The server's `--max-file-bytes`. |
+
+`wait_command` already carries the right values, and includes the last two flags when the server
+doesn't use the defaults. It never includes `--timeout-seconds`; add it for a different timeout.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Feedback was printed, followed by its cursor and the command that waits for the next submit. |
+| 1 | An error, such as a store directory that can't be read. |
+| 2 | Wrong usage. |
+| 3 | Timed out with no new feedback. Run the same command again to keep waiting. |
+
+Feedback on a commit that is over 64 KiB is replaced by the `reviews_feedback` arguments that
+read it, and long plan feedback is cut short with the same pointer.
+
+`wait` writes nothing and opens no network connection, so it can run in a sandbox. The sandbox
+must let it read the store directory (`--store-dir`). For a plan review, let it read the plan
+files too; otherwise it can't say whether a commented file has changed.
+
+#### Plans in local files
+
+In this mode `reviews_link_plan` takes only `paths`, a list of files. (On NATS it takes only
+`plan_url`.) The first file is the plan and the others appear as its notes, in order. Relative
+paths resolve against the directory the server was started in. A path can't contain `..`.
+
+- A plan has 1 to 64 files, none listed twice.
+- Each file is UTF-8 text of at most `--max-file-bytes` (default 1 MiB). Linking fails when
+  the files together take more than 8 MiB as JSON, which is how the page gets them. The page's own
+  limit is 8 MiB including the review's comments, so a plan close to it can link and still fail to
+  load.
+- Attachments and images aren't supported.
+- A path that is missing, outside the allowed directories, not a regular file, too large or not
+  UTF-8 text fails the call with an error that names the path, for example
+  `invalid_request: plan file notes.bin: not UTF-8 text`.
+
+The files are read from disk on each request, so an edit shows when the page is reloaded. The
+same list of files always gives the same plan.
+
+Plan files must be in the directory the server was started in or in one named with `--plan-dir`, at
+any depth. A link that leads out of those directories is refused. The error for a path outside them
+is the same whether or not a file is there. Repeat `--plan-dir` to allow several directories. Each
+must exist when the server starts, and the flag needs `--mcp-stdio`:
+
+```sh
+harnx-review --mcp-stdio --store files --plan-dir "$HOME/plans"
+```
+
+What this allows and what it doesn't:
+
+- The working directory is always allowed, and the client starts the server outside the agent's
+  sandbox and permission rules. Start it only in, and name only, directories you would let the agent
+  read. At startup the server prints the allowed directories to stderr.
+- Within them the agent can have the server read any UTF-8 file of up to `--max-file-bytes`, and the
+  returned URL serves it on loopback. The HTTP API never accepts a path: a request can only name a
+  plan that was linked.
+- The same limit applies when files are read, also for plans that other sessions linked in the same
+  store. A plan linked under a `--plan-dir` stops being served when the server is started without it.
+- A plan file whose path later leads somewhere else, for example because a directory was replaced by
+  a link, is no longer served. A link that leads out of the allowed directory is refused even if it
+  is put in place while the file is being read.
+- A hard link inside an allowed directory to a file outside is served, since nothing can tell it
+  from any other file.
+
+A plan stays registered while it is in use: linking it again, viewing it in the browser or using
+`reviews_feedback`, `reviews_reply` or `reviews_resolve` on it renews its record. Viewing and the
+tools other than linking renew it at most once a day, or once in a quarter of
+`--review-retention-seconds` if that is shorter. An unused plan's record expires after
+`--review-retention-seconds`; link the files again to restore it.
 
 ## Repository sources
 
@@ -448,8 +599,15 @@ see [Rolling back to an older binary](../../docs/deployment/review.md#rolling-ba
 
 ### File store layout
 
-With `--store files`, the store directory holds one directory per bucket: `documents`,
-`viewed` and `plans`. A bucket directory holds:
+With `--store files`, the store directory holds one directory per bucket:
+
+- `documents`: reviews and their comments;
+- `viewed`: which files each user has viewed;
+- `plans`: the file paths of each plan, and `renewed_at`, the time the record was last written;
+- `registrations`: which session linked which review. Only `--mcp-stdio` creates it. Its rows have
+  the route `wait`, which means that nothing prompts the session and it waits for feedback itself.
+
+A bucket directory holds:
 
 - one `k-*.rec` file per record;
 - `.lock`, held by a process while it changes the bucket (reads don't take it);
@@ -462,9 +620,10 @@ yourself. The store directory and the bucket directories can't be symlinks.
 
 A record that hasn't been written for `--review-retention-seconds` (default 30 days) reads as
 absent. Reading it doesn't renew it. A sweep at startup and then every hour deletes expired
-records and temporary files left by a crash. It only looks in the three bucket directories, so
-anything else in the store directory is left alone. A review document is limited to 512 KiB, viewed
-state to 128 KiB and a plan's path list to 64 KiB. There is no limit on the total size of the
+records and temporary files left by a crash. It only looks in the bucket directories, and in
+`registrations` only with `--mcp-stdio`, so anything else in the store directory is left alone. A
+review document is limited to 512 KiB, viewed state to 128 KiB, a plan's record to 64 KiB and a
+session link to 4 KiB. There is no limit on the total size of the
 store. A record is synced to disk before it replaces the old one, but syncing its directory is
 best effort on Unix and not done elsewhere, so a power loss can lose the last write or a newly
 created bucket.
@@ -692,7 +851,10 @@ submit reviews. After editing selected text, author must explicitly resubmit.
 
 harnx-review also serves a `reviews` harnx toolset over NATS (`reviews_link`,
 `reviews_link_plan`, `reviews_feedback`, `reviews_reply`, `reviews_resolve`) in both modes,
-except with [`--store files`](#file-store).
+except with [`--store files`](#file-store). That store has no NATS toolset; add `--mcp-stdio` to
+serve the tools [to an MCP client](#use-from-an-mcp-client-no-harnx) instead. The rest of this
+section is about the NATS toolset.
+
 `reviews_link_plan` returns a plan page link carrying a capability token (`?token=`); see
 [Plan reviews](docs/state-api.md#plan-reviews) for the token and attachment origin.
 `reviews_link` records which harnx session opened a review in the

@@ -10,6 +10,7 @@ use crate::{
     auth::{config::AuthConfig, AuthOptions},
     config::{default_store_dir, Cli, StoreKind, LOCAL_ADDR},
     listener::Bounds,
+    plan_source::PlanRoots,
 };
 use anyhow::{bail, ensure, Context};
 use std::{net::SocketAddr, path::PathBuf};
@@ -56,6 +57,14 @@ fn check_store_options(cli: &Cli) -> anyhow::Result<()> {
         files || cli.store_dir.is_none(),
         "--store-dir needs --store files (HARNX_REVIEW_STORE_DIR, HARNX_REVIEW_STORE)"
     );
+    ensure!(
+        files || !cli.mcp_stdio,
+        "--mcp-stdio needs --store files (HARNX_REVIEW_STORE)"
+    );
+    ensure!(
+        cli.mcp_stdio || cli.plan_dir.is_empty(),
+        "--plan-dir needs --mcp-stdio"
+    );
     ensure!(!files || cli.auth_config.is_none(), SINGLE_USER_STORE);
     ensure!(
         !files || cli.session_cluster.is_none(),
@@ -71,7 +80,9 @@ fn local_store(cli: &mut Cli) -> anyhow::Result<StoreSettings> {
             .map(StoreSettings::Nats),
         StoreKind::Files => {
             let dir = cli.store_dir.take().map_or_else(default_store_dir, Ok)?;
-            Ok(StoreSettings::Files { dir })
+            // Here, so that a bad --plan-dir fails before anything is bound or created.
+            let plan_roots = PlanRoots::open(&std::env::current_dir()?, &cli.plan_dir)?;
+            Ok(StoreSettings::Files { dir, plan_roots })
         }
     }
 }
@@ -155,7 +166,7 @@ mod tests {
 
     fn store_dir(args: &[&str]) -> PathBuf {
         match settings(args).unwrap().store {
-            StoreSettings::Files { dir } => dir,
+            StoreSettings::Files { dir, .. } => dir,
             StoreSettings::Nats(_) => panic!("expected the file store"),
         }
     }
@@ -174,6 +185,28 @@ mod tests {
         );
         let error = settings(&[]).err().expect("the NATS store needs a server");
         assert!(format!("{error:#}").contains("HARNX_NATS_URL"), "{error:#}");
+    }
+
+    #[test]
+    fn mcp_stdio_needs_the_file_store() {
+        for args in [&["--mcp-stdio"][..], &["--mcp-stdio", "--store", "nats"]] {
+            let error = settings(args).err().expect("refused").to_string();
+            assert_eq!(
+                error,
+                "--mcp-stdio needs --store files (HARNX_REVIEW_STORE)"
+            );
+        }
+        settings(&["--mcp-stdio", "--store", "files"]).unwrap();
+    }
+
+    #[test]
+    fn plan_dir_needs_mcp_stdio() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        let args = ["--store", "files", "--plan-dir", dir, "--plan-dir", dir];
+        let error = settings(&args).err().expect("refused").to_string();
+        assert_eq!(error, "--plan-dir needs --mcp-stdio");
+        settings(&[&args[..], &["--mcp-stdio"]].concat()).unwrap();
     }
 
     #[test]

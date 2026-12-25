@@ -6,16 +6,15 @@
 //! ever read. The first file is the plan's index and the rest are its notes. Their content is read
 //! from disk on every request, so an edit shows up on the next load.
 
-use super::{
-    AttachmentBytes, AttachmentInfo, ItemContent, PlanContent, PlanItemKind, PlanSource,
-    PlanSourceError, PlanUrl,
+use super::{ItemContent, PlanItemKind, PlanSourceError, PlanUrl};
+use crate::{
+    policy,
+    reviews::bucket::{files::FileStore, KvBucket, UpdateError},
 };
-use crate::reviews::bucket::KvBucket;
-use anyhow::Context as _;
-use async_trait::async_trait;
-use disk::{blocking, canonical_file, PlanFile};
+use chrono::TimeDelta;
+use disk::{blocking, Access, Denied, PlanFile};
 use harnx_core::cid_url::CidUrl;
-use serde::{Deserialize, Serialize};
+use record::{json, record_key, renew_after, Record, Stored};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashSet,
@@ -24,46 +23,58 @@ use std::{
 };
 
 mod disk;
+mod record;
+mod roots;
+mod source;
+
+pub use roots::PlanRoots;
+pub use source::FilePlanSource;
 
 /// The agent segment of every file plan's URL.
 const AGENT: &str = "files";
-const MAX_PATHS: usize = 64;
+pub(crate) const MAX_PATHS: usize = 64;
 /// Hex characters of the path list's hash that make up the URL's session segment.
 const SESSION_CHARS: usize = 32;
-const RECORD_VERSION: u32 = 1;
 /// The largest record of a file plan's paths, which the plans bucket is opened with.
-pub(crate) const PLAN_RECORD_BYTES: usize = 64 * 1024;
+const PLAN_RECORD_BYTES: usize = 64 * 1024;
 
 /// Which local files make up each file plan. A plan exists once its path list is registered.
 pub struct FilePlans {
     bucket: Arc<dyn KvBucket>,
     max_file_bytes: usize,
-}
-
-/// What the bucket holds for a plan.
-#[derive(Serialize, Deserialize)]
-struct Record {
-    v: u32,
-    slug: String,
-    /// Canonical paths, the index first.
-    paths: Vec<String>,
+    /// The most content one load may return, which is what an HTTP response can carry.
+    response_bytes: usize,
+    /// How old a record gets before viewing its plan renews it.
+    renew_after: TimeDelta,
 }
 
 impl FilePlans {
-    pub fn new(bucket: Arc<dyn KvBucket>, max_file_bytes: usize) -> Self {
+    /// The plans registered in `store`'s `plans` bucket.
+    pub fn open(store: &FileStore, max_file_bytes: usize) -> anyhow::Result<Self> {
+        let bucket = store.bucket("plans", PLAN_RECORD_BYTES)?;
+        Ok(Self::new(bucket, max_file_bytes, store.retention()))
+    }
+
+    /// `retention` is how long `bucket` keeps a record.
+    pub fn new(bucket: Arc<dyn KvBucket>, max_file_bytes: usize, retention: TimeDelta) -> Self {
         Self {
             bucket,
             max_file_bytes,
+            response_bytes: policy::HTTP_RESPONSE_BYTES,
+            renew_after: renew_after(retention),
         }
     }
 
     /// Records `paths` (the first is the index, the rest are notes, in order) and returns the
     /// plan's URL. Relative paths are resolved against `cwd`. Registering the same canonical
-    /// list again returns the same URL and renews the record.
+    /// list again returns the same URL and renews the record. Every file is read first, so that
+    /// one the plan couldn't show is refused here, by name. Reading stops once the files are more
+    /// than a load may return. A file outside `roots` is refused before anything of it is read.
     pub async fn register(
         &self,
         cwd: &Path,
         paths: &[PathBuf],
+        roots: &PlanRoots,
     ) -> Result<PlanUrl, PlanSourceError> {
         if !(1..=MAX_PATHS).contains(&paths.len()) {
             return Err(PlanSourceError::InvalidPaths(
@@ -71,22 +82,32 @@ impl FilePlans {
             ));
         }
         let mut canonical = Vec::with_capacity(paths.len());
+        let mut size = 0;
         for path in paths {
-            let resolved = canonical_file(&cwd.join(path), path).await?;
+            if path.as_os_str().is_empty() {
+                // It would resolve to `cwd`.
+                return Err(PlanSourceError::InvalidFile {
+                    path: String::new(),
+                    reason: "the path is empty".into(),
+                });
+            }
+            let resolved = resolve(roots, cwd, path).await?;
             if canonical.contains(&resolved) {
                 return Err(PlanSourceError::InvalidPaths("a plan file is listed twice"));
+            }
+            size += self.check_file(path, &resolved, roots).await?;
+            if size > self.response_bytes {
+                return Err(PlanSourceError::FilesTooLarge {
+                    size: size as u64,
+                    max: self.response_bytes as u64,
+                });
             }
             canonical.push(resolved);
         }
         let session = session_of(&canonical)?;
         let slug = slug(&canonical[0], "plan");
         let plan = PlanUrl::parse(&format!("cid:plan:{AGENT}/{session}/{slug}"))?;
-        let record = Record {
-            v: RECORD_VERSION,
-            slug,
-            paths: canonical,
-        };
-        let value = json(&record)?;
+        let value = json(&Record::new(slug, canonical))?;
         // The bucket would refuse it too, but only as unavailable.
         if value.len() > PLAN_RECORD_BYTES {
             return Err(PlanSourceError::InvalidPaths(
@@ -100,85 +121,124 @@ impl FilePlans {
         Ok(plan)
     }
 
+    /// Reads the file at `resolved` as a plan load would, and returns the size of its text as JSON,
+    /// which is how the page gets it. Errors name it as `given`.
+    async fn check_file(
+        &self,
+        given: &Path,
+        resolved: &str,
+        roots: &PlanRoots,
+    ) -> Result<usize, PlanSourceError> {
+        let access = Access {
+            root: roots.holding(Path::new(resolved)).map(Path::to_owned),
+            denied: Denied::Unreadable,
+        };
+        let file = PlanFile {
+            url: given.display().to_string(),
+            kind: PlanItemKind::Note,
+            path: resolved.into(),
+        };
+        match self.read(file, access).await {
+            Ok(item) => Ok(json(&item.content)?.len()),
+            Err(error) => Err(refused(given, error)),
+        }
+    }
+
+    /// Rewrites the plan's record when it was last written long enough ago, so a plan that is
+    /// still being reviewed outlives retention. Failures are logged, never returned.
+    pub async fn renew(&self, plan: &PlanUrl) {
+        match self.try_renew(plan).await {
+            Ok(()) | Err(PlanSourceError::NotFound(_)) => (),
+            Err(error) => eprintln!("harnx-review could not renew plan {plan}: {error}"),
+        }
+    }
+
+    async fn try_renew(&self, plan: &PlanUrl) -> Result<(), PlanSourceError> {
+        let stored = self.stored(plan.as_cid()).await?;
+        let record = stored.record;
+        if !record.renewal_due(self.renew_after) {
+            return Ok(());
+        }
+        let value = json(&Record::new(record.slug, record.paths))?.into();
+        match self
+            .bucket
+            .update(&stored.key, value, stored.revision, None)
+            .await
+        {
+            // On a conflict, whoever wrote the record since has renewed it.
+            Ok(_) | Err(UpdateError::Conflict) => Ok(()),
+            Err(_) => Err(PlanSourceError::Unavailable),
+        }
+    }
+
     /// The files of the plan that `url` names an item of, the index first.
     async fn files(&self, url: &CidUrl) -> Result<Vec<PlanFile>, PlanSourceError> {
+        let stored = self.stored(url).await?;
+        Ok(plan_files(&stored.plan_url, stored.record.paths))
+    }
+
+    /// The record of the plan that `url` names an item of.
+    async fn stored(&self, url: &CidUrl) -> Result<Stored, PlanSourceError> {
         let not_found = || PlanSourceError::NotFound(url.to_string());
         let (session, slug) = file_plan(url).ok_or_else(not_found)?;
-        let value = self
+        let key = record_key(session);
+        let entry = self
             .bucket
-            .get(&record_key(session))
+            .get(&key)
             .await
             .map_err(|_| PlanSourceError::Unavailable)?
-            .and_then(|entry| entry.value)
             .ok_or_else(not_found)?;
-        let record = decode(&value).map_err(PlanSourceError::Read)?;
+        let value = entry.value.ok_or_else(not_found)?;
+        let record = Record::decode(&value).map_err(PlanSourceError::Read)?;
         // The slug isn't part of the key; checking it keeps one plan at one URL.
         if record.slug != slug {
             return Err(not_found());
         }
-        Ok(plan_files(
-            &format!("cid:plan:{AGENT}/{session}/{slug}"),
-            record.paths,
-        ))
-    }
-
-    async fn read(&self, file: PlanFile) -> Result<ItemContent, PlanSourceError> {
-        let max = self.max_file_bytes;
-        blocking(move || file.read(max)).await
-    }
-}
-
-/// [`PlanSource`] over registered file plans. Knows no other plan.
-pub struct FilePlanSource {
-    plans: Arc<FilePlans>,
-}
-
-impl FilePlanSource {
-    pub fn new(plans: Arc<FilePlans>) -> Self {
-        Self { plans }
-    }
-}
-
-#[async_trait]
-impl PlanSource for FilePlanSource {
-    async fn load(&self, plan: &PlanUrl) -> Result<PlanContent, PlanSourceError> {
-        let mut items = Vec::new();
-        for file in self.plans.files(plan.as_cid()).await? {
-            let kind = file.kind;
-            match self.plans.read(file).await {
-                Ok(item) => items.push(item),
-                // The rest of the plan can still be reviewed without this note.
-                Err(PlanSourceError::NotFound(_)) if kind == PlanItemKind::Note => (),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(PlanContent {
-            plan_url: plan.to_string(),
-            items,
-            attachments: Vec::new(),
+        Ok(Stored {
+            plan_url: format!("cid:plan:{AGENT}/{session}/{slug}"),
+            key,
+            revision: entry.revision,
+            record,
         })
     }
 
-    /// File plans have no attachments.
-    async fn linked_attachment(
-        &self,
-        _: &PlanUrl,
-        _: &CidUrl,
-    ) -> Result<Option<AttachmentInfo>, PlanSourceError> {
-        Ok(None)
-    }
-
-    async fn item(&self, url: &CidUrl) -> Result<ItemContent, PlanSourceError> {
-        let text = url.to_string();
-        let files = self.plans.files(url).await?;
-        match files.into_iter().find(|file| file.url == text) {
-            Some(file) => self.plans.read(file).await,
-            None => Err(PlanSourceError::NotFound(text)),
+    /// Refuses a load whose items so far come to `size` bytes, if that is already too many.
+    fn check_response(&self, size: usize) -> Result<(), PlanSourceError> {
+        if size <= self.response_bytes {
+            return Ok(());
         }
+        Err(PlanSourceError::TooLarge {
+            size: size as u64,
+            max: self.response_bytes as u64,
+        })
     }
 
-    async fn attachment(&self, url: &CidUrl, _: u64) -> Result<AttachmentBytes, PlanSourceError> {
-        Err(PlanSourceError::NotFound(url.to_string()))
+    async fn read(&self, file: PlanFile, access: Access) -> Result<ItemContent, PlanSourceError> {
+        let max = self.max_file_bytes;
+        blocking(move || file.read(max, access)).await
+    }
+}
+
+/// [`PlanRoots::resolve`] off the async threads.
+async fn resolve(roots: &PlanRoots, cwd: &Path, given: &Path) -> Result<String, PlanSourceError> {
+    let (roots, cwd, given) = (roots.clone(), cwd.to_owned(), given.to_owned());
+    blocking(move || roots.resolve(&cwd, &given)).await
+}
+
+/// The error for a file that can't be registered, which names it as `given`.
+fn refused(given: &Path, error: PlanSourceError) -> PlanSourceError {
+    let reason = match error {
+        PlanSourceError::TooLarge { size, max } => {
+            format!("{size} bytes, over the {max} byte limit")
+        }
+        PlanSourceError::Read(error) => error.root_cause().to_string(),
+        // The path was resolved just before, so something is there.
+        PlanSourceError::NotFound(_) => "not a regular file".to_owned(),
+        other => return other,
+    };
+    PlanSourceError::InvalidFile {
+        path: given.display().to_string(),
+        reason,
     }
 }
 
@@ -193,24 +253,6 @@ fn file_plan(url: &CidUrl) -> Option<(&str, &str)> {
         }
         _ => None,
     }
-}
-
-fn record_key(session: &str) -> String {
-    format!("f.{session}")
-}
-
-fn json(value: &impl Serialize) -> Result<Vec<u8>, PlanSourceError> {
-    serde_json::to_vec(value).map_err(|error| PlanSourceError::Read(error.into()))
-}
-
-fn decode(value: &[u8]) -> anyhow::Result<Record> {
-    let record: Record = serde_json::from_slice(value).context("unreadable plan record")?;
-    anyhow::ensure!(
-        record.v == RECORD_VERSION,
-        "unknown plan record version {}",
-        record.v
-    );
-    Ok(record)
 }
 
 /// The plan's identity: the start of the hash of its canonical path list.
@@ -276,8 +318,10 @@ fn slug(path: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reviews::bucket::files::FileStore;
-    use std::{fs, time::Duration};
+    use crate::plan_source::PlanSource;
+    use chrono::{DateTime, Utc};
+    use serde_json::{json, Value};
+    use std::fs;
 
     const MAX: usize = 64;
 
@@ -285,18 +329,39 @@ mod tests {
         dir: tempfile::TempDir,
         plans: Arc<FilePlans>,
         source: FilePlanSource,
+        bucket: Arc<dyn KvBucket>,
+        /// The fixture's directory.
+        roots: PlanRoots,
     }
 
     impl Fixture {
         /// An index and one note, written but not registered.
         fn new() -> Self {
+            Self::with(policy::HTTP_RESPONSE_BYTES, TimeDelta::days(30))
+        }
+
+        fn with_response_limit(response_bytes: usize) -> Self {
+            Self::with(response_bytes, TimeDelta::days(30))
+        }
+
+        fn with(response_bytes: usize, retention: TimeDelta) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let store =
-                FileStore::open(&dir.path().join("store"), Duration::from_secs(60)).unwrap();
-            let bucket = store.bucket("plans", PLAN_RECORD_BYTES).unwrap();
-            let plans = Arc::new(FilePlans::new(bucket, MAX));
-            let source = FilePlanSource::new(plans.clone());
-            let fx = Self { dir, plans, source };
+            let store = FileStore::open(&dir.path().join("store"), retention.to_std().unwrap());
+            let store = store.unwrap();
+            let bucket: Arc<dyn KvBucket> = store.bucket("plans", PLAN_RECORD_BYTES).unwrap();
+            let plans = Arc::new(FilePlans {
+                response_bytes,
+                ..FilePlans::new(bucket.clone(), MAX, store.retention())
+            });
+            let roots = PlanRoots::open(dir.path(), &[]).unwrap();
+            let source = FilePlanSource::within(plans.clone(), roots.clone());
+            let fx = Self {
+                roots,
+                dir,
+                plans,
+                source,
+                bucket,
+            };
             fx.write("Design Doc.md", "intro\n# The design \nmore\n");
             fx.write("notes/Open_Questions.md", "Why?\n");
             fx
@@ -304,6 +369,13 @@ mod tests {
 
         fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
+        }
+
+        /// `name` in the fixture's canonical directory, with no other link resolved.
+        #[cfg(unix)]
+        fn roots_path(&self, name: &str) -> String {
+            let dir = self.dir.path().canonicalize().unwrap();
+            dir.join(name).to_str().unwrap().to_owned()
         }
 
         fn write(&self, name: &str, content: impl AsRef<[u8]>) {
@@ -314,7 +386,8 @@ mod tests {
 
         async fn try_register(&self, names: &[&str]) -> Result<PlanUrl, PlanSourceError> {
             let paths: Vec<_> = names.iter().map(PathBuf::from).collect();
-            self.plans.register(self.dir.path(), &paths).await
+            let cwd = self.dir.path();
+            self.plans.register(cwd, &paths, &self.roots).await
         }
 
         async fn register(&self) -> PlanUrl {
@@ -326,6 +399,59 @@ mod tests {
         async fn item(&self, url: &str) -> Result<ItemContent, PlanSourceError> {
             self.source.item(&CidUrl::parse(url).unwrap()).await
         }
+
+        /// The only plan's record: its key, revision and JSON.
+        async fn record(&self) -> (String, u64, Value) {
+            let keys = self.bucket.keys("").await.unwrap();
+            let [key] = &keys[..] else {
+                panic!("{keys:?}");
+            };
+            let entry = self.bucket.get(key).await.unwrap().unwrap();
+            let record = serde_json::from_slice(&entry.value.unwrap()).unwrap();
+            (key.clone(), entry.revision, record)
+        }
+
+        /// Rewrites the only plan's record with this `renewed_at`, or with none, and returns
+        /// its new revision.
+        async fn set_renewed_at(&self, renewed_at: Option<DateTime<Utc>>) -> u64 {
+            let (key, _, mut record) = self.record().await;
+            let fields = record.as_object_mut().unwrap();
+            fields.remove("renewed_at");
+            if let Some(at) = renewed_at {
+                fields.insert("renewed_at".into(), json!(at));
+            }
+            let value = record.to_string().into();
+            self.bucket.put(&key, value).await.unwrap()
+        }
+
+        /// Asserts that registering the design doc and `name` fails because of that file, and
+        /// leaves nothing in the bucket. Returns the reason.
+        async fn refused_file(&self, name: &str) -> String {
+            let error = self
+                .try_register(&["Design Doc.md", name])
+                .await
+                .unwrap_err();
+            self.assert_nothing_stored().await;
+            let PlanSourceError::InvalidFile { path, reason } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(path, name);
+            reason
+        }
+
+        async fn assert_nothing_stored(&self) {
+            assert_eq!(self.bucket.keys("").await.unwrap(), Vec::<String>::new());
+        }
+    }
+
+    /// The URL of a plan that was never registered, with a session segment this long.
+    fn unknown_plan(session_chars: usize) -> String {
+        format!("cid:plan:files/{}/x", "0".repeat(session_chars))
+    }
+
+    /// The URL of the fixture's note.
+    fn fixture_note(plan: &PlanUrl) -> String {
+        format!("{plan}/notes/open-questions")
     }
 
     fn assert_not_found<T>(result: Result<T, PlanSourceError>, what: &str) {
@@ -353,10 +479,13 @@ mod tests {
         assert_eq!(fx.register().await, plan);
         let absolute = [fx.path("Design Doc.md"), fx.path("notes/Open_Questions.md")];
         assert_eq!(
-            fx.plans.register(Path::new("/"), &absolute).await.unwrap(),
+            fx.plans
+                .register(Path::new("/"), &absolute, &fx.roots)
+                .await
+                .unwrap(),
             plan
         );
-        let respelled = ["./Design Doc.md", "notes/../notes/./Open_Questions.md"];
+        let respelled = ["./Design Doc.md", "notes/./Open_Questions.md"];
         assert_eq!(fx.try_register(&respelled).await.unwrap(), plan);
         let reversed = ["notes/Open_Questions.md", "Design Doc.md"];
         assert_ne!(fx.try_register(&reversed).await.unwrap(), plan);
@@ -377,7 +506,7 @@ mod tests {
         assert_eq!(index.title, "The design");
         assert_eq!(index.content, "intro\n# The design \nmore\n");
         assert_eq!(note.kind, PlanItemKind::Note);
-        assert_eq!(note.url, format!("{plan}/notes/open-questions"));
+        assert_eq!(note.url, fixture_note(&plan));
         assert_eq!(note.title, "Open_Questions.md");
         assert_eq!(note.content, "Why?\n");
         for item in &content.items {
@@ -437,7 +566,7 @@ mod tests {
     async fn a_missing_note_is_skipped_and_a_missing_index_fails() {
         let fx = Fixture::new();
         let plan = fx.register().await;
-        let note = format!("{plan}/notes/open-questions");
+        let note = fixture_note(&plan);
         fs::remove_file(fx.path("notes/Open_Questions.md")).unwrap();
         let items = fx.source.load(&plan).await.unwrap().items;
         assert_eq!(items.len(), 1);
@@ -487,6 +616,111 @@ mod tests {
         assert_not_found(fx.item(&url).await, &url);
     }
 
+    /// As when servers in two projects share one store.
+    #[tokio::test]
+    async fn a_plan_is_served_only_within_the_sources_roots() {
+        let fx = Fixture::new();
+        let plan = fx.register().await;
+        let (index, note) = (plan.to_string(), fixture_note(&plan));
+        let elsewhere = tempfile::tempdir().unwrap();
+        // The second holds only the note, and a plan isn't shown without its index.
+        for root in [elsewhere.path(), &fx.path("notes")] {
+            let roots = PlanRoots::open(root, &[]).unwrap();
+            let other = FilePlanSource::within(fx.plans.clone(), roots);
+            assert_not_found(other.load(&plan).await, &index);
+            let item = other.item(&CidUrl::parse(&index).unwrap()).await;
+            assert_not_found(item, &index);
+        }
+        let roots = PlanRoots::open(elsewhere.path(), &[]).unwrap();
+        let other = FilePlanSource::within(fx.plans.clone(), roots);
+        assert_not_found(other.item(&CidUrl::parse(&note).unwrap()).await, &note);
+
+        assert_eq!(fx.source.load(&plan).await.unwrap().items.len(), 2);
+        let unrestricted = FilePlanSource::unrestricted(fx.plans.clone());
+        assert_eq!(unrestricted.load(&plan).await.unwrap().items.len(), 2);
+    }
+
+    /// As when an agent can write the store.
+    #[tokio::test]
+    async fn a_record_rewritten_to_an_outside_path_is_not_served() {
+        let fx = Fixture::new();
+        let plan = fx.register().await;
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().canonicalize().unwrap().join("secret.md");
+        fs::write(&secret, "secret").unwrap();
+        let (key, _, record) = fx.record().await;
+        let secret = secret.to_str().unwrap();
+        let rewrite = |position: usize, path: &str| {
+            let mut record = record.clone();
+            record["paths"][position] = json!(path);
+            fx.bucket.put(&key, record.to_string().into())
+        };
+        rewrite(1, secret).await.unwrap();
+        assert_eq!(fx.source.load(&plan).await.unwrap().items.len(), 1);
+        let note = format!("{plan}/notes/secret");
+        assert_not_found(fx.item(&note).await, &note);
+        // As text, since `join` resolves dots on Windows.
+        let root = fx.dir.path().canonicalize().unwrap();
+        let through_root = format!("{}/../secret.md", root.display());
+        for path in [secret, &through_root] {
+            rewrite(0, path).await.unwrap();
+            assert_not_found(fx.source.load(&plan).await, &plan.to_string());
+        }
+    }
+
+    /// Such a path fails with another error than a missing one, which would fail the whole page.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_whose_directory_became_a_link_loop_is_a_missing_one() {
+        let fx = Fixture::new();
+        let plan = fx.register().await;
+        fs::remove_dir_all(fx.path("notes")).unwrap();
+        std::os::unix::fs::symlink(fx.path("notes"), fx.path("notes")).unwrap();
+        assert_eq!(fx.source.load(&plan).await.unwrap().items.len(), 1);
+        let note = fixture_note(&plan);
+        assert_not_found(fx.item(&note).await, &note);
+    }
+
+    /// What was linked stays inside the allowed directories, whatever is done to them later.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_whose_directory_became_a_link_is_not_followed() {
+        let fx = Fixture::new();
+        fx.write("notes/a.md", "linked");
+        let plan = fx.try_register(&["Design Doc.md", "notes/a.md"]).await;
+        let plan = plan.unwrap();
+        assert_eq!(fx.source.load(&plan).await.unwrap().items.len(), 2);
+
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("a.md"), "outside").unwrap();
+        fs::remove_dir_all(fx.path("notes")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), fx.path("notes")).unwrap();
+        let items = fx.source.load(&plan).await.unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, PlanItemKind::Index);
+        let note = format!("{plan}/notes/a");
+        assert_not_found(fx.item(&note).await, &note);
+    }
+
+    /// The directory may be replaced between resolving the path and reading the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registration_reads_a_file_only_where_its_path_leads() {
+        let fx = Fixture::new();
+        std::os::unix::fs::symlink(fx.path("notes"), fx.path("link")).unwrap();
+        let through_link = fx.roots_path("link/Open_Questions.md");
+        let given = Path::new("given.md");
+        let error = fx.plans.check_file(given, &through_link, &fx.roots).await;
+        let error = error.unwrap_err();
+        assert!(
+            matches!(&error, PlanSourceError::InvalidFile { path, .. } if path == "given.md"),
+            "{error}"
+        );
+        let direct = fx.roots_path("notes/Open_Questions.md");
+        let direct = fx.plans.check_file(given, &direct, &fx.roots).await;
+        direct.unwrap();
+    }
+
     #[tokio::test]
     async fn registration_refuses_bad_path_lists() {
         let fx = Fixture::new();
@@ -510,9 +744,176 @@ mod tests {
                 "{error}"
             );
         }
-        for bad in ["notes", "missing.md"] {
-            assert_not_found(fx.try_register(&["Design Doc.md", bad]).await, bad);
+    }
+
+    #[tokio::test]
+    async fn registration_names_a_path_that_is_not_a_file() {
+        let fx = Fixture::new();
+        let missing = fs::metadata(fx.path("missing.md")).unwrap_err().to_string();
+        assert_eq!(fx.refused_file("missing.md").await, missing);
+        assert_eq!(fx.refused_file("notes").await, "not a regular file");
+        // It would resolve to the working directory.
+        assert_eq!(fx.refused_file("").await, "the path is empty");
+    }
+
+    #[tokio::test]
+    async fn registration_names_a_file_that_is_too_large() {
+        let fx = Fixture::new();
+        fx.write("notes/big.md", vec![b'x'; MAX + 1]);
+        let reason = fx.refused_file("./notes/big.md").await;
+        for bytes in [MAX, MAX + 1] {
+            assert!(reason.contains(&bytes.to_string()), "{reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn registration_names_a_file_that_is_not_utf8() {
+        let fx = Fixture::new();
+        fx.write("binary.md", [0xff, 0xfe]);
+        let reason = fx.refused_file("binary.md").await;
+        assert!(reason.contains("UTF-8"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registration_says_why_a_file_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        fx.write("secret.md", "x");
+        fx.write("closed/note.md", "x");
+        for name in ["secret.md", "closed"] {
+            fs::set_permissions(fx.path(name), fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // Permission bits don't stop root.
+        if fs::read(fx.path("secret.md")).is_err() {
+            let denied = std::io::Error::from_raw_os_error(libc::EACCES).to_string();
+            for name in ["secret.md", "closed/note.md"] {
+                assert_eq!(fx.refused_file(name).await, denied);
+            }
+        }
+        fs::set_permissions(fx.path("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_registration_stores_nothing() {
+        let fx = Fixture::new();
+        fx.write("big.md", vec![b'x'; MAX + 1]);
+        fx.write("binary.md", [0xff, 0xfe]);
+        for bad in ["big.md", "binary.md", "missing.md"] {
+            fx.try_register(&["Design Doc.md", bad]).await.unwrap_err();
+            fx.assert_nothing_stored().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn renew_rewrites_only_a_record_older_than_a_day() {
+        let fx = Fixture::new();
+        let plan = fx.register().await;
+        let (_, registered, _) = fx.record().await;
+        fx.plans.renew(&plan).await;
+        assert_eq!(fx.record().await.1, registered);
+
+        // A record without the time was written by a release that didn't store it.
+        // One in the future was written before the clock was set back.
+        let two_days = TimeDelta::days(2);
+        for renewed_at in [
+            Some(Utc::now() - two_days),
+            Some(Utc::now() + two_days),
+            None,
+        ] {
+            let aged = fx.set_renewed_at(renewed_at).await;
+            let (_, _, before) = fx.record().await;
+            fx.plans.renew(&plan).await;
+            let (_, revision, after) = fx.record().await;
+            assert!(revision > aged, "{renewed_at:?}");
+            let at: DateTime<Utc> = serde_json::from_value(after["renewed_at"].clone()).unwrap();
+            assert!((Utc::now() - at).abs() < TimeDelta::minutes(1), "{at}");
+            assert_eq!(after["paths"], before["paths"]);
+        }
+    }
+
+    /// Otherwise the record would expire while the plan is being viewed.
+    #[tokio::test]
+    async fn a_short_retention_renews_sooner() {
+        let fx = Fixture::with(policy::HTTP_RESPONSE_BYTES, TimeDelta::hours(1));
+        let plan = fx.register().await;
+        for (minutes, renewed) in [(10, false), (20, true)] {
+            let at = Utc::now() - TimeDelta::minutes(minutes);
+            let aged = fx.set_renewed_at(Some(at)).await;
+            fx.source.load(&plan).await.unwrap();
+            assert_eq!(fx.record().await.1 > aged, renewed, "{minutes} minutes");
+        }
+    }
+
+    #[tokio::test]
+    async fn renew_ignores_an_unknown_plan() {
+        let fx = Fixture::new();
+        for url in [
+            unknown_plan(32),
+            "cid:plan:pantheon%2Fdaedalus/ayLHiQ/some-plan".into(),
+        ] {
+            fx.plans.renew(&PlanUrl::parse(&url).unwrap()).await;
+            fx.assert_nothing_stored().await;
+        }
+    }
+
+    /// As when the store is open only for reading.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_loads_when_its_record_cannot_be_renewed() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        let plan = fx.register().await;
+        fx.set_renewed_at(None).await;
+        let bucket = fx.path("store/plans");
+        fs::set_permissions(&bucket, fs::Permissions::from_mode(0o500)).unwrap();
+        let loaded = fx.source.load(&plan).await;
+        fs::set_permissions(&bucket, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(loaded.unwrap().items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_plan_load_stops_at_the_response_limit() {
+        let limit = 50;
+        let fx = Fixture::with_response_limit(limit);
+        let names = ["index.md", "a.md", "b.md", "last.md"];
+        for name in names {
+            fx.write(name, "x");
+        }
+        let plan = fx.try_register(&names).await.unwrap();
+        assert_eq!(fx.source.load(&plan).await.unwrap().items.len(), 4);
+
+        // The files grew after they were registered.
+        for name in &names[..3] {
+            fx.write(name, "x".repeat(limit / 2));
+        }
+        // Reading this one would fail differently.
+        fx.write("last.md", [0xff, 0xfe]);
+        let error = fx.source.load(&plan).await.unwrap_err();
+        assert!(
+            matches!(error, PlanSourceError::TooLarge { size: 75, max: 50 }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_stops_at_the_response_limit() {
+        let fx = Fixture::with_response_limit(50);
+        let names = ["index.md", "a.md", "b.md", "last.md"];
+        // Each is 25 bytes as JSON: a newline takes two there, and the quotes count too.
+        for name in &names[..3] {
+            fx.write(name, format!("{}\n", "x".repeat(21)));
+        }
+        // Reading this one would fail differently.
+        fx.write("last.md", [0xff, 0xfe]);
+        let error = fx.try_register(&names).await.unwrap_err();
+        assert!(
+            matches!(error, PlanSourceError::FilesTooLarge { size: 75, max: 50 }),
+            "{error}"
+        );
+        fx.assert_nothing_stored().await;
+        let plan = fx.try_register(&names[..2]).await.unwrap();
+        assert_eq!(fx.source.load(&plan).await.unwrap().items.len(), 2);
     }
 
     /// 64 paths of over 1 KiB each. Linux-only: macOS and Windows allow no path that long.
@@ -562,7 +963,7 @@ mod tests {
         if fs::write(fx.dir.path().join(name), "x").is_ok() {
             let error = fx
                 .plans
-                .register(fx.dir.path(), &[name.to_owned()])
+                .register(fx.dir.path(), &[name.to_owned()], &fx.roots)
                 .await
                 .unwrap_err();
             assert!(
@@ -581,9 +982,9 @@ mod tests {
         let plan = fx.register().await.to_string();
         let index = plan.strip_suffix("design-doc").unwrap();
         for url in [
-            format!("cid:plan:files/{}/x", "0".repeat(32)),
+            unknown_plan(32),
             // Too long to be a record's file name.
-            format!("cid:plan:files/{}/x", "0".repeat(300)),
+            unknown_plan(300),
             "cid:plan:pantheon%2Fdaedalus/ayLHiQ/some-plan".into(),
             plan.replace("cid:plan:files/", "cid:plan:other/"),
             format!("{index}other"),

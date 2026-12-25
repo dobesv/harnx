@@ -2,11 +2,14 @@
 
 //! Running the toolset next to the HTTP server.
 
-use super::ReviewTools;
+use super::{mcp::EXIT_GRACE, ReviewTools};
 use crate::reviews::ReviewStore;
+use anyhow::Context as _;
+use futures_util::{future::Shared, FutureExt as _};
 use harnx_core::instance::{ServerScope, HARNX_SERVER_SCOPE, SHARED_SCOPE};
 use harnx_nats_common::connect::NatsConnection;
 use std::{future::Future, pin::Pin, sync::Arc};
+use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
 /// `HARNX_SERVER_SCOPE` when the worker set one, else the shared scope a standalone deployment
@@ -36,18 +39,22 @@ type Unit = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 /// cancelled and joined, so tools deregister while NATS is still connected. A listener that
 /// fails or stops on its own stops the others and fails the process, as does a tool server
 /// failure.
+///
+/// Whatever still runs [`EXIT_GRACE`] after `ending` is cancelled is given up. That is no failure,
+/// but one from before then still is.
 pub async fn serve_with_http<T, F>(
     listeners: Vec<HttpListener>,
     reviews: Option<Arc<ReviewStore>>,
     tool_server: Option<T>,
     shutdown: impl Future<Output = ()> + Send + 'static,
+    ending: CancellationToken,
 ) -> anyhow::Result<()>
 where
     T: FnOnce(CancellationToken) -> F,
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     let units = listeners.into_iter().map(http_unit).collect();
-    supervise(units, reviews, tool_server, shutdown).await
+    supervise(units, reviews, tool_server, shutdown, ending).await
 }
 
 type Starter = Box<dyn FnOnce(CancellationToken) -> Unit + Send>;
@@ -78,11 +85,13 @@ async fn supervise<T, F>(
     reviews: Option<Arc<ReviewStore>>,
     tool_server: Option<T>,
     shutdown: impl Future<Output = ()> + Send + 'static,
+    ending: CancellationToken,
 ) -> anyhow::Result<()>
 where
     T: FnOnce(CancellationToken) -> F,
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    let given_up = grace_after(ending).shared();
     let stop = CancellationToken::new();
     let tool_server = tool_server.map(|start| {
         let future = start(stop.clone());
@@ -123,7 +132,7 @@ where
         names.insert(handle.id(), name);
     }
     let mut first_error = None;
-    while let Some(joined) = fronts.join_next_with_id().await {
+    while let Some(Some(joined)) = unless(&given_up, fronts.join_next_with_id()).await {
         let result = joined.map(|(_, result)| result).unwrap_or_else(|error| {
             let name = names.get(&error.id()).copied().unwrap_or("HTTP");
             Err(anyhow::Error::from(error).context(format!("{name} listener panicked")))
@@ -133,13 +142,33 @@ where
     stop.cancel();
     let _ = watcher.await;
     if let Some(task) = tool_server {
-        let result = match task.await {
-            Ok(result) => anyhow::Context::context(result, "reviews tool server failed"),
-            Err(error) => Err(anyhow::Error::from(error).context("reviews tool server panicked")),
-        };
+        let result = unless(&given_up, task).await.map_or(Ok(()), tools_result);
         keep_first(&mut first_error, result);
     }
     first_error.map_or(Ok(()), Err)
+}
+
+async fn grace_after(ending: CancellationToken) {
+    ending.cancelled().await;
+    tokio::time::sleep(EXIT_GRACE).await;
+}
+
+fn tools_result(joined: Result<anyhow::Result<()>, JoinError>) -> anyhow::Result<()> {
+    joined
+        .context("reviews tool server panicked")?
+        .context("reviews tool server failed")
+}
+
+/// What `work` returns, unless `given_up` resolves first. Work that is already done still counts.
+async fn unless<T>(
+    given_up: &Shared<impl Future<Output = ()>>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        done = work => Some(done),
+        () = given_up.clone() => None,
+    }
 }
 
 /// Keeps the first failure as the process error and logs any later ones.
@@ -215,6 +244,31 @@ mod tests {
         ("attachment", start)
     }
 
+    /// As when a page request and an MCP client both hang after a listener broke.
+    #[tokio::test]
+    async fn giving_up_on_what_still_runs_keeps_the_first_failure() {
+        let stuck: Starter = Box::new(|_stop| -> Unit { Box::pin(std::future::pending()) });
+        let ending = CancellationToken::new();
+        let tools = {
+            let ending = ending.clone();
+            move |stop: CancellationToken| async move {
+                stop.cancelled().await;
+                ending.cancel();
+                std::future::pending().await
+            }
+        };
+        let served = supervise(
+            vec![("review", stuck), failing(std::time::Duration::ZERO)],
+            None,
+            Some(tools),
+            std::future::pending(),
+            ending,
+        );
+        let served = tokio::time::timeout(EXIT_GRACE * 3, served).await;
+        let error = served.expect("it gives up").unwrap_err();
+        assert!(format!("{error:#}").contains("listener broke"), "{error:#}");
+    }
+
     #[tokio::test]
     async fn shutdown_closes_every_listener() {
         let (first, first_addr) = listener().await;
@@ -227,6 +281,7 @@ mod tests {
             async move {
                 let _ = wait.await;
             },
+            CancellationToken::new(),
         ));
         assert!(!closed(first_addr).await && !closed(second_addr).await);
         signal.send(()).unwrap();
@@ -244,9 +299,15 @@ mod tests {
             } else {
                 vec![http(healthy), broken]
             };
-            let error = supervise(units, None, None::<NoTools>, std::future::pending())
-                .await
-                .unwrap_err();
+            let error = supervise(
+                units,
+                None,
+                None::<NoTools>,
+                std::future::pending(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
             assert!(format!("{error:#}").contains("listener broke"), "{error:#}");
             // The failure names the listener that broke, not the healthy one.
             assert!(
@@ -267,6 +328,7 @@ mod tests {
             None,
             None::<NoTools>,
             std::future::pending(),
+            CancellationToken::new(),
         )
         .await
         .unwrap_err();
@@ -289,6 +351,7 @@ mod tests {
                 None,
                 None::<NoTools>,
                 std::future::pending(),
+                CancellationToken::new(),
             ),
         )
         .await
@@ -313,6 +376,7 @@ mod tests {
                 None,
                 Some(tools),
                 std::future::pending(),
+                CancellationToken::new(),
             ),
         )
         .await
@@ -338,6 +402,7 @@ mod tests {
                 None,
                 Some(tools),
                 std::future::pending(),
+                CancellationToken::new(),
             ),
         )
         .await

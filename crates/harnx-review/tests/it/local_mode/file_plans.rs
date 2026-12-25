@@ -10,7 +10,10 @@ use super::{
 use crate::nats_auth::fixture::AuthFixture;
 use axum::http::{Method, StatusCode};
 use harnx_core::cid_url::CidUrl;
-use harnx_review::{auth::config::OAuthProvider, plan_source::PlanUrl};
+use harnx_review::{
+    auth::config::OAuthProvider,
+    plan_source::{PlanRoots, PlanUrl},
+};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -18,15 +21,15 @@ const INDEX: &str = "# Ship it\n\nGoals.\n";
 const NOTE: &str = "Line one.\nLine two.\nLine three.\n";
 
 /// An instance with a linked plan of two files.
-struct Fixture {
+pub(super) struct Fixture {
     local: Local,
-    plan: PlanUrl,
-    note: CidUrl,
-    f: AuthFixture,
+    pub(super) plan: PlanUrl,
+    pub(super) note: CidUrl,
+    pub(super) f: AuthFixture,
 }
 
 impl Fixture {
-    async fn linked() -> Self {
+    pub(super) async fn linked() -> Self {
         let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
         let local = file_store::start(&f).await;
         std::fs::write(f.git.root.path().join("plan.md"), INDEX).unwrap();
@@ -42,13 +45,19 @@ impl Fixture {
         }
     }
 
-    async fn view(&self) -> Value {
+    pub(super) async fn view(&self) -> Value {
         let (status, view) = self.local.get(&api(&self.plan, "")).await;
         assert_eq!(status, StatusCode::OK, "{view}");
         view
     }
 
-    async fn post(&self, suffix: &str, request: Value) -> (StatusCode, Value) {
+    /// Reads the plan on another instance, with the same token.
+    async fn view_on(&self, other: &Local) -> (StatusCode, Value) {
+        *other.plan_token.lock().unwrap() = self.local.plan_token.lock().unwrap().clone();
+        other.get(&api(&self.plan, "")).await
+    }
+
+    pub(super) async fn post(&self, suffix: &str, request: Value) -> (StatusCode, Value) {
         let headers = self.local.write_headers();
         self.local
             .send(Method::POST, &api(&self.plan, suffix), &headers, request)
@@ -56,7 +65,7 @@ impl Fixture {
     }
 
     /// Comments on the note's second line at `revision`, which must succeed.
-    async fn note_comment(&self, generation: &Value, revision: u64) -> Value {
+    pub(super) async fn note_comment(&self, generation: &Value, revision: u64) -> Value {
         let request = comment(generation, &self.note, Some(revision), lines(2, 2));
         let (status, review) = self.post("/comments", request).await;
         assert_eq!(status, StatusCode::OK, "{review}");
@@ -64,14 +73,15 @@ impl Fixture {
     }
 }
 
-fn note_path(f: &AuthFixture) -> PathBuf {
+pub(super) fn note_path(f: &AuthFixture) -> PathBuf {
     f.git.root.path().join("Open Questions.md")
 }
 
 async fn register(local: &Local, dir: &Path) -> PlanUrl {
     let plans = local.runtime.file_plans.as_ref().unwrap();
     let paths = ["plan.md", "Open Questions.md"].map(PathBuf::from);
-    plans.register(dir, &paths).await.unwrap()
+    let roots = PlanRoots::open(dir, &[]).unwrap();
+    plans.register(dir, &paths, &roots).await.unwrap()
 }
 
 #[tokio::test]
@@ -152,8 +162,27 @@ async fn the_plan_page_needs_the_review_token() {
 async fn a_second_instance_on_the_same_store_serves_the_plan() {
     let fx = Fixture::linked().await;
     let second = file_store::start(&fx.f).await;
-    *second.plan_token.lock().unwrap() = fx.local.plan_token.lock().unwrap().clone();
-    let (status, view) = second.get(&api(&fx.plan, "")).await;
+    let (status, view) = fx.view_on(&second).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["items"], fx.view().await["items"]);
+}
+
+/// It shares the store, so it has the plan's record and token.
+#[tokio::test]
+async fn an_instance_in_another_directory_does_not_serve_the_plan() {
+    let fx = Fixture::linked().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let roots = PlanRoots::open(elsewhere.path(), &[]).unwrap();
+    let second = file_store::start_within(&fx.f, roots).await;
+    let (status, error) = fx.view_on(&second).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error["error"], "plan_not_found");
+}
+
+#[tokio::test]
+async fn viewing_a_plan_renews_its_record() {
+    let fx = Fixture::linked().await;
+    file_store::age_plan_record(&fx.f).await;
+    fx.view().await;
+    file_store::assert_plan_record_renewed(&fx.f).await;
 }

@@ -3,9 +3,12 @@
 //! Delivery ordering through [`Delivery::deliver`], with the sessions faked: an older
 //! revision that reaches admission after a newer one is dropped, deliveries to one review go
 //! out one at a time, a delivery that reached no session doesn't block an older one, and a
-//! task still reading plan items keeps its review's record through fence pruning.
+//! task still reading plan items keeps its review's record through fence pruning. Also what
+//! each session is sent: the feedback text, and nothing for a session that polls instead.
 
-use super::{admission_id, fence::PRUNE_AT, outbox::Outbox, plan::plan_admission_id, Delivery};
+use super::{
+    admission_id, feedback_text, fence::PRUNE_AT, outbox::Outbox, plan::plan_admission_id, Delivery,
+};
 use crate::{
     error::Result,
     model::ReviewTarget,
@@ -14,7 +17,7 @@ use crate::{
         PlanSourceError, PlanUrl,
     },
     reviews::{
-        model::{test_support::doc, ReviewVersion},
+        model::{test_support::doc, AnchorLocation, ReviewVersion},
         registrations::{Registration, Route},
     },
 };
@@ -33,21 +36,29 @@ use tokio::sync::{mpsc, Semaphore};
 const KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const PLAN: &str = "cid:plan:pantheon%2Fdaedalus/abcDEF/review-me";
 
-/// One linked session. Records each prompt that reached it; when `gate` is set, each prompt
+/// The sessions in `rows`. Records each prompt that reached one; when `gate` is set, each prompt
 /// announces itself on `entered` and then waits for a permit.
 struct Fake {
+    rows: Vec<Registration>,
     sent: Mutex<Vec<String>>,
+    texts: Mutex<Vec<String>>,
     fail: AtomicBool,
     gate: Option<(Semaphore, mpsc::UnboundedSender<String>)>,
 }
 
 impl Fake {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_rows(vec![row(KEY, Route::Cluster)]))
+    }
+
+    fn with_rows(rows: Vec<Registration>) -> Self {
+        Self {
+            rows,
             sent: Mutex::new(Vec::new()),
+            texts: Mutex::new(Vec::new()),
             fail: AtomicBool::new(false),
             gate: None,
-        })
+        }
     }
 
     fn sent(&self) -> Vec<String> {
@@ -55,27 +66,31 @@ impl Fake {
     }
 }
 
+fn row(storage_key: &str, route: Route) -> Registration {
+    Registration {
+        v: 1,
+        storage_key: storage_key.into(),
+        session_id: "s1".into(),
+        agent: None,
+        cluster: "c".into(),
+        route,
+        generation: "g".into(),
+        session_created_at: chrono::DateTime::UNIX_EPOCH,
+        registered_at: "2026-12-11T00:00:00Z".into(),
+    }
+}
+
 #[async_trait]
 impl Outbox for Arc<Fake> {
     async fn linked(&self, _: &ReviewTarget) -> Result<Vec<Registration>> {
-        Ok(vec![Registration {
-            v: 1,
-            storage_key: KEY.into(),
-            session_id: "s1".into(),
-            agent: None,
-            cluster: "c".into(),
-            route: Route::Cluster,
-            generation: "g".into(),
-            session_created_at: chrono::DateTime::UNIX_EPOCH,
-            registered_at: "2026-12-11T00:00:00Z".into(),
-        }])
+        Ok(self.rows.clone())
     }
 
     async fn deliver_text(
         &self,
         _: &DeliveryTarget,
         admission_id: &str,
-        _: &str,
+        text: &str,
     ) -> anyhow::Result<DeliveryOutcome> {
         if let Some((gate, entered)) = &self.gate {
             entered.send(admission_id.to_owned()).unwrap();
@@ -85,6 +100,7 @@ impl Outbox for Arc<Fake> {
             anyhow::bail!("session store unavailable");
         }
         self.sent.lock().unwrap().push(admission_id.to_owned());
+        self.texts.lock().unwrap().push(text.to_owned());
         Ok(DeliveryOutcome::Enqueued {
             seq: 1,
             activation_error: None,
@@ -160,9 +176,8 @@ async fn a_delivery_that_reached_no_session_does_not_block_an_older_one() {
 async fn deliveries_to_one_review_go_out_one_at_a_time() {
     let (entered_tx, mut entered) = mpsc::unbounded_channel();
     let fake = Arc::new(Fake {
-        sent: Mutex::new(Vec::new()),
-        fail: AtomicBool::new(false),
         gate: Some((Semaphore::new(0), entered_tx)),
+        ..Fake::with_rows(vec![row(KEY, Route::Cluster)])
     });
     let delivery = delivery(&fake);
     let first = tokio::spawn({
@@ -298,4 +313,54 @@ async fn a_task_reading_plan_items_keeps_its_review_through_pruning() {
     let sent = fake.sent();
     assert!(sent.contains(&plan_id(7)));
     assert!(!sent.contains(&plan_id(6)), "revision 6 went out after 7");
+}
+
+#[tokio::test]
+async fn a_waiting_session_is_not_prompted() {
+    let local = Route::Local {
+        worker_id: "w1".into(),
+    };
+    let fake = Arc::new(Fake::with_rows(vec![
+        row(&"2".repeat(64), Route::Wait),
+        row(KEY, local),
+    ]));
+    delivery(&fake).deliver(commit(6)).await;
+    assert_eq!(fake.sent(), vec![commit_id(6)]);
+}
+
+#[tokio::test]
+async fn feedback_text_matches_the_delivered_prompt() {
+    let fake = Fake::new();
+    let (entered, _entered_rx) = mpsc::unbounded_channel();
+    let items: Arc<dyn PlanSource> = Arc::new(SlowItems {
+        gate: Semaphore::new(2),
+        entered,
+    });
+    // Another base than the stored URLs have, so the text must be rebased.
+    let base: url::Url = "http://127.0.0.1:5000/".parse().unwrap();
+    let delivery = Delivery::with_outbox(
+        Box::new(Arc::clone(&fake)),
+        base.clone(),
+        Some(Arc::clone(&items)),
+    );
+    // The item moved on since the comment, so the text depends on the plan store.
+    let mut plan = plan_with_comment(6);
+    let AnchorLocation::Plan { plan: anchor } = &mut plan.review.comments[0].anchor.location else {
+        unreachable!()
+    };
+    anchor.revision = Some(2);
+
+    let mut expected = Vec::new();
+    for review in [commit(6), plan] {
+        let text = feedback_text(&review, &base, Some(items.as_ref())).await;
+        expected.push(text.unwrap());
+        delivery.deliver(review).await;
+    }
+    assert_eq!(*fake.texts.lock().unwrap(), expected);
+    assert!(expected.iter().all(|text| text.contains(base.as_str())));
+    assert!(
+        expected[1].contains("current revision 3"),
+        "{}",
+        expected[1]
+    );
 }

@@ -140,6 +140,10 @@ pub struct ReviewDoc {
     pub reviewers: BTreeMap<u64, ReviewerReady>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// How many submits this generation has had. A repeat of a reviewer's current submit isn't
+    /// counted. Stored only: API responses omit it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub submits: u64,
     /// Recent `Idempotency-Key` writes, oldest first. Stored only: API responses omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub idempotency: Vec<IdempotencyRecord>,
@@ -253,8 +257,11 @@ fn plan_route(path: &str) -> Option<&str> {
     (!plan.is_empty() && (prefix.is_empty() || prefix.ends_with('/')))
         .then(|| &path[prefix.len()..])
 }
-/// The response view of a stored document: everything except idempotency records and the plan
-/// access token.
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+/// The response view of a stored document: everything except the submit count, idempotency
+/// records and the plan access token.
 fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct Public<'a> {
@@ -277,6 +284,7 @@ fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result
         reviewers,
         created_at,
         updated_at,
+        submits: _,
         idempotency: _,
         access_token: _,
     } = doc;
@@ -422,10 +430,11 @@ mod tests {
     }
 
     #[test]
-    fn public_review_omits_idempotency_records_and_the_access_token() {
+    fn public_review_omits_what_is_only_stored() {
         let mut doc = test_support::doc();
         doc.access_token = Some(PlanToken::new("secret-token".into()));
         assert!(!format!("{doc:?}").contains("secret-token"));
+        doc.submits = 3;
         doc.idempotency.push(IdempotencyRecord {
             key: "k".into(),
             request: "r".into(),
@@ -434,9 +443,11 @@ mod tests {
         let public = public_review(&doc, serde_json::value::Serializer).unwrap();
         let stored = serde_json::to_value(&doc).unwrap();
         assert!(stored.get("idempotency").is_some());
+        assert_eq!(stored["submits"], 3);
         let mut expected = stored;
         expected.as_object_mut().unwrap().remove("idempotency");
         expected.as_object_mut().unwrap().remove("access_token");
+        expected.as_object_mut().unwrap().remove("submits");
         assert_eq!(public, expected);
         let version = serde_json::to_value(ReviewVersion {
             revision: 1,
