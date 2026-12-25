@@ -1365,6 +1365,21 @@ a.rv-file-item {
   color: var(--rv-accent);
 }
 
+.rv-attachment-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 0;
+  text-decoration: none;
+}
+
+.rv-attachment-link .rv-file-path {
+  color: var(--rv-accent);
+  text-decoration: underline;
+}
+
 .rv-attachment-image-wrap {
   padding: 12px;
   background: var(--rv-bg);
@@ -1374,6 +1389,7 @@ a.rv-file-item {
 }
 
 .rv-attachment-image {
+  display: block;
   max-width: 100%;
   max-height: 480px;
   border-radius: 6px;

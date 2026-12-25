@@ -366,6 +366,19 @@ test('hosted plan review: signed-out tokenized link under /review/ signs in and 
       .poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth))
       .toBeGreaterThan(0);
 
+    // On a phone-sized screen, the card's label and its preview both open the image itself.
+    const desktopSize = page.viewportSize();
+    await page.setViewportSize({ width: 375, height: 812 });
+    const imageCard = page.getByRole('region', { name: /^Attachment / }).filter({ has: image });
+    for (const target of [imageCard.getByText('opens in new tab', { exact: true }), image]) {
+      const [imageTab] = await Promise.all([context.waitForEvent('page'), target.click()]);
+      await imageTab.waitForLoadState();
+      expect(imageTab.url()).toBe(imageSrc);
+      expect(await imageTab.evaluate(() => document.contentType)).toBe('image/png');
+      await imageTab.close();
+    }
+    if (desktopSize) await page.setViewportSize(desktopSize);
+
     // The parent reads its own authenticated session.
     const parentSession = await page.evaluate(async (url) => {
       const response = await fetch(url, { credentials: 'include' });
