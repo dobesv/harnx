@@ -3,10 +3,10 @@
 mod control;
 pub use control::ReviewEvents;
 mod session;
-mod watch;
 
 use super::{
     api::{target::ReviewRoute, ReviewState},
+    bucket::{KeyWatch, Unavailable},
     model::ViewedVersion,
     unavailable, validation, ReviewStore,
 };
@@ -25,15 +25,14 @@ use axum::{
 use futures_util::stream;
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
-use watch::InvalidationWatch;
 
 pub(super) struct EventSession {
     api: ReviewState,
     route: ReviewRoute,
     headers: HeaderMap,
     grant: BrowserGrant,
-    review_watch: InvalidationWatch,
-    viewed_watch: InvalidationWatch,
+    review_watch: Box<dyn KeyWatch>,
+    viewed_watch: Box<dyn KeyWatch>,
     sender: mpsc::Sender<Event>,
     overflow: bool,
     reconcile_due: bool,
@@ -119,17 +118,17 @@ async fn open_watches(
     route: &ReviewRoute,
     user: u64,
     permit: Arc<OwnedSemaphorePermit>,
-) -> Result<(InvalidationWatch, InvalidationWatch)> {
+) -> Result<(Box<dyn KeyWatch>, Box<dyn KeyWatch>)> {
     let key = validation::target_key(&route.target)?;
     let viewed = ReviewStore::viewed_key(&route.target, route.generation()?, user)?;
     tokio::time::timeout(super::config::WATCH_TIMEOUT, async {
-        let review =
-            InvalidationWatch::open(&store.docs, &key, &store.client, permit.clone()).await?;
-        let viewed = InvalidationWatch::open(&store.viewed, &viewed, &store.client, permit).await?;
+        let review = store.docs.kv.watch(&key, permit.clone()).await?;
+        let viewed = store.viewed.kv.watch(&viewed, permit).await?;
         Ok((review, viewed))
     })
     .await
     .map_err(|_| unavailable())?
+    .map_err(|_: Unavailable| unavailable())
 }
 
 fn stream_headers(headers: &HeaderMap) -> HeaderMap {

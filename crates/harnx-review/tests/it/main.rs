@@ -11,6 +11,7 @@ mod git_provenance;
 #[path = "../support/github_objects.rs"]
 mod github_objects;
 mod installations;
+mod kv_contract;
 mod link;
 mod local_config;
 mod local_mode;

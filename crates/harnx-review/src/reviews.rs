@@ -3,6 +3,7 @@
 //! Shared current-state reviews. Storage revisions are concurrency tokens, never delivery cursors.
 
 pub mod api;
+pub mod bucket;
 mod events;
 pub(crate) mod feedback;
 pub mod idempotency;

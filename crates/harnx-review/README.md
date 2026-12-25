@@ -614,6 +614,10 @@ exact selection ready. The agent `reviews_feedback` tool exposes only currently 
 versions. Repeat reads don't consume feedback. Authenticated SSE carries invalidations,
 not annotation bodies, and watches same-user viewed state as well as shared feedback.
 
+Review documents, viewed state and session links are read and written through
+`reviews::bucket::KvBucket`. NATS is the only implementation. The contract any
+implementation must meet is `tests/it/kv_contract.rs`.
+
 See [review state API](docs/state-api.md) for exact routes/types, concurrency semantics,
 limits, unavailable-code behavior and reusable two-replica fixture. `runtime::router`
 composes every route behind the access mode's Origin/CSRF layer and one outer bounds layer. Extra service options:

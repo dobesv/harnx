@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
+    bucket::Entry,
     conflict, digest,
     model::{PutViewed, ViewedState, ViewedVersion, ViewedWithReview},
     storage::ReviewBucket,
@@ -10,7 +11,6 @@ use crate::{
     error::{Error, Result},
     model::ReviewTarget,
 };
-use async_nats::jetstream::kv;
 
 impl ReviewStore {
     pub(super) fn viewed_key(target: &ReviewTarget, generation: &str, user: u64) -> Result<String> {
@@ -72,11 +72,11 @@ impl ReviewStore {
 }
 fn decode_viewed(
     bucket: &ReviewBucket,
-    entry: Option<&kv::Entry>,
+    entry: Option<&Entry>,
     generation: &str,
     user: u64,
 ) -> Result<ViewedVersion> {
-    if let Some(entry) = entry.filter(|e| e.operation == kv::Operation::Put) {
+    if let Some(entry) = entry.filter(|e| e.is_live()) {
         let viewed: ViewedState = bucket.decode(entry)?;
         if viewed.generation != generation || viewed.github_user_id != user {
             return Err(super::unavailable());
