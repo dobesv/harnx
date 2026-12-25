@@ -1,4 +1,4 @@
-//! Mock upstream for shared NATS mode: a stateful Streamable-HTTP MCP server
+//! Mock upstream for shared NATS mode and the stdio reconnect tests: a stateful Streamable-HTTP MCP server
 //! that records the headers of every request, counts `tools/call` POSTs, can
 //! require credentials, can expire its session on the next tool POST, and can
 //! fail every `initialize` with an error echoing the presented
@@ -47,6 +47,9 @@ pub struct MockState {
     /// When set, the next session-bound `tools/call` POST is answered with
     /// 404 (session expired) and the flag clears.
     pub expire_next_tool_post: AtomicBool,
+    /// Taken by the next expired `tools/call` POST, which answers its 404
+    /// only once the sender fires or drops.
+    pub held_expiry: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub unauthorized: AtomicUsize,
     /// When set, `initialize` fails with a message echoing the request's
     /// `Authorization` header.
@@ -105,6 +108,20 @@ impl MockState {
             .lock()
             .unwrap()
             .push((name.to_ascii_lowercase(), value.to_owned()));
+    }
+
+    /// Expire the next session-bound `tools/call` POST, holding its 404 until
+    /// the returned sender fires. [`Self::held_expiry_taken`] tells when the
+    /// POST has arrived.
+    pub fn hold_next_expiry(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, held) = tokio::sync::oneshot::channel();
+        *self.held_expiry.lock().unwrap() = Some(held);
+        self.expire_next_tool_post.store(true, Ordering::SeqCst);
+        release
+    }
+
+    pub fn held_expiry_taken(&self) -> bool {
+        self.held_expiry.lock().unwrap().is_none()
     }
 
     pub fn last_call_header(&self, name: &str) -> Option<String> {
@@ -334,6 +351,12 @@ async fn guard(
         .and_then(|message| message["method"].as_str().map(str::to_owned));
     let is_tool_call = method.as_deref() == Some("tools/call");
     if let Some(status) = state.screen(&parts.headers, is_tool_call) {
+        let held = (status == StatusCode::NOT_FOUND)
+            .then(|| state.held_expiry.lock().unwrap().take())
+            .flatten();
+        if let Some(release) = held {
+            let _ = release.await;
+        }
         return status.into_response();
     }
     if method.as_deref() == Some("tools/list") {
@@ -356,6 +379,11 @@ pub struct MockUpstream {
 
 impl MockUpstream {
     pub async fn spawn() -> Result<Self> {
+        Self::spawn_on(tokio::net::TcpListener::bind("127.0.0.1:0").await?)
+    }
+
+    /// Serve on `listener`, with no memory of any earlier session.
+    pub fn spawn_on(listener: tokio::net::TcpListener) -> Result<Self> {
         let state = Arc::new(MockState::default());
         let handler = MockHandler {
             state: Arc::clone(&state),
@@ -379,7 +407,6 @@ impl MockUpstream {
                     guard,
                 ));
         let app = Router::new().nest_service("/mcp", mcp);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let (port, join) =
             crate::common::serve_test_app(listener, app, shutdown.clone(), "shared NATS upstream")?;
         Ok(Self {

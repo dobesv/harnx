@@ -74,7 +74,18 @@ The proxy never follows HTTP redirects, so the bearer token, `--header` values a
 
 ### Connection Lifecycle
 
-The upstream connection opens lazily, on the first request that needs it. Legacy clients connect at the `initialize` handshake as before; MCP 2026-07-28 discover-flow clients never send `initialize`, so their first `tools/list`, `tools/call`, `prompts/list`, or `resources/list` connects on demand. Concurrent first requests share one connection attempt, a failed attempt is retried on the next request, and shutdown cancels a connect that is still in progress. In this stdio proxy mode there is no deadline on the upstream handshake: if the upstream accepts the connection but never answers, requests block until shutdown. (Shared and native modes bound their connects instead: shared mode a 10-second budget per startup attempt, native mode a 30-second handshake budget and an 80-second credential-refresh budget, so a stalled upstream can't hold a startup or a per-user pool slot indefinitely.)
+The upstream connection opens lazily, on the first request that needs it. Legacy clients connect at the `initialize` handshake as before; MCP 2026-07-28 discover-flow clients never send `initialize`, so their first `tools/list`, `tools/call`, `prompts/list`, or `resources/list` connects on demand. Concurrent first requests share one connection attempt, a failed attempt is retried on the next request, and shutdown cancels a connect that is still in progress. In this stdio proxy mode the first connection has no deadline: if the upstream accepts it but never answers, requests block until shutdown. Later reconnects do have one: a request waits at most 10 seconds for a new connection, then fails with `timed out after 10 seconds`, and the next request tries again. (Shared and native modes bound their connects instead: shared mode a 10-second budget per startup attempt, native mode a 30-second handshake budget and an 80-second credential-refresh budget, so a stalled upstream can't hold a startup or a per-user pool slot indefinitely.)
+
+If the upstream restarts, expires the session or closes the connection, the proxy logs one `the upstream connection was lost` warning and opens a new connection on the next request. The request that found out gets an error and is not sent again, because the upstream may already have run it; retrying is the client's choice. Of the HTTP statuses, only a 404 to a request that carries a session ID counts as an expired session. Any other status, such as a 400, and an ordinary error from the upstream or one of its tools leave the connection open. While the upstream is down, each request returns a connection error. Once it is back, the first request may still fail if it is the one that finds the old session gone; the next one reconnects. The answer the client got to its own `initialize` doesn't change on a reconnect, so restart the proxy if the upstream comes back with different capabilities or instructions.
+
+Without `--oauth-token-url`, a failed connect or reconnect says why (connection refused, a DNS failure, an HTTP status), both to the client and on stderr. The proxy leaves the username, password and query string of `--url` out of that error. If the upstream's answer repeats one of them, or a `--bearer-token` or `--header` value, it becomes `[redacted]`, with these limits:
+
+- A username or a single query value shorter than 4 bytes stays when the upstream repeats it on its own.
+- Base64 copies are recognized only for values of at least 8 bytes. For the `Authorization: Basic` value that means `username:password` together.
+- The path of `--url` isn't treated as secret.
+- A `--header` without a colon is quoted whole in the configuration error, and so is a `--url` that can't be parsed unless it contains `?` or `@`.
+
+This covers connecting only: an error from a request on an open connection is passed to the client as it is. With `--oauth-token-url`, upstream error text is withheld in both cases; see [Client-credentials mode boundaries](#client-credentials-mode-boundaries).
 
 ## Installation
 
@@ -166,10 +177,13 @@ token exchange is part of each bounded, retried startup attempt (see
 acquisition are lazy: `--healthz-addr` can report ready as soon as the proxy
 starts listening, before OAuth flags, URLs, the secret file, or the token
 endpoint are checked. Configuration/URL validation and secret-file loading run
-on the first upstream MCP connect (before contacting either endpoint), and the
-first token exchange runs on the first authenticated upstream request. Each token exchange has a 30-second total deadline covering
-response headers and body (1 MiB cap); upstream MCP streams keep no request
-timeout.
+on every upstream MCP connect, before contacting either endpoint. A reconnect
+after a lost connection therefore picks up a rotated client secret or TLS file,
+and fails if one has become unreadable. Each connection starts with an empty
+token cache, so its first authenticated request runs a token exchange. Each token exchange has a 30-second total deadline covering
+response headers and body (1 MiB cap), and one that is part of a stdio
+reconnect also counts toward the reconnect's 10 seconds; upstream MCP streams
+keep no request timeout.
 
 If the token response includes `expires_in`, the server reuses the cached token
 and refreshes lazily inside the 60-second pre-expiry window on the same upstream

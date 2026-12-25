@@ -77,8 +77,8 @@ pub struct UpstreamState {
     /// 404, the way a server that lost the session does. Only meaningful on
     /// the stateful spawn, which issues session ids at all.
     pub expire_sessions: AtomicBool,
-    /// When set, the upstream `initialize` handler (and every automatic
-    /// session re-initialization) answers with a JSON-RPC error echoing the
+    /// When set, the upstream `initialize` handler (including for a
+    /// reconnect after a lost session) answers with a JSON-RPC error echoing the
     /// presented bearer token in both message and structured data.
     pub fail_initialize: AtomicBool,
     pub valid_tokens: Mutex<HashSet<String>>,
@@ -261,7 +261,7 @@ impl CcHandler {
     /// With `fail_initialize` set, the handshake error. It echoes the
     /// presented credential in the message and in structured data, so the
     /// outward-boundary tests have two distinct sentinels to trace (B1
-    /// re-initialization, B9 first initialize).
+    /// reconnect after a lost session, B9 first initialize).
     fn handshake_failure(&self, context: &RequestContext<RoleServer>) -> Option<ErrorData> {
         if !self.state.fail_initialize.load(Ordering::SeqCst) {
             return None;
@@ -381,8 +381,8 @@ fn simulated_upstream_failure(
         return Some(Redirect::temporary("/leak?carrying=bearer").into_response());
     }
     // Simulate a server that lost the session: a session-bound POST gets
-    // 404, which the rmcp client reads as SessionExpired and answers with an
-    // automatic re-initialization.
+    // 404, which the rmcp client reports as SessionExpired; the proxy then
+    // reconnects on the next request.
     if state.expire_sessions.load(Ordering::SeqCst)
         && req.method() == axum::http::Method::POST
         && req.headers().contains_key("mcp-session-id")
@@ -486,9 +486,8 @@ impl ClientCredentialsUpstream {
     }
 
     /// A stateful upstream: the MCP service issues real session ids, so a
-    /// test can expire a session (guard-level 404) and drive the rmcp
-    /// client's automatic session recovery, whose failure surfaces through
-    /// the B1 outward boundary.
+    /// test can expire a session (guard-level 404) and make the proxy
+    /// reconnect, whose failure surfaces through the B1 outward boundary.
     pub async fn spawn_stateful() -> Self {
         Self::spawn_inner("127.0.0.1:0", TokenMode::Issue, 3600, false, true).await
     }
@@ -736,7 +735,7 @@ where
 /// Builds the shared upstream app: token endpoint, redirect leak target and
 /// the auth-guarded Streamable-HTTP MCP service, over the given session
 /// manager (`NeverSessionManager` keeps the stateless default; the stateful
-/// tests pass `LocalSessionManager` so session recovery can be driven).
+/// tests pass `LocalSessionManager` so they can expire a session).
 /// `legacy_protocol` negotiates a pre-2026-07-28 version and re-enables
 /// `legacy_session_mode`, the only combination that issues real session
 /// ids.

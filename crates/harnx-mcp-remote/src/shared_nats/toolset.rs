@@ -5,16 +5,15 @@ use async_trait::async_trait;
 use harnx_toolset::{ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolSpec, Toolset};
 use harnx_toolset_server::result_limits::ResultLimits;
 use rmcp::service::ServiceError;
-use rmcp::transport::streamable_http_client::StreamableHttpError;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::upstream::{oauth_connect_detail, Catalog, ConnectError, SharedUpstream};
 use super::SESSION_LOST_MESSAGE;
-use crate::authenticated_http::SafeHttpError;
 use crate::message_patches::MessagePatches;
 use crate::native::toolset::transport::{dispatch_call, patched_result, CallFailure};
 use crate::server::{oauth_proxy_error, safe_tool_error};
+use crate::session_loss::session_lost;
 
 /// What a client-credentials caller sees when the upstream asks for input.
 /// The upstream's own text (message, schema, request keys) is withheld.
@@ -174,33 +173,6 @@ impl SharedToolset {
     }
 }
 
-/// Whether a call failure means the upstream session is gone: the transport
-/// closed, or the upstream answered a request on this session with 404
-/// (expired session). rmcp reports an expired session on the POST itself as
-/// a transport send error, and on an interrupted response stream as an
-/// internal JSON-RPC error with a fixed message.
-fn session_lost(error: &ServiceError) -> bool {
-    match error {
-        ServiceError::TransportClosed => true,
-        ServiceError::TransportSend(transport) => matches!(
-            transport
-                .error
-                .as_ref()
-                .downcast_ref::<StreamableHttpError<SafeHttpError>>(),
-            Some(
-                StreamableHttpError::SessionExpired
-                    | StreamableHttpError::TransportChannelClosed
-                    | StreamableHttpError::UnexpectedEndOfStream
-            )
-        ),
-        ServiceError::McpError(error) => {
-            error.code == rmcp::model::ErrorCode::INTERNAL_ERROR
-                && error.message.starts_with("Session expired")
-        }
-        _ => false,
-    }
-}
-
 #[async_trait]
 impl Toolset for SharedToolset {
     fn instructions_template(&self) -> Option<String> {
@@ -261,7 +233,6 @@ mod tests {
     use crate::authenticated_http::AuthenticatedHttp;
     use crate::native::upstream_auth::StaticHeaderAuth;
     use crate::transport::SharedUpstreamParts;
-    use rmcp::model::ErrorData;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
     use std::sync::Arc;
 
@@ -617,20 +588,5 @@ mod tests {
         assert!(value.get("_meta").is_none(), "{value}");
         assert!(value.get("structuredContent").is_none(), "{value}");
         assert!(!value.to_string().contains(BEARER), "{value}");
-    }
-
-    #[test]
-    fn expired_session_errors_count_as_session_loss() {
-        harnx_core::require_nextest();
-        assert!(session_lost(&ServiceError::TransportClosed));
-        assert!(session_lost(&ServiceError::McpError(
-            ErrorData::internal_error("Session expired (HTTP 404)", None)
-        )));
-        assert!(!session_lost(&ServiceError::McpError(
-            ErrorData::internal_error("boom", None)
-        )));
-        assert!(!session_lost(&ServiceError::McpError(
-            ErrorData::invalid_params("Session expired", None)
-        )));
     }
 }

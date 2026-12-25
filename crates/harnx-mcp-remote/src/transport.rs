@@ -16,12 +16,23 @@ use harnx_http_auth::{
     tls::{credentialed_client_builder, TlsPaths},
 };
 
+/// Every transport config in this crate's shared and stdio modes starts here.
+///
+/// A request that hit an expired session may already have run upstream, and
+/// rmcp's default session recovery would POST it again. Both modes reconnect
+/// on the next request instead, so the failed one is never replayed.
+fn no_replay_config(uri: &str) -> StreamableHttpClientTransportConfig {
+    let mut config = StreamableHttpClientTransportConfig::with_uri(uri);
+    config.reinit_on_expired_session = false;
+    config
+}
+
 fn config_from_cli(cli: &Cli) -> Result<StreamableHttpClientTransportConfig> {
     let parsed_url = Url::parse(cli.url.as_str())
         .with_context(|| format!("invalid remote MCP URL: {}", cli.url))?;
     ensure_bearer_transport_is_secure(&parsed_url, cli.bearer_token.is_some(), cli.insecure)?;
 
-    let mut config = StreamableHttpClientTransportConfig::with_uri(cli.url.as_str());
+    let mut config = no_replay_config(cli.url.as_str());
     config.auth_header = cli.bearer_token.clone();
     config.custom_headers = parse_custom_headers(&cli.header)?;
 
@@ -149,17 +160,24 @@ pub(crate) struct SharedUpstreamParts {
 /// [`StaticHeaderAuth`], so the authenticated adapter stamps them on each
 /// request and redaction covers every configured value.
 pub(crate) async fn build_shared_upstream(cli: &Cli) -> Result<SharedUpstreamParts> {
-    let mut parts = if cli.oauth_token_url.is_some() {
-        client_credentials_parts(cli).await?
+    if cli.oauth_token_url.is_some() {
+        client_credentials_parts(cli).await
     } else {
-        static_credential_parts(cli).await?
-    };
-    // A tool call that hit an expired session may already have run upstream;
-    // rmcp's default session recovery would POST it again. Shared mode
-    // reconnects on the next call instead, so the failed call is never
-    // replayed.
-    parts.config.reinit_on_expired_session = false;
-    Ok(parts)
+        static_credential_parts(cli).await
+    }
+}
+
+fn take_static_auth(config: &mut StreamableHttpClientTransportConfig) -> Result<StaticHeaderAuth> {
+    StaticHeaderAuth::new(
+        config.auth_header.take().as_deref(),
+        std::mem::take(&mut config.custom_headers),
+    )
+}
+
+/// The configured bearer token and `--header` values, in every form shared
+/// mode redacts.
+pub(crate) fn static_credential_secrets(cli: &Cli) -> Result<Vec<String>> {
+    Ok(take_static_auth(&mut config_from_cli(cli)?)?.into_secrets())
 }
 
 /// Shared-mode parts for every mode but client credentials: the bearer
@@ -167,11 +185,7 @@ pub(crate) async fn build_shared_upstream(cli: &Cli) -> Result<SharedUpstreamPar
 /// [`StaticHeaderAuth`].
 async fn static_credential_parts(cli: &Cli) -> Result<SharedUpstreamParts> {
     let mut config = config_from_cli(cli)?;
-    let auth = StaticHeaderAuth::new(
-        config.auth_header.take().as_deref(),
-        std::mem::take(&mut config.custom_headers),
-    )?;
-    let auth: Arc<dyn UpstreamAuth> = Arc::new(auth);
+    let auth: Arc<dyn UpstreamAuth> = Arc::new(take_static_auth(&mut config)?);
     Ok(SharedUpstreamParts {
         http: AuthenticatedHttp {
             http: plain_http_client(cli).await?,
@@ -191,8 +205,8 @@ async fn static_credential_parts(cli: &Cli) -> Result<SharedUpstreamParts> {
 // and must never reach logs or stderr.
 
 /// Which connect branch `RemoteProxyServer::connect` serves through: the
-/// unchanged plain proxy transport, or the auth-adapter transport behind the
-/// client-credentials provider.
+/// plain transport over a bare HTTP client, or the auth-adapter transport
+/// behind the client-credentials provider.
 pub(crate) enum UpstreamTransport {
     Plain(StreamableHttpClientTransport<reqwest::Client>),
     Authenticated(StreamableHttpClientTransport<AuthenticatedHttp>),
@@ -405,7 +419,7 @@ async fn client_credentials_parts(cli: &Cli) -> Result<SharedUpstreamParts> {
 /// validated endpoint that passed every preflight check above — never the
 /// raw CLI string.
 fn oauth_transport_config(cli: &Cli, mcp: &Url) -> Result<StreamableHttpClientTransportConfig> {
-    let mut config = StreamableHttpClientTransportConfig::with_uri(mcp.as_str());
+    let mut config = no_replay_config(mcp.as_str());
     config.auth_header = None;
     config.custom_headers = parse_custom_headers(&cli.header)?;
     if cli.strict_session {

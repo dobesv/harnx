@@ -174,6 +174,11 @@ impl StaticHeaderAuth {
         })
     }
 
+    /// Every form of the configured credentials that [`Self::redact`] removes.
+    pub(crate) fn into_secrets(self) -> Vec<String> {
+        self.secrets
+    }
+
     fn bearer_header(token: &str) -> Result<HeaderValue> {
         HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| anyhow::anyhow!(INVALID_BEARER_MESSAGE))
