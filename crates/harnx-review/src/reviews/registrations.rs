@@ -8,15 +8,18 @@
 //! valid for the session incarnation it was written for (`session_created_at`): a session deleted
 //! and recreated under the same id must link again. Rows expire with review retention.
 
-use super::{storage::ReviewBucket, unavailable, validation};
-use crate::{error::Result, model::ReviewTarget};
-use async_nats::jetstream::{
-    self,
-    kv::{self, Operation},
+use super::{
+    bucket::{
+        nats::{BucketPolicy, NatsBucket},
+        Entry, KvBucket,
+    },
+    storage::{ReviewBucket, BUCKET_BYTES},
+    unavailable, validation,
 };
-use harnx_nats_common::leader_reads;
+use crate::{error::Result, model::ReviewTarget};
+use async_nats::jetstream;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub const BUCKET: &str = "harnx_review_registrations";
 const RECORD_BYTES: usize = 4 * 1024;
@@ -54,7 +57,6 @@ pub enum Route {
 
 pub struct Registrations {
     bucket: ReviewBucket,
-    js: jetstream::Context,
 }
 
 impl Registrations {
@@ -63,11 +65,21 @@ impl Registrations {
         replicas: usize,
         retention: Duration,
     ) -> anyhow::Result<Self> {
-        let bucket = ReviewBucket::open(js, BUCKET, retention, RECORD_BYTES, replicas).await?;
-        Ok(Self {
-            bucket,
-            js: js.clone(),
-        })
+        let policy = BucketPolicy {
+            ttl: retention,
+            record_bytes: RECORD_BYTES,
+            bucket_bytes: BUCKET_BYTES,
+            replicas,
+        };
+        let bucket = NatsBucket::open(js, BUCKET, policy).await?;
+        Ok(Self::with_bucket(Arc::new(bucket)))
+    }
+
+    /// Session links kept in `bucket`, which must expire rows with review retention.
+    pub fn with_bucket(bucket: Arc<dyn KvBucket>) -> Self {
+        Self {
+            bucket: ReviewBucket::new(bucket, RECORD_BYTES),
+        }
     }
 
     /// `r.<repo_id>.pushed.<head_sha>.s.<storage_key>`; callers validate the parts.
@@ -106,7 +118,7 @@ impl Registrations {
         let value = serde_json::to_vec(row).map_err(|_| crate::error::Error::internal())?;
         self.bucket
             .kv
-            .put(key, value.into())
+            .put(&key, value.into())
             .await
             .map_err(|_| unavailable())?;
         Ok(())
@@ -136,7 +148,7 @@ impl Registrations {
         let entry = self.bucket.entry(key).await?;
         // Deletes and MaxAge expiry leave markers behind; those rows are gone.
         entry
-            .filter(|entry| entry.operation == Operation::Put)
+            .filter(Entry::is_live)
             .map(|entry| self.bucket.decode(&entry))
             .transpose()
     }
@@ -155,11 +167,7 @@ impl Registrations {
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<Registration>> {
-        let filter = format!("{SUBJECT_PREFIX}{prefix}*");
-        let subjects = leader_reads::subjects(&self.js, &format!("KV_{BUCKET}"), &filter)
-            .await
-            .map_err(|_| unavailable())?;
-        let keys = keys_of(subjects.keys());
+        let keys = self.bucket.keys(prefix).await?;
         let entries =
             futures_util::future::join_all(keys.iter().map(|key| self.bucket.entry(key))).await;
         Ok(keys
@@ -170,7 +178,7 @@ impl Registrations {
     }
 
     /// The row in a live entry, or `None` for a deleted, unreadable or failed read.
-    fn row(&self, key: &str, entry: Result<Option<kv::Entry>>) -> Option<Registration> {
+    fn row(&self, key: &str, entry: Result<Option<Entry>>) -> Option<Registration> {
         let entry = match entry {
             Ok(entry) => entry?,
             Err(error) => {
@@ -181,7 +189,7 @@ impl Registrations {
                 return None;
             }
         };
-        if entry.operation != Operation::Put {
+        if !entry.is_live() {
             return None;
         }
         let row = self.bucket.decode(&entry).ok();
@@ -190,14 +198,4 @@ impl Registrations {
         }
         row
     }
-}
-
-/// Subject prefix of the bucket's keys: `$KV.` + [`BUCKET`] + `.`.
-const SUBJECT_PREFIX: &str = "$KV.harnx_review_registrations.";
-
-fn keys_of<'a>(subjects: impl Iterator<Item = &'a String>) -> Vec<String> {
-    subjects
-        .filter_map(|subject| subject.strip_prefix(SUBJECT_PREFIX))
-        .map(str::to_owned)
-        .collect()
 }

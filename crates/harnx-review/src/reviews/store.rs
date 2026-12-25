@@ -1,26 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{config::CAS_ATTEMPTS, ReviewEvents, ReviewPolicy};
 use super::{
+    bucket::{
+        nats::{BucketPolicy, NatsBucket},
+        KvBucket,
+    },
     conflict, gone,
     model::{PlanToken, ReviewDoc, ReviewVersion},
     random_id,
-    storage::{ReviewBucket, REVIEW_BYTES, VIEWED_BYTES},
+    storage::{ReviewBucket, BUCKET_BYTES, REVIEW_BYTES, VIEWED_BYTES},
     validation::target_key,
 };
+use super::{config::CAS_ATTEMPTS, ReviewEvents, ReviewPolicy};
 use crate::{
     error::{Error, Result},
     model::{Repository, ReviewTarget},
 };
-use async_nats::jetstream::{self, kv};
 use chrono::Utc;
-use futures_util::StreamExt;
 use std::sync::{Arc, OnceLock};
 
 pub struct ReviewStore {
     pub(super) docs: ReviewBucket,
     pub(super) viewed: ReviewBucket,
-    pub(super) client: async_nats::Client,
     pub(super) policy: ReviewPolicy,
     pub events: ReviewEvents,
     /// Set once the `reviews` toolset is open: submits then prompt the linked sessions.
@@ -28,31 +29,39 @@ pub struct ReviewStore {
 }
 impl ReviewStore {
     pub async fn open(
-        js: &jetstream::Context,
+        js: &async_nats::jetstream::Context,
         replicas: usize,
         policy: ReviewPolicy,
     ) -> anyhow::Result<Arc<Self>> {
+        // Checked again in `with_buckets`; an invalid policy must not create any bucket.
         policy.validate()?;
-        let docs = ReviewBucket::open(
-            js,
-            "harnx_review_documents",
-            policy.retention,
-            REVIEW_BYTES,
-            replicas,
-        )
-        .await?;
-        let viewed = ReviewBucket::open(
-            js,
-            "harnx_review_viewed",
-            policy.retention,
-            VIEWED_BYTES,
-            replicas,
-        )
-        .await?;
+        let open = |name, record_bytes| {
+            NatsBucket::open(
+                js,
+                name,
+                BucketPolicy {
+                    ttl: policy.retention,
+                    record_bytes,
+                    bucket_bytes: BUCKET_BYTES,
+                    replicas,
+                },
+            )
+        };
+        let docs = open("harnx_review_documents", REVIEW_BYTES).await?;
+        let viewed = open("harnx_review_viewed", VIEWED_BYTES).await?;
+        Self::with_buckets(Arc::new(docs), Arc::new(viewed), policy)
+    }
+    /// A store over already open buckets, whatever implements them. Both must expire records
+    /// after `policy.retention`.
+    pub fn with_buckets(
+        docs: Arc<dyn KvBucket>,
+        viewed: Arc<dyn KvBucket>,
+        policy: ReviewPolicy,
+    ) -> anyhow::Result<Arc<Self>> {
+        policy.validate()?;
         Ok(Arc::new(Self {
-            docs,
-            viewed,
-            client: js.client(),
+            docs: ReviewBucket::new(docs, REVIEW_BYTES),
+            viewed: ReviewBucket::new(viewed, VIEWED_BYTES),
             events: ReviewEvents::new(policy.max_streams),
             policy,
             delivery: OnceLock::new(),
@@ -68,7 +77,7 @@ impl ReviewStore {
             .docs
             .entry(&target_key(target)?)
             .await?
-            .filter(|e| e.operation == kv::Operation::Put)
+            .filter(|e| e.is_live())
         else {
             return Ok(None);
         };
@@ -134,7 +143,7 @@ impl ReviewStore {
         let key = target_key(target)?;
         for _ in 0..CAS_ATTEMPTS {
             let entry = self.docs.entry(&key).await?;
-            if let Some(entry) = entry.as_ref().filter(|e| e.operation == kv::Operation::Put) {
+            if let Some(entry) = entry.as_ref().filter(|e| e.is_live()) {
                 let doc: ReviewDoc = self.docs.decode(entry)?;
                 if !self.expired(&doc) {
                     if doc.target != *target {
@@ -245,20 +254,8 @@ impl ReviewStore {
     }
     /// Maintenance only deletes the revision it inspected; reads/heartbeats never renew retention.
     pub async fn sweep(&self) -> Result<()> {
-        let mut keys = self
-            .docs
-            .kv
-            .keys()
-            .await
-            .map_err(|_| super::unavailable())?;
-        while let Some(key) = keys.next().await {
-            let key = key.map_err(|_| super::unavailable())?;
-            let Some(entry) = self
-                .docs
-                .entry(&key)
-                .await?
-                .filter(|e| e.operation == kv::Operation::Put)
-            else {
+        for key in self.docs.keys("").await? {
+            let Some(entry) = self.docs.entry(&key).await?.filter(|e| e.is_live()) else {
                 continue;
             };
             match self.docs.decode::<ReviewDoc>(&entry) {
