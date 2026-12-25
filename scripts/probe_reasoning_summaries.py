@@ -6,7 +6,7 @@ Usage (from checkout root, OUTSIDE the agent sandbox):
     python3 scripts/probe_reasoning_summaries.py
     python3 scripts/probe_reasoning_summaries.py --dry-run
     python3 scripts/probe_reasoning_summaries.py openai:gpt-5.6-sol codex:gpt-5.6-sol:high
-    python3 scripts/probe_reasoning_summaries.py bedrock-converse:us.anthropic.claude-sonnet-5-5:thinking
+    python3 scripts/probe_reasoning_summaries.py bedrock-converse:us.anthropic.claude-sonnet-5-6:thinking
     python3 scripts/probe_reasoning_summaries.py --reanalyze probe-report-20261014T072233342919Z
 
 The script rebuilds both binaries before probing (Cargo normally reuses the build

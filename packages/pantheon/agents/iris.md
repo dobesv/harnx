@@ -4,7 +4,7 @@ model: gemini:gemini-helium
 model_fallbacks:
 - codex:gpt-6.1-terra
 - openai:gpt-6.1-terra
-- claude:claude-sonnet-5-5
+- claude:claude-sonnet-5-6
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
 max_compactions_without_input: 30

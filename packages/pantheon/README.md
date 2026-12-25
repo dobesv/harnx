@@ -85,7 +85,7 @@ agents:
 | Agent | Model | Best For |
 |-------|-------|----------|
 | `hermes` | gpt-6-luna | Quick fixes, one-liners, config tweaks, mechanical chores |
-| `arachne` | claude-sonnet-5-5 | Well-specified changes that follow existing patterns, test fixes, dependency updates |
+| `arachne` | claude-sonnet-5-6 | Well-specified changes that follow existing patterns, test fixes, dependency updates |
 | `hephaestus` | claude-opus-5-6 | The default implementer: work that needs judgment, large refactors, migrations, hard debugging |
 | `plato` | gpt-6.2-astra:max | Architecture, data modeling, complex algorithms |
 | `iris` | gemini-helium | UI, frontend, visual engineering |

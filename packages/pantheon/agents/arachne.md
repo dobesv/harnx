@@ -1,6 +1,6 @@
 ---
 role: subagent
-model: claude:claude-sonnet-5-5
+model: claude:claude-sonnet-5-6
 model_fallbacks:
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol

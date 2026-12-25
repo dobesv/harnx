@@ -12,7 +12,7 @@ Add an optional `experiment` block to an agent's YAML front matter:
 experiment:
   label: prompt-v2
   patches:
-    - '.model = "claude:claude-sonnet-5-5"'
+    - '.model = "claude:claude-sonnet-5-6"'
     - '.instructions = "Review diffs for correctness first, then style."'
 ```
 

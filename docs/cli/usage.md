@@ -184,7 +184,7 @@ Common flags:
 harnx-serve --addr 0.0.0.0:8000
 harnx-serve --public-url https://harnx.example.com
 harnx-serve --public-url https://harnx.example.com --attachment-base https://harnx-files.example/ --attachment-addr 0.0.0.0:8001 --attachment-secret-file /run/secrets/attachment
-harnx-serve --model claude:claude-sonnet-5-5
+harnx-serve --model claude:claude-sonnet-5-6
 harnx-serve --dry-run
 harnx-serve --agent-variable env production --agent-variable debug true
 ```

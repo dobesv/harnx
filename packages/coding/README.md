@@ -8,7 +8,7 @@ multi-agent orchestration overhead.
 
 | Agent | Model | Role |
 |-------|-------|------|
-| `coder` | claude-sonnet-5-5 | Main coding assistant |
+| `coder` | claude-sonnet-5-6 | Main coding assistant |
 | `compact-coder` | gpt-6-luna | Context compaction for long sessions |
 
 See [compaction prompt design](../../docs/agents/prompts.md#compaction-prompt-design)
@@ -47,7 +47,7 @@ OpenAI API model:
 
 | Agent | Ordered model chain |
 |-------|---------------------|
-| `coder` | Sonnet 5.5 → Codex Sol 6.2 → OpenAI Sol 6.2 → Gemini Helium → Bedrock GLM 5.3 |
+| `coder` | Sonnet 5.6 → Codex Sol 6.2 → OpenAI Sol 6.2 → Gemini Helium → Bedrock GLM 5.3 |
 | `compact-coder` | Codex Luna → OpenAI Luna → Bedrock Luna → Gemini 3.5 Flash-Lite → Haiku 5.5 |
 
 Sol 6.2 preserves coding quality when Sonnet is unavailable; Luna and Flash-Lite
