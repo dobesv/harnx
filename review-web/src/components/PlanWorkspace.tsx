@@ -2490,6 +2490,22 @@ export function PlanWorkspace({
                   Boolean(openAttachmentComposers[attachment.url]) ||
                   (drafts[aDraftKey]?.length ?? 0) > 0;
                 const label = shortCidLabel(attachment.url);
+                const openHref = attachmentOpenHref(attachment);
+                const summary = (
+                  <>
+                    <span className="rv-file-path" title={attachment.url}>
+                      {label}
+                    </span>{' '}
+                    <span className="rv-sha-meta">
+                      {attachment.mime_type ?? 'unknown type'} · {formatByteSize(attachment.size)}
+                    </span>{' '}
+                    <span
+                      className={openHref ? 'rv-badge rv-badge-context' : 'rv-badge rv-badge-muted'}
+                    >
+                      {attachmentBadgeLabel(attachment)}
+                    </span>
+                  </>
+                );
 
                 return (
                   <section
@@ -2503,22 +2519,18 @@ export function PlanWorkspace({
                     <header className="rv-file-header">
                       <div className="rv-file-header-left">
                         <span className="rv-file-status-tag">Attachment</span>
-                        <span className="rv-file-path" title={attachment.url}>
-                          {label}
-                        </span>
-                        <span className="rv-sha-meta">
-                          {attachment.mime_type ?? 'unknown type'} ·{' '}
-                          {formatByteSize(attachment.size)}
-                        </span>
-                        <span
-                          className={
-                            attachmentShown(attachment) && attachment.preview !== 'none'
-                              ? 'rv-badge rv-badge-context'
-                              : 'rv-badge rv-badge-muted'
-                          }
-                        >
-                          {attachmentBadgeLabel(attachment)}
-                        </span>
+                        {openHref ? (
+                          <a
+                            className="rv-attachment-link"
+                            href={openHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {summary}
+                          </a>
+                        ) : (
+                          summary
+                        )}
                         {attComments.length > 0 && (
                           <span className="rv-count-pill">
                             {attComments.length} comment{attComments.length === 1 ? '' : 's'}
@@ -2547,16 +2559,17 @@ export function PlanWorkspace({
                       composerOpen ||
                       attComments.length > 0) && (
                       <div className="rv-file-body">
-                        {attachmentShown(attachment) &&
-                        attachment.preview === 'image' &&
-                        attachment.href ? (
+                        {openHref && attachment.preview === 'image' ? (
                           <div className="rv-attachment-image-wrap">
-                            <img
-                              key={refreshNonce}
-                              className="rv-attachment-image"
-                              src={attachment.href}
-                              alt={`Attachment preview for ${label}`}
-                            />
+                            <a href={openHref} target="_blank" rel="noopener noreferrer">
+                              <img
+                                key={refreshNonce}
+                                className="rv-attachment-image"
+                                src={openHref}
+                                alt={`Attachment preview for ${label}`}
+                              />
+                              <span className="rv-sr-only"> (opens in new tab)</span>
+                            </a>
                           </div>
                         ) : !(attachmentShown(attachment) && attachment.preview === 'html') ? (
                           <div className="rv-placeholder-box">
@@ -2883,13 +2896,17 @@ function attachmentShown(att: AttachmentView): boolean {
   return att.eligible && att.href !== null;
 }
 
+/** Where the attachment's card links to, or null when the browser can't show it. */
+function attachmentOpenHref(att: AttachmentView): string | null {
+  return attachmentShown(att) && att.preview !== 'none' ? att.href : null;
+}
+
 function attachmentsNotConfigured(att: AttachmentView): boolean {
   return att.eligible && att.href === null;
 }
 
 function attachmentBadgeLabel(att: AttachmentView): string {
-  if (attachmentShown(att) && att.preview === 'html') return 'opens in new tab';
-  if (attachmentShown(att) && att.preview === 'image') return 'image preview';
+  if (attachmentOpenHref(att)) return 'opens in new tab';
   if (attachmentsNotConfigured(att)) return 'not configured';
   if (att.reason === 'unavailable') return 'unavailable';
   return 'metadata only';
@@ -2923,6 +2940,6 @@ function attachmentUnavailableMessage(att: AttachmentView, maxBytes: number): st
       return `Size ${formatByteSize(att.size)} exceeds the ${formatByteSize(maxBytes)} preview limit.`;
     case 'no_preview':
     default:
-      return `MIME type "${att.mime_type ?? 'unknown'}" is shown as metadata only; only text/html (opens in new tab) and raster images (PNG, JPEG, GIF, WebP) are supported.`;
+      return `MIME type "${att.mime_type ?? 'unknown'}" is shown as metadata only; only text/html and raster images (PNG, JPEG, GIF, WebP) are supported.`;
   }
 }

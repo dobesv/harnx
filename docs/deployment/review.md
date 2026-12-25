@@ -1270,7 +1270,7 @@ Limits and requirements:
   public base's (another port isn't enough). Prefer a separate registrable domain
   (`review-attachments.example` rather than `files.review.example`): a sibling subdomain can set
   cookies for the shared parent domain, which could shadow the review cookie. JPEG, PNG, GIF and
-  WebP show inline as `<img>` previews; `text/html` opens in a new tab with its scripts running
+  WebP show inline as `<img>` previews that open full size in a new tab; `text/html` opens in a new tab with its scripts running
   in a sandboxed, opaque origin (no cookies, no storage, no access to the review site). SVG and
   all other types show metadata only, and attachments over 8 MiB are listed but not served.
   Attachment URLs hold a per-generation credential rather than the token: anyone with one can

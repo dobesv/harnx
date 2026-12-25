@@ -751,7 +751,10 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     // Attachment cards: no embedded HTML iframe, eligible HTML sidebar opens in new tab, <img> and metadata fallback remain
     expect(screen.queryByTitle(/HTML preview for/i)).toBeNull();
     const htmlCard = screen.getByRole('region', { name: /Attachment .*b9756446/i });
-    expect(within(htmlCard).getByText('opens in new tab')).toBeInTheDocument();
+    const htmlCardLink = within(htmlCard).getByRole('link', { name: /b9756446.*opens in new tab/i });
+    expect(htmlCardLink).toHaveAttribute('target', '_blank');
+    expect(htmlCardLink).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(htmlCardLink).toHaveAttribute('href', HTML_HREF);
     expect(within(htmlCard).queryByText('sandboxed preview')).toBeNull();
     expect(within(htmlCard).queryByText(/Preview not available/i)).toBeNull();
     expect(within(htmlCard).getByRole('button', { name: 'Comment on attachment' })).toBeInTheDocument();
@@ -759,8 +762,22 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     expect(htmlSidebarLink).toHaveAttribute('target', '_blank');
     expect(htmlSidebarLink).toHaveAttribute('rel', 'noopener noreferrer');
     expect(htmlSidebarLink).toHaveAttribute('href', HTML_HREF);
-    expect(screen.getByAltText(/Attachment preview for/i)).toHaveAttribute('src', PNG_HREF);
-    expect(screen.getByText('Attachment exceeds preview size limit')).toBeInTheDocument();
+    const preview = screen.getByAltText(/Attachment preview for/i);
+    expect(preview).toHaveAttribute('src', PNG_HREF);
+    const imageCard = preview.closest('section') as HTMLElement;
+    const imageLinks = within(imageCard).getAllByRole('link');
+    expect(imageLinks).toHaveLength(2);
+    expect(imageLinks[0]).toHaveTextContent('opens in new tab');
+    expect(imageLinks[1]).toContainElement(preview);
+    for (const link of imageLinks) {
+      expect(link).toHaveAttribute('href', PNG_HREF);
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    }
+    const refusedCard = screen
+      .getByText('Attachment exceeds preview size limit')
+      .closest('section') as HTMLElement;
+    expect(within(refusedCard).queryByRole('link')).toBeNull();
 
     // Source / Rendered toggle strips front matter in Rendered mode
     const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });

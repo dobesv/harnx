@@ -100,6 +100,15 @@ test('local-mode plan review opens linked URL, opens HTML attachments directly v
       // Mobile viewport: activating HTML sidebar link opens new tab, closes drawer, and restores focus to Items button;
       // activating a sidebar item button retains card-focus path
       await page.setViewportSize({ width: 375, height: 812 });
+      // The sidebar is hidden here, so the attachment card itself has to open the attachment.
+      const [cardTab] = await Promise.all([
+        context.waitForEvent('page'),
+        attachmentCard.getByText('opens in new tab').click(),
+      ]);
+      cardTab.on('pageerror', (err) => pageErrors.push(String(err)));
+      await cardTab.waitForLoadState();
+      await expect(cardTab.locator('#mockup-text')).toHaveText('Interactive HTML mockup content');
+      await cardTab.close();
       const itemsButton = page.getByRole('button', { name: /Show plan items sidebar/i });
       await itemsButton.click();
       await expect(page.locator('#rv-plan-sidebar')).toHaveClass(/is-open/);
