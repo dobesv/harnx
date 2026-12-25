@@ -9,13 +9,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use std::time::Instant;
 
-const SCROLL_PAGE_LINES: u16 = 10;
 const NOTE_HEIGHT: u16 = 3;
-const BORDERS_HEIGHT: usize = 2;
 const BODY_COLUMNS: u16 = 80;
 
 // qual:allow(coupling, oi) reason: "Rendering and key handling extend the shared Tui, following the per-concern module split."
@@ -97,11 +94,11 @@ impl Tui {
                 return;
             }
             (KeyCode::PageUp, _) => {
-                state.scroll = state.scroll.saturating_sub(SCROLL_PAGE_LINES);
+                state.scroll.page_up();
                 return;
             }
             (KeyCode::PageDown, _) => {
-                state.scroll = state.scroll.saturating_add(SCROLL_PAGE_LINES);
+                state.scroll.page_down();
                 return;
             }
             _ => {}
@@ -165,40 +162,18 @@ impl Tui {
     }
 }
 
-pub(crate) fn surface_modal_height(width: u16, state: &SurfaceActionModal) -> u16 {
-    let body = surface_body(state);
-    let height = Paragraph::new(body)
-        .wrap(Wrap { trim: false })
-        .line_count(width.saturating_sub(2).max(1));
-    let footer = surface_footer(state);
-    let footer_height = Paragraph::new(footer)
-        .wrap(Wrap { trim: false })
-        .line_count(width.saturating_sub(2).max(1));
-    u16::try_from(
-        height
-            .saturating_add(footer_height)
-            .saturating_add(usize::from(NOTE_HEIGHT) + BORDERS_HEIGHT),
-    )
-    .unwrap_or(u16::MAX)
-}
-
 pub(crate) fn render_surface_modal(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &mut SurfaceActionModal,
 ) {
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title("Surface action")
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let note_area = crate::interaction_confirmation::render_modal_body(
+    let note_area = crate::interaction_confirmation::render_modal(
         frame,
-        inner,
-        crate::interaction_confirmation::ModalBodyParts {
+        area,
+        crate::interaction_confirmation::ModalParts {
+            title: "Surface action",
             body: surface_body(state),
+            link: None,
             footer: surface_footer(state).into(),
             note_height: NOTE_HEIGHT,
         },

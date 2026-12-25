@@ -7,8 +7,6 @@ use crate::types::{InteractionFocus, ModalState};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::Instant;
 
-const SCROLL_PAGE_LINES: u16 = 10;
-
 // qual:allow(coupling, oi) reason: "Rendering and key handling extend the shared TUI, following the existing per-concern modules."
 impl Tui {
     pub(crate) fn paste_interaction_note(&mut self, text: &str) -> bool {
@@ -164,11 +162,11 @@ impl Tui {
                 return;
             }
             (KeyCode::PageUp, _) => {
-                state.scroll = state.scroll.saturating_sub(SCROLL_PAGE_LINES);
+                state.scroll.page_up();
                 return;
             }
             (KeyCode::PageDown, _) => {
-                state.scroll = state.scroll.saturating_add(SCROLL_PAGE_LINES);
+                state.scroll.page_down();
                 return;
             }
             _ => {}
@@ -224,8 +222,8 @@ impl Tui {
                 state.last_key_at = now;
                 state.note.insert_newline();
             }
-            (KeyCode::PageUp, _) => state.scroll = state.scroll.saturating_sub(SCROLL_PAGE_LINES),
-            (KeyCode::PageDown, _) => state.scroll = state.scroll.saturating_add(SCROLL_PAGE_LINES),
+            (KeyCode::PageUp, _) => state.scroll.page_up(),
+            (KeyCode::PageDown, _) => state.scroll.page_down(),
             _ => {
                 state.last_key_at = now;
                 state.note.input(key);

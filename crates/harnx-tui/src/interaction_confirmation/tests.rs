@@ -5,6 +5,7 @@ use serde_json::json;
 mod a2ui;
 mod read_view;
 mod ui;
+mod url_dialog;
 
 fn request(seq: u64, id: &str, kind: &str) -> (u64, SessionLogEntry) {
     (

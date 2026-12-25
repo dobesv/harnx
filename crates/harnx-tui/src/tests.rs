@@ -120,6 +120,7 @@ mod session_picker_match_tests;
 mod shared_session_event_tests;
 mod subagent_session_tests;
 mod thought_rendering_tests;
+mod tool_confirmation_over_view_tests;
 mod tool_fold_tests;
 mod tool_live_updates_tests;
 mod turn_activity_tests;

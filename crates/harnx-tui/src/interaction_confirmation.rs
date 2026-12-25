@@ -10,7 +10,8 @@ pub(crate) mod a2ui;
 pub(super) mod a2ui_render;
 pub(crate) mod shared;
 pub(crate) use shared::{
-    attach_event_stream, render_a2ui_form, render_modal_body, render_note_area, ModalBodyParts,
+    attach_event_stream, more_titles, render_a2ui_form, render_modal, render_note_area, BodyLink,
+    ModalParts, ModalScroll, MODAL_WRAP,
 };
 
 mod child;
@@ -22,7 +23,7 @@ mod keys;
 mod observe;
 pub(crate) use child::{answerable, pending_for_progress, ChildClient};
 mod render;
-pub(crate) use render::MIN_MODAL_HEIGHT;
+pub(crate) use render::{is_url, MIN_MODAL_HEIGHT};
 
 pub(super) type Target = (String, String);
 
@@ -81,7 +82,7 @@ pub(super) struct InteractionModal {
     /// it, decision keys are refused without sending a decision, and every key
     /// or paste restarts the clock. `None` keeps initial-presentation semantics.
     pub decision_guard_until: Option<Instant>,
-    pub scroll: u16,
+    pub scroll: ModalScroll,
     pub submitting: bool,
     pub error: Option<String>,
 }
@@ -296,6 +297,8 @@ impl Tui {
         } else {
             None
         };
+        // The popup belongs to the composer and could cover part of a URL.
+        self.app.completions.clear();
         self.app.modal = Some(ModalState::ConfirmInteraction(Box::new(InteractionModal {
             generation: self.interactions.generation,
             pending,
@@ -312,7 +315,7 @@ impl Tui {
                 .carried_guard_until
                 .take()
                 .filter(|deadline| Instant::now() < *deadline),
-            scroll: 0,
+            scroll: ModalScroll::default(),
             submitting: false,
             error: None,
         })));

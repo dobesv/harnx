@@ -65,7 +65,7 @@ pub(crate) struct SurfaceActionModal {
     /// notice and cannot submit.
     pub a2ui: Option<crate::interaction_confirmation::a2ui::A2UIFormState>,
     pub note: ratatui_textarea::TextArea<'static>,
-    pub scroll: u16,
+    pub scroll: crate::interaction_confirmation::ModalScroll,
     pub last_key_at: std::time::Instant,
     pub submitting: bool,
     pub error: Option<String>,
@@ -78,7 +78,7 @@ impl SurfaceActionModal {
             a2ui,
             note: ratatui_textarea::TextArea::default(),
             snapshot,
-            scroll: 0,
+            scroll: Default::default(),
             last_key_at: std::time::Instant::now(),
             submitting: false,
             error: None,

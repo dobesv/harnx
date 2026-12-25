@@ -3,6 +3,15 @@
 //! free of duplicated layout and attach logic.
 
 use super::{a2ui, a2ui_render};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::Frame;
+use std::ops::Range;
+
+/// Rows one wheel event moves, as in the transcript.
+const WHEEL_ROWS: u16 = 3;
 
 /// Crate-visible form renderer for non-modal surfaces (plan T5.1): reuses the
 /// T4.2 A2UI widgets instead of growing a second form renderer.
@@ -54,47 +63,149 @@ pub(crate) fn render_note_area(
     frame.render_widget(&*note, area);
 }
 
-/// Shared A2UI modal body layout (T4.2 interactions, T5.1 surfaces): split
-/// the modal's inner area into body/note/footer, clamp the scroll to the body
-/// height, render body and footer, and return the note area.
-/// The modal pieces `render_modal_body` lays out: body and footer content,
-/// plus the note area's height.
-pub(crate) struct ModalBodyParts {
-    pub body: Vec<ratatui::text::Line<'static>>,
-    pub footer: ratatui::text::Text<'static>,
+/// How modal bodies wrap. `hyperlink::url_style` depends on it to find out what
+/// a body shows.
+pub(crate) const MODAL_WRAP: Wrap = Wrap { trim: false };
+
+/// How far a modal body is scrolled, and what its last frame looked like.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModalScroll {
+    /// Body rows hidden above the top. Drawing limits it to the content.
+    position: u16,
+    /// Rows a page key moves.
+    page: u16,
+    /// The modal's area on the screen.
+    area: Rect,
+}
+
+impl ModalScroll {
+    pub(crate) fn page_up(&mut self) {
+        self.position = self.position.saturating_sub(self.page.max(1));
+    }
+
+    pub(crate) fn page_down(&mut self) {
+        self.position = self.position.saturating_add(self.page.max(1));
+    }
+
+    /// Scroll if the mouse, at this column and row, is over the modal. Returns
+    /// whether it is.
+    pub(crate) fn wheel(&mut self, mouse: (u16, u16), up: bool) -> bool {
+        if !self.area.contains(mouse.into()) {
+            return false;
+        }
+        let rows = self.page.clamp(1, WHEEL_ROWS);
+        self.position = if up {
+            self.position.saturating_sub(rows)
+        } else {
+            self.position.saturating_add(rows)
+        };
+        true
+    }
+
+    /// Limit the position to a body that shows `height` of `total` rows, and
+    /// return the rows shown.
+    fn fit(&mut self, height: u16, total: usize) -> Range<usize> {
+        let max = total.saturating_sub(usize::from(height));
+        self.position = self.position.min(u16::try_from(max).unwrap_or(u16::MAX));
+        let start = usize::from(self.position);
+        start..start + usize::from(height)
+    }
+}
+
+/// The modal pieces [`render_modal`] lays out.
+pub(crate) struct ModalParts<'a> {
+    pub title: &'static str,
+    pub body: Vec<Line<'static>>,
+    pub link: Option<BodyLink<'a>>,
+    pub footer: Text<'static>,
     pub note_height: u16,
 }
 
-pub(crate) fn render_modal_body(
-    frame: &mut ratatui::Frame<'_>,
-    inner: ratatui::layout::Rect,
-    parts: ModalBodyParts,
-    scroll: &mut u16,
-) -> ratatui::layout::Rect {
-    use ratatui::layout::{Constraint, Layout};
-    use ratatui::style::{Color, Style};
-    use ratatui::widgets::{Paragraph, Wrap};
+/// The body line that shows `url`, a link only while all of it is on screen.
+pub(crate) struct BodyLink<'a> {
+    pub line: usize,
+    pub url: &'a str,
+}
 
-    let footer_height = Paragraph::new(parts.footer.clone())
-        .wrap(Wrap { trim: false })
-        .line_count(inner.width.max(1));
-    let regions = Layout::vertical([
+/// Rows moved by a page key: as many as the body shows, or fewer if that could
+/// skip every position that shows all of a link `link_rows` high.
+fn page_rows(height: u16, link_rows: usize) -> u16 {
+    match u16::try_from(link_rows) {
+        Ok(rows) if (1..=height).contains(&rows) => height - rows + 1,
+        _ => height,
+    }
+}
+
+/// Rows that `line` takes up in a modal body `width` columns wide.
+fn line_height(line: &Line<'_>, width: u16) -> usize {
+    // Borrows the text: a tool's message can be long, and this runs every frame.
+    let spans = line.spans.iter().map(|span| Span::raw(&*span.content));
+    Paragraph::new(Line::from_iter(spans))
+        .wrap(MODAL_WRAP)
+        .line_count(width.max(1))
+}
+
+/// Shared modal layout (T4.2 interactions, T5.1 surfaces): draw the border, the
+/// scrolled body and the footer, and return the note area between those.
+pub(crate) fn render_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mut parts: ModalParts<'_>,
+    scroll: &mut ModalScroll,
+) -> Rect {
+    let block = Block::bordered()
+        .title(parts.title)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(area);
+    let footer = Paragraph::new(parts.footer)
+        .wrap(MODAL_WRAP)
+        .style(Style::default().fg(Color::Yellow));
+    let footer_height = footer.line_count(inner.width.max(1));
+    let [body_area, note_area, footer_area] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(parts.note_height),
         Constraint::Length(u16::try_from(footer_height).unwrap_or(u16::MAX)),
     ])
-    .split(inner);
-    let paragraph = Paragraph::new(parts.body).wrap(Wrap { trim: false });
-    let max_scroll = paragraph
-        .line_count(regions[0].width.max(1))
-        .saturating_sub(usize::from(regions[0].height));
-    *scroll = (*scroll).min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
-    frame.render_widget(paragraph.scroll((*scroll, 0)), regions[0]);
-    frame.render_widget(
-        Paragraph::new(parts.footer)
-            .wrap(Wrap { trim: false })
-            .style(Style::default().fg(Color::Yellow)),
-        regions[2],
-    );
-    regions[1]
+    .areas(inner);
+
+    // Lines wrap independently, so their heights add up.
+    let heights: Vec<usize> = parts
+        .body
+        .iter()
+        .map(|line| line_height(line, body_area.width))
+        .collect();
+    let total = heights.iter().sum();
+    let shown = scroll.fit(body_area.height, total);
+    scroll.area = area;
+    scroll.page = body_area.height;
+    if let Some(BodyLink { line, url }) = parts.link {
+        let start = heights[..line].iter().sum();
+        let end = start + heights[line];
+        scroll.page = page_rows(body_area.height, heights[line]);
+        if shown.start <= start && end <= shown.end {
+            parts.body[line].style = crate::hyperlink::url_style(url, body_area.width);
+        }
+    }
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(more_titles(block, &shown, total), area);
+    let body = Paragraph::new(parts.body).wrap(MODAL_WRAP);
+    frame.render_widget(body.scroll((scroll.position, 0)), body_area);
+    frame.render_widget(footer, footer_area);
+    note_area
+}
+
+/// Say on the border that more than the rows or items in `shown` exist.
+pub(crate) fn more_titles<'a>(
+    mut block: Block<'a>,
+    shown: &Range<usize>,
+    count: usize,
+) -> Block<'a> {
+    if shown.start > 0 {
+        block = block.title_top(Line::from(" ↑ more ").right_aligned());
+    }
+    if shown.end < count {
+        block = block.title_bottom(Line::from(" ↓ more ").right_aligned());
+    }
+    block
 }
