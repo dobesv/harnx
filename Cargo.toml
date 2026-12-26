@@ -116,7 +116,7 @@ thiserror = "2"
 bashkit = { version = "=0.23.0", default-features = false, features = ["jq"] }
 anyhow = "1.0.69"
 bytes = "1.4.0"
-cap-std = "3"
+cap-std = "4"
 axum = "0.8"
 clap = { version = "4.4.8", features = ["derive"] }
 dirs = "7.0.0"
