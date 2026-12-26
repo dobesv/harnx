@@ -18,9 +18,9 @@ dependencies = [
 
 [[package]]
 name = "a2a-pb"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "331267ee0dafe9e24927cbeb8bea39f88d77ff80c8e17db8de382956be5344c7"
+checksum = "d1681ee0c270a595fcd6159540fa6551e36ffff542d9a915db36caf0daeb1acf"
 dependencies = [
  "a2a-lf",
  "chrono",
