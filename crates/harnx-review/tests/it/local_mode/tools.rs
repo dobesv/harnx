@@ -703,6 +703,7 @@ async fn a_tool_server_failure_stops_http_and_is_returned() {
             None,
             Some(failing),
             std::future::pending(),
+            CancellationToken::new(),
         ),
     )
     .await
@@ -736,6 +737,7 @@ async fn shutdown_stops_http_then_joins_the_tool_server() {
         async {
             let _ = shutdown.await;
         },
+        CancellationToken::new(),
     ));
     let body = reqwest::get(&base).await.unwrap().text().await.unwrap();
     assert_eq!(body, "ok");

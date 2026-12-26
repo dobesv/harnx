@@ -22,6 +22,7 @@ harnx-runtime = { path = "../harnx-runtime" }
 harnx-session-delivery = { path = "../harnx-session-delivery" }
 harnx-toolset.workspace = true
 harnx-toolset-server = { path = "../harnx-toolset-server" }
+cap-fs-ext.workspace = true
 cap-std.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -33,6 +34,7 @@ libc.workspace = true
 reqwest.workspace = true
 process-wrap.workspace = true
 percent-encoding.workspace = true
+rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -40,7 +42,7 @@ sha1.workspace = true
 similar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "sync"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io-util"] }
 url = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -50,6 +52,7 @@ windows.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 harnx-test-bins = { path = "../harnx-test-bins" }
 http-body-util.workspace = true
+shell-words = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [[test]]

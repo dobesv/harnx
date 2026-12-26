@@ -554,6 +554,56 @@ async fn plan_feedback_pages_submitted_feedback_for_linked_sessions() {
 }
 
 #[tokio::test]
+async fn link_plan_refuses_paths_on_nats() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let (h, s, key) = with_local_session(&f).await;
+    let plan_url = s.plan.to_string();
+    for args in [
+        json!({"paths": ["plan.md"]}),
+        json!({"paths": ["plan.md"], "plan_url": plan_url}),
+    ] {
+        let refused = message(h.call(&key, "link_plan", args).await);
+        assert_eq!(refused, "invalid_request: paths needs the file store");
+    }
+}
+
+/// Harnx sessions see the errors of a tool that only knows `plan_url`.
+#[tokio::test]
+async fn link_plan_argument_errors_on_nats_name_plan_url_only() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let (h, s, key) = with_local_session(&f).await;
+    let plan_url = s.plan.to_string();
+    for (args, expected) in [
+        (
+            json!({"plan_url": plan_url, "extra": 1}),
+            "unknown field `extra`, expected `plan_url`",
+        ),
+        (
+            json!({"plan_url": plan_url, "paths": null}),
+            "unknown field `paths`, expected `plan_url`",
+        ),
+        (
+            json!({"plan_url": null}),
+            "invalid type: null, expected a string",
+        ),
+        (json!({}), "missing field `plan_url`"),
+    ] {
+        let refused = message(h.call(&key, "reviews_link_plan", args).await);
+        assert_eq!(refused, format!("invalid_request: {expected}"));
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_tool_is_named_as_it_was_called() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let (h, _, key) = with_local_session(&f).await;
+    for name in ["foo", "reviews_foo"] {
+        let refused = message(h.call(&key, name, json!({})).await);
+        assert_eq!(refused, format!("unknown reviews tool: {name}"));
+    }
+}
+
+#[tokio::test]
 async fn hosted_tools_link_plans_with_a_token() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let local = super::Local::start(&f, super::instances(&f), super::token_file(&f)).await;

@@ -2,9 +2,12 @@
 
 //! Arguments and advertised specs for the `reviews` tools.
 
+use super::TOOLSET_NAME;
+use crate::plan_source::MAX_PATHS;
 use harnx_toolset::{CancellationGuarantee, ToolProgressKind, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 /// Longest plan URL the schemas advertise; real ones are far shorter.
 const PLAN_URL_MAX: usize = 1024;
@@ -25,6 +28,13 @@ pub(super) struct LinkArgs {
 #[serde(deny_unknown_fields)]
 pub(super) struct LinkPlanArgs {
     pub plan_url: String,
+}
+
+/// `link_plan` for a standalone session, whose plans are local files.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LinkPlanFilesArgs {
+    pub paths: Vec<PathBuf>,
 }
 
 /// Identifies one submitted comment thread and the versions the caller last read. The review is
@@ -179,6 +189,51 @@ pub(super) fn all() -> Vec<ToolSpec> {
     ]
 }
 
+/// The tools as a client without harnx sees them: named in full, because no worker adds the
+/// toolset's prefix, and with links that say how to wait for feedback.
+pub(super) fn standalone() -> Vec<ToolSpec> {
+    all().into_iter().map(standalone_spec).collect()
+}
+
+const REPO_ID_HINT: &str =
+    " For a commit's review, repo_id is repo.id from the reviews_link result.";
+
+fn standalone_spec(mut spec: ToolSpec) -> ToolSpec {
+    match spec.name.as_str() {
+        "link" => {
+            spec.description = "Create a review link for a pushed branch or commit. Give the user the returned URL, \
+                then run the returned wait_command in the background: it exits with the user's comments when they \
+                submit the review. Returns the repo, head_sha and generation that reviews_reply and \
+                reviews_resolve take."
+                .to_owned();
+        }
+        "link_plan" => {
+            spec.description = "Create a review link for a plan held in local files. The first path is the plan; the \
+                others appear as its notes, in order. Each file is UTF-8 text. Paths are absolute or relative to the \
+                directory the server was started in, and may not contain `..`. Files must be in the directory the \
+                server was started in or one named with --plan-dir. Give the user the returned URL, then run the returned \
+                wait_command in the background. Returns the plan_url and generation that reviews_reply and \
+                reviews_resolve take."
+                .to_owned();
+            spec.input_schema = json!({
+                "type": "object",
+                "properties": {
+                    "paths": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": MAX_PATHS}
+                },
+                "required": ["paths"],
+                "additionalProperties": false
+            });
+        }
+        // Every other tool names the review it works on.
+        _ => spec.description.push_str(REPO_ID_HINT),
+    }
+    // Each of them can write to the file store, and a write that has started completes even when the
+    // call is dropped.
+    spec.cancellation_guarantee = CancellationGuarantee::Cooperative;
+    spec.name = format!("{TOOLSET_NAME}_{}", spec.name);
+    spec
+}
+
 fn feedback_schema() -> Value {
     let mut properties = review_properties();
     properties["revision"] = json!({"type": "integer", "minimum": 1, "description": "Pin the returned review revision; required on continuation"});
@@ -275,8 +330,45 @@ mod tests {
     }
 
     #[test]
+    fn standalone_names_carry_the_toolset_prefix() {
+        let prefixed: Vec<_> = all()
+            .iter()
+            .map(|spec| format!("reviews_{}", spec.name))
+            .collect();
+        let names: Vec<_> = standalone().into_iter().map(|spec| spec.name).collect();
+        assert_eq!(names, prefixed);
+    }
+
+    /// The link result has no field called `repo_id`.
+    #[test]
+    fn standalone_tools_that_take_a_repo_id_say_where_it_comes_from() {
+        for spec in standalone() {
+            let takes_it = spec.input_schema["properties"].get("repo_id").is_some();
+            assert_eq!(
+                spec.description.contains("repo.id"),
+                takes_it,
+                "{}",
+                spec.name
+            );
+        }
+        assert!(all()
+            .iter()
+            .all(|spec| !spec.description.contains("repo.id")));
+    }
+
+    #[test]
+    fn standalone_link_plan_takes_paths_only() {
+        let specs = standalone();
+        let link_plan = specs.iter().find(|spec| spec.name == "reviews_link_plan");
+        let schema = &link_plan.unwrap().input_schema;
+        let properties: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(properties, ["paths"]);
+        assert_eq!(schema["required"], json!(["paths"]));
+    }
+
+    #[test]
     fn every_schema_closes_its_properties() {
-        for spec in all() {
+        for spec in all().into_iter().chain(standalone()) {
             assert_eq!(
                 spec.input_schema["additionalProperties"], false,
                 "{}",

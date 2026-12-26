@@ -180,6 +180,7 @@ impl ReviewStore {
                         selected: selected.clone(),
                     },
                 );
+                doc.submits += 1;
                 Ok(true)
             })
             .await?;

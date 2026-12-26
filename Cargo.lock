@@ -1449,6 +1449,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap-fs-ext"
+version = "3.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "476f0d0003a760918ed4b1e039a59e11769030416f79c8222551d22785f7f70d"
+dependencies = [
+ "cap-primitives",
+ "cap-std",
+ "io-lifetimes",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "cap-primitives"
 version = "3.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3582,7 +3594,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -5398,6 +5410,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
+ "cap-fs-ext",
  "cap-std",
  "chrono",
  "clap",
@@ -5419,10 +5432,12 @@ dependencies = [
  "process-wrap",
  "reqwest",
  "ring",
+ "rmcp",
  "serde",
  "serde_json",
  "sha1 0.10.6",
  "sha2 0.11.3",
+ "shell-words",
  "similar 3.2.1",
  "tempfile",
  "thiserror 2.0.24",
@@ -10136,7 +10151,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

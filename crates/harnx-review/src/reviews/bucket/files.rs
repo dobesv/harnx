@@ -44,6 +44,9 @@ const PRIVATE_DIRECTORY: u32 = 0o700;
 pub struct FileStore {
     root: PathBuf,
     retention: TimeDelta,
+    read_only: bool,
+    /// Gets a bucket's directory ready for use, or says why it can't be used.
+    prepare_bucket: fn(&Path) -> anyhow::Result<()>,
     /// The buckets opened so far, by name.
     opened: Mutex<BTreeMap<String, Directory>>,
 }
@@ -52,35 +55,48 @@ impl FileStore {
     /// Creates `root` (0700) if missing. Fails if it is not a real directory or can't be written.
     pub fn open(root: &Path, retention: Duration) -> anyhow::Result<Arc<Self>> {
         let retention = TimeDelta::from_std(retention).context("review retention is too long")?;
-        // Collecting the components drops a trailing slash, which would follow a link.
-        let root: PathBuf = std::path::absolute(root)?.components().collect();
+        let root = absolute(root)?;
         private_directory(&root)?;
         tempfile::tempfile_in(&root)
             .with_context(|| format!("review store {} is not writable", root.display()))?;
         Ok(Arc::new(Self {
             root,
             retention,
+            read_only: false,
+            prepare_bucket: writable_bucket,
             opened: Mutex::default(),
         }))
     }
 
-    /// `name` is `[a-z_]+`. Creates `<root>/<name>/` (0700).
+    /// An existing store directory, for reading only. Creates nothing. Buckets opened from it take
+    /// no lock, refuse every write as unavailable, and read a missing bucket directory as empty.
+    /// `sweep` does nothing.
+    pub fn open_read_only(root: &Path, retention: Duration) -> anyhow::Result<Arc<Self>> {
+        let retention = TimeDelta::from_std(retention).context("review retention is too long")?;
+        let root = absolute(root)?;
+        fs::read_dir(&root)?;
+        Ok(Arc::new(Self {
+            root,
+            retention,
+            read_only: true,
+            prepare_bucket: readable_bucket,
+            opened: Mutex::default(),
+        }))
+    }
+
+    /// `name` is `[a-z_]+`. Creates `<root>/<name>/` (0700), unless the store is read-only.
     pub fn bucket(&self, name: &str, record_bytes: usize) -> anyhow::Result<Arc<FileBucket>> {
         anyhow::ensure!(
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
             "invalid review bucket name {name:?}"
         );
-        let path = self.root.join(name);
-        private_directory(&path)?;
-        // An existing lock file can be writable in a directory that isn't.
-        open_lock_file(&path.join(LOCK))
-            .and_then(|_| tempfile::tempfile_in(&path))
-            .with_context(|| format!("review bucket {} is not writable", path.display()))?;
         let dir = Directory {
-            path,
+            path: self.root.join(name),
             retention: self.retention,
             record_bytes,
+            read_only: self.read_only,
         };
+        (self.prepare_bucket)(&dir.path)?;
         self.opened
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -101,7 +117,7 @@ impl FileStore {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut result = Ok(());
-        for dir in opened.values() {
+        for dir in opened.values().filter(|dir| !dir.read_only) {
             let swept = dir.run("sweep", |dir| dir.exclusive()?.sweep()).await;
             result = result.and(swept);
         }
@@ -110,6 +126,11 @@ impl FileStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// How long a record is kept after it was last written.
+    pub fn retention(&self) -> TimeDelta {
+        self.retention
     }
 }
 
@@ -228,6 +249,30 @@ async fn stored_revision(dir: &Directory, key: &str) -> Result<Option<u64>, Unav
     dir.run("watch", move |dir| dir.stored_revision(&key)).await
 }
 
+/// `root` as an absolute path. Collecting the components drops a trailing slash, which would
+/// follow a link.
+fn absolute(root: &Path) -> io::Result<PathBuf> {
+    Ok(std::path::absolute(root)?.components().collect())
+}
+
+/// Checks that a bucket's directory can be listed or is missing. Later reads only log why they
+/// fail, so this is where a caller learns the reason.
+fn readable_bucket(path: &Path) -> anyhow::Result<()> {
+    existing(fs::read_dir(path))
+        .map(drop)
+        .with_context(|| format!("list review bucket {}", path.display()))
+}
+
+/// Creates a bucket's directory and lock file if missing, and checks that it can be written.
+fn writable_bucket(path: &Path) -> anyhow::Result<()> {
+    private_directory(path)?;
+    // An existing lock file can be writable in a directory that isn't.
+    open_lock_file(&path.join(LOCK))
+        .and_then(|_| tempfile::tempfile_in(path))
+        .with_context(|| format!("review bucket {} is not writable", path.display()))?;
+    Ok(())
+}
+
 /// Creates `path` (0700) and any missing parents, and requires a real directory there.
 fn private_directory(path: &Path) -> anyhow::Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -275,4 +320,91 @@ async fn logged<T: Send + 'static>(
 
 fn log_failure(operation: &str, bucket: &str, error: &io::Error) {
     eprintln!("harnx-review file store: {operation} in {bucket} failed: {error}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RETENTION: Duration = Duration::from_secs(60);
+    const BYTES: usize = 64;
+
+    /// The names in `path`, sorted.
+    fn listing(path: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_read_only_store_reads_what_a_writer_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = FileStore::open(dir.path(), RETENTION).unwrap();
+        let written = writer.bucket("docs", BYTES).unwrap();
+        let reader = FileStore::open_read_only(dir.path(), RETENTION).unwrap();
+        let read = reader.bucket("docs", BYTES).unwrap();
+        for value in ["one", "two"] {
+            let revision = written.put("k", value.into()).await.unwrap();
+            let entry = Entry {
+                revision,
+                value: Some(value.into()),
+            };
+            assert_eq!(read.get("k").await, Ok(Some(entry)));
+        }
+        assert_eq!(read.keys("").await.unwrap(), ["k"]);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_store_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(FileStore::open_read_only(&missing, RETENTION).is_err());
+        assert!(!missing.exists());
+
+        let store = FileStore::open_read_only(dir.path(), RETENTION).unwrap();
+        let bucket = store.bucket("docs", BYTES).unwrap();
+        assert_eq!(bucket.get("k").await, Ok(None));
+        assert_eq!(bucket.keys("").await, Ok(Vec::new()));
+        store.sweep().await.unwrap();
+        assert!(listing(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_only_bucket_refuses_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = FileStore::open(dir.path(), RETENTION).unwrap();
+        let written = writer.bucket("docs", BYTES).unwrap();
+        let revision = written.put("k", "kept".into()).await.unwrap();
+        let path = dir.path().join("docs");
+        let before = listing(&path);
+
+        let reader = FileStore::open_read_only(dir.path(), RETENTION).unwrap();
+        let bucket = reader.bucket("docs", BYTES).unwrap();
+        assert_eq!(
+            bucket.update("k", "x".into(), revision, None).await,
+            Err(UpdateError::Unavailable)
+        );
+        assert_eq!(bucket.put("new", "x".into()).await, Err(Unavailable));
+        assert_eq!(bucket.delete("k", revision).await, Err(Unavailable));
+        assert_eq!(listing(&path), before);
+        let kept = written.get("k").await.unwrap().unwrap();
+        assert_eq!(kept.value.unwrap(), "kept");
+    }
+
+    /// A shorter retention makes the record expired for the reader only.
+    #[tokio::test]
+    async fn a_read_only_store_does_not_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = FileStore::open(dir.path(), RETENTION).unwrap();
+        let written = writer.bucket("docs", BYTES).unwrap();
+        written.put("k", "old".into()).await.unwrap();
+        let reader = FileStore::open_read_only(dir.path(), Duration::ZERO).unwrap();
+        let bucket = reader.bucket("docs", BYTES).unwrap();
+        assert_eq!(bucket.get("k").await, Ok(None));
+        reader.sweep().await.unwrap();
+        assert!(written.get("k").await.unwrap().is_some());
+    }
 }
