@@ -40,6 +40,35 @@ Harnx enables mouse capture for wheel scrolling, so ordinary clicks and drags
 are sent to Harnx instead of selecting text in the terminal. Holding Shift lets
 the terminal handle selection. To copy the entire last response, use `.copy`.
 
+### Opening links
+
+Web links (`http` and `https`) are clickable in terminals that support OSC 8
+hyperlinks, including labelled ones that don't show their URL. Because Harnx
+captures the mouse, some terminals open a link only with a modifier held:
+`Shift`+click in Kitty and WezTerm, `Cmd`+click in iTerm2. tmux passes links
+through from version 3.4, if its `terminal-features` option includes
+`hyperlinks` for your terminal:
+
+```tmux
+set -as terminal-features ",*:hyperlinks"
+```
+
+Links also get a `→` row of their own below the message or tool result, or at
+the end of a `cid:` document, which works from the keyboard in any terminal (see
+the next section). The row shows the whole URL, up to 65,535 lines, and wraps it
+without adding spaces, so terminals that detect URLs in plain text can find it
+too. URLs over 2,083 bytes (as given or encoded) don't get a hyperlink, but
+their `→` row still opens them from the keyboard.
+
+While a message is still arriving, a plain URL becomes clickable once whitespace
+follows it, and a reference link (`[text][ref]`) once the message is complete.
+File paths, `cid:` URLs and other non-web links aren't clickable. Open a
+`cid:` URL with `Enter` on its `→` row.
+
+Harnx adds no hyperlinks in tool approval dialogs, because a link's text could
+hide where it goes. Your terminal may still detect a URL shown there and make it
+clickable.
+
 ### Transcript and sub-agent navigation
 
 When the input is blank, `↑` enters transcript navigation. Press `Esc` in the
@@ -114,7 +143,8 @@ row and nested lists keep their indentation. When the viewport allows, the
 document is inset with two blank columns on each side and one blank row below
 the top border, with the scrollbar at the far right, outside those margins;
 on tiny terminals the margins shrink so at least one content column and row
-remain.
+remain. The `→` rows at the end use the full width, scrollbar column included, so
+that nothing gets between the parts of a long URL.
 
 Inside a child transcript:
 

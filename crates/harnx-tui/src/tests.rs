@@ -90,6 +90,7 @@ mod bound_completion_fencing_tests;
 mod broker_isolation_tests;
 mod browse_actions;
 mod cancellation_escape_tests;
+mod clickable_links_tests;
 mod command_completion;
 mod credentials_command;
 mod cross_session_transcript_action_tests;
@@ -5172,9 +5173,8 @@ async fn ctrl_c_resubmit_does_not_consume_a_second_mock_turn_while_task_a_is_in_
 ///
 /// 2. **Stale-max dead-zone**: after `scroll_down` prematurely sets `follow=true` against
 ///    a stale `last_max_position`, subsequent `scroll_up` calls should become immediately
-///    effective once the render corrects `last_max_position`.  The position-clamp in
-///    `render.rs` ensures `position` never exceeds `last_max_position` so no dead zone
-///    accumulates.
+///    effective once the render corrects `last_max_position`.  `ScrollState::lay_out`
+///    keeps `position` within the content, so no dead zone accumulates.
 #[tokio::test]
 async fn test_tall_item_scroll_shows_correct_portion_and_no_dead_zone() {
     // Use a narrow viewport (40 cols wide, 10 rows tall) so the transcript area is tiny
@@ -5262,7 +5262,7 @@ async fn test_tall_item_scroll_shows_correct_portion_and_no_dead_zone() {
 
     // Now render with position deliberately set above the real max, simulating
     // the scenario where last_max_position was stale and position drifted too high.
-    // The position-clamp in render.rs must bring it back to last_max_position.
+    // `ScrollState::lay_out` must bring it back to last_max_position.
     harness.tui().app.scroll_state.last_max_position = real_max;
     harness.tui().app.scroll_state.follow = false;
     harness.tui().app.scroll_state.position = real_max + 5; // intentionally above real max
@@ -9474,8 +9474,8 @@ async fn test_browsing_mode_first_up_scrolls_last_item_into_view() {
 
     for i in 0..20usize {
         // Every fifth item is long enough to wrap at width 60, ensuring the
-        // height cache holds values > 1 for some entries.  If cache-priming
-        // were broken, scroll_position_to_show_item would use height=1 for
+        // height cache holds values > 1 for some entries.  If `lay_out` didn't
+        // set them, scroll_position_to_show_item would use height=1 for
         // every item and compute a wrong (too-small) scroll position.
         let text = if i % 5 == 0 {
             format!(
@@ -9491,8 +9491,7 @@ async fn test_browsing_mode_first_up_scrolls_last_item_into_view() {
         });
     }
 
-    // Render once in normal (non-browsing) mode so the main scroll_state
-    // builds an accurate height cache for these items.
+    // Render once in normal (non-browsing) mode, as before the first UP.
     harness.render();
 
     // Simulate pressing UP from a blank input.  The handler sets
@@ -9517,8 +9516,8 @@ async fn test_browsing_mode_first_up_scrolls_last_item_into_view() {
         "scroll_to_focused_item should be set before first browsing render"
     );
 
-    // Render the browsing view.  The fix primes the height cache from
-    // scroll_state before computing the position.
+    // Render the browsing view.  `lay_out` sets the height of every item
+    // before it computes the position.
     harness.render();
 
     assert!(

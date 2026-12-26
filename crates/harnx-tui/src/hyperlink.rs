@@ -12,6 +12,7 @@
 //! cell, so a real underline color would never show.
 
 use crate::interaction_confirmation::MODAL_WRAP;
+use crate::markdown_render::is_web_url;
 use fancy_regex::Regex;
 use indexmap::IndexSet;
 use parking_lot::Mutex;
@@ -87,6 +88,21 @@ pub(crate) fn link_style(url: &Url) -> Option<Style> {
     }
     let color = LINKS.lock().register(target)?;
     Some(Style::default().underline_color(color))
+}
+
+/// A style patch that links text to `url` if it is an absolute `http` or
+/// `https` URL. Other schemes and paths stay plain: the terminal opens a target
+/// on the user's machine, where the model's paths and schemes mean nothing, or
+/// something else.
+pub(crate) fn web_link_style(url: &str) -> Option<Style> {
+    // The parser drops tabs and newlines, which would link to a URL other than
+    // the one shown.
+    let accepted =
+        is_web_url(url) && url.len() <= MAX_TARGET_BYTES && !url.chars().any(char::is_control);
+    accepted
+        .then(|| Url::parse(url).ok())
+        .flatten()
+        .and_then(|url| link_style(&url))
 }
 
 /// Spaces, which wrapping may drop, and characters that a terminal shows as
@@ -229,9 +245,82 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
     }
 }
 
+/// The target that `cell` links to.
+#[cfg(test)]
+pub(crate) fn cell_target(cell: &Cell) -> Option<Arc<str>> {
+    let link = LINKS.lock().resolve(cell.underline_color)?;
+    Some(link.url)
+}
+
+#[cfg(test)]
+pub(crate) fn is_registered(url: &str) -> bool {
+    LINKS.lock().urls.contains(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn web_target(url: &str) -> Option<String> {
+        let color = web_link_style(url)?.underline_color?;
+        let link = LINKS.lock().resolve(color).expect("registered link");
+        Some(link.url.to_string())
+    }
+
+    #[test]
+    fn web_links_need_an_http_or_https_url_with_a_host() {
+        for (url, target) in [
+            ("https://example.com/a?b=c#d", "https://example.com/a?b=c#d"),
+            ("http://example.com/remote", "http://example.com/remote"),
+            ("HTTPS://Example.COM", "https://example.com/"),
+            ("https://münchen.de/ü", "https://xn--mnchen-3ya.de/%C3%BC"),
+        ] {
+            assert_eq!(web_target(url).as_deref(), Some(target));
+        }
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "cid:document",
+            "mailto:me@example.com",
+            "ftp://example.com/",
+            "docs/guide.md",
+            "/docs/guide.md",
+            "//example.com/a",
+            "#section",
+            "https://",
+            "https:example.com",
+            "https://example.com:port/",
+            "https://[::1/",
+            " https://example.com/",
+            "",
+        ] {
+            assert_eq!(web_target(url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn web_links_have_no_control_characters() {
+        for control in ('\0'..='\u{9f}').filter(|c| c.is_control()) {
+            for url in [
+                format!("https://example.com/a{control}b"),
+                format!("https://example.com/ab{control}"),
+                format!("https://exam{control}ple.com/"),
+            ] {
+                assert_eq!(web_target(&url), None, "{url:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn web_link_length_limit_counts_given_and_serialized_bytes() {
+        let base = "https://example.com/";
+        let longest = format!("{base}{}", "y".repeat(MAX_TARGET_BYTES - base.len()));
+        assert_eq!(web_target(&longest).as_ref(), Some(&longest));
+        for path in ["y".repeat(2100), "ü".repeat(400), "../".repeat(700)] {
+            assert_eq!(web_target(&format!("{base}{path}")), None);
+        }
+        assert_eq!(web_target(&format!("{longest}y")), None);
+    }
 
     /// The target a dialog URL links to.
     fn dialog_target(url: &str) -> Option<String> {
@@ -384,6 +473,8 @@ mod tests {
     // checked elsewhere.
     #[cfg(not(windows))]
     mod escape_bytes {
+        mod markdown;
+
         use super::*;
         use crate::interaction_confirmation::{
             InteractionKey, InteractionModal, PendingConfirmation,

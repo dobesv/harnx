@@ -112,7 +112,12 @@ fn segmented_assistant_preserves_markdown_tables_links_and_wrapped_height() {
     let thought = "a thought that wraps across several narrow terminal lines";
     let answer = "[answer](https://example.com)\n\n| a | b |\n|---|---|\n| 1 | 2 |";
     let width = 20;
-    let rendered = render_assistant_text(&format!("<think>{thought}</think>{answer}"), width, None);
+    let rendered = render_assistant_text(
+        &format!("<think>{thought}</think>{answer}"),
+        width,
+        None,
+        false,
+    );
     let expected_thought = render_thought_text(thought, width);
     let expected_answer = render_markdown(answer, Style::default(), width, None);
 

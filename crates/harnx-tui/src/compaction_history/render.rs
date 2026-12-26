@@ -2,7 +2,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::markdown_render::RenderedEntry;
+use crate::markdown_render::{render_entries, EntryFocus, RenderedEntry};
 use crate::types::{RenderEntryState, Tui};
 
 impl Tui {
@@ -34,7 +34,7 @@ impl Tui {
                 entry
             })
             .collect::<Vec<_>>();
-        render_entries(view, frame, chunks[0], &entries);
+        render_archive_entries(view, frame, chunks[0], &entries);
         let earlier_hint = if view.focused_compaction().is_some() {
             "  ENTER/earlier history"
         } else {
@@ -57,32 +57,14 @@ impl Tui {
     }
 }
 
-fn render_entries(
+fn render_archive_entries(
     view: &mut super::ArchiveView,
     frame: &mut Frame<'_>,
     area: Rect,
     entries: &[RenderedEntry],
 ) {
-    // Static windows never follow the live transcript, even after End/PageDown.
-    view.scroll.follow = false;
-    // Populate this window's height cache before scrolling to a wrapped item.
-    view.scroll.render(frame, area, entries, |entry| {
-        (entry.total_height as usize, entry.clone())
-    });
-    view.scroll.position = view.scroll.position.min(view.scroll.last_max_position);
-    if view.scroll_to_focus {
-        if let Some(focus) = view.focus {
-            view.scroll.position = view.scroll.scroll_position_to_show_item(
-                focus,
-                area.width,
-                area.height as usize,
-                entries.len(),
-            );
-        }
-        view.scroll_to_focus = false;
-        frame.render_widget(Clear, area);
-        view.scroll.render(frame, area, entries, |entry| {
-            (entry.total_height as usize, entry.clone())
-        });
-    }
+    let show = std::mem::take(&mut view.scroll_to_focus);
+    let item = view.focus;
+    let focus = EntryFocus { item, show };
+    render_entries(frame, area, &mut view.scroll, entries, focus);
 }

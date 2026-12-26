@@ -284,30 +284,20 @@ async fn cid_document_resize_cache_consistency_and_final_row_reachable() {
     );
     show_doc(&mut harness, PLAN_URL, "Resize Test", &doc);
 
-    // Post-margin content width at terminal width 100 is 100 - 5 = 95 (not 100).
-    assert!(harness
-        .tui()
-        .app
-        .detail_view_scroll
-        .cached_heights_for_width(95)
-        .is_some());
-    assert!(harness
-        .tui()
-        .app
-        .detail_view_scroll
-        .cached_heights_for_width(100)
-        .is_none());
+    // The body wraps at the width inside its margins, 100 - 5 = 95.
+    let wrapped_at = |width| {
+        let entry = crate::markdown_render::render_markdown(&doc, Default::default(), width, None);
+        vec![usize::from(entry.total_height)]
+    };
+    let scroll = &harness.tui().app.detail_view_scroll;
+    assert_eq!(scroll.cached_heights_for_width(100), Some(&*wrapped_at(95)));
     let max_wide = harness.tui().app.detail_view_scroll.last_max_position;
 
-    // Resize narrower (40x14 -> content width 35): wrapped height increases and cache uses 35.
+    // Resize narrower (40x14 -> body width 35): the wrapped height increases.
     harness.terminal.backend_mut().resize(40, 14);
     harness.render();
-    assert!(harness
-        .tui()
-        .app
-        .detail_view_scroll
-        .cached_heights_for_width(35)
-        .is_some());
+    let scroll = &harness.tui().app.detail_view_scroll;
+    assert_eq!(scroll.cached_heights_for_width(40), Some(&*wrapped_at(35)));
     let max_narrow = harness.tui().app.detail_view_scroll.last_max_position;
     assert!(max_narrow > max_wide);
 
