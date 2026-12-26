@@ -182,7 +182,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@ag-ui/client': 1.0.5
+  '@ag-ui/client': 1.0.7
   '@assistant-ui/core': 0.3.44
   '@assistant-ui/store': 0.3.26
   assistant-stream: 0.3.64
@@ -195,8 +195,8 @@ importers:
   .:
     dependencies:
       '@ag-ui/client':
-        specifier: 1.0.5
-        version: 1.0.5(zod@4.6.7)
+        specifier: 1.0.7
+        version: 1.0.7(zod@4.6.7)
       '@assistant-ui/react':
         specifier: 0.15.45
         version: 0.15.45(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -285,26 +285,26 @@ packages:
   '@adobe/css-tools@4.5.0':
     resolution: {integrity: sha512-6OzddxPio9UiWTCemp4N8cYLV2ZN1ncRnV1cVGtve7dhPOtRkleRyx32GQCYSwDYgaHU3USMm84tNsvKzRCa1Q==}
 
-  '@ag-ui/client@1.0.5':
-    resolution: {integrity: sha512-p+j69TEs9vN8JHlBEQYVNgHuTnWYCWRGWpSxk6cuamQ3POdhp3Nf0pf6cTit1P827rOf22ypdbR+M5pbvqlD9A==}
+  '@ag-ui/client@1.0.7':
+    resolution: {integrity: sha512-0Jy0lIS1vLs35lKW1M2Wlo9PXX3ykAq06XEuqXppmABS/+WfNZeUpcHBl7LgzV+8fAmEU7vfBLa7EqqizgPNFg==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
-  '@ag-ui/core@1.0.5':
-    resolution: {integrity: sha512-W7xg7E/bVco3svYxZCp3CMqJ6/fB15U7yAaMS3mhLCwwlJXFzZJ/bGwMqnNrx6Afmj1WmnjFKzliYds+KFXMMQ==}
+  '@ag-ui/core@1.0.7':
+    resolution: {integrity: sha512-yN4ArEmnS+Asm9WTOuKIi1XXakaciKa71DlRoYo4PamtrbaEnwfCzqo2lAwcQxl6fxrxGZ2jSWqdMLTMjbh4Xw==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
     peerDependenciesMeta:
       zod:
         optional: true
 
-  '@ag-ui/encoder@1.0.5':
-    resolution: {integrity: sha512-SKg5jOF2FCVMcl1nSNlk4hZdX9jV5Jg2nce5+jxY7lLSsMkBNMXvEpxZdQ1oWef3YI8OJCyB3cADUI3eyzplhA==}
+  '@ag-ui/encoder@1.0.7':
+    resolution: {integrity: sha512-j/I7/L5FpwdFJ0K178iSgPUtZ1RK2v/b4pvyLJmhPlkfx1R0XRlJBtOB51GQR0X3fzA1fZAwuDTfy0+UFZmhfA==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
-  '@ag-ui/proto@1.0.5':
-    resolution: {integrity: sha512-HFtYEapXepL3VtCkN2YS1KO5wndjJ8+86d3Qag3EeGp1EKxljZW/hRWN3HiILUTVI5cJ3CqGXBycE1/IAKQsGA==}
+  '@ag-ui/proto@1.0.7':
+    resolution: {integrity: sha512-h2yL07GyPcMhuRxE2BF7/adSl28ybZc9+hDFe6ZCRaY6W0ACEz0G7R8gcIUFQ9M3MUQoqpiQlzm8/gL666FwAg==}
     peerDependencies:
       zod: ^3.25.18 || ^4.0.0
 
@@ -642,10 +642,6 @@ packages:
   '@playwright/test@1.66.0':
     resolution: {integrity: sha512-P+EWb/ZNUIcVi5ohPAEZaNk1udV7Q+aW+AuQ4P2QKKOrU90AGjBL4TV0zZKNTON7KkEX6i7OQJisgwIqfozbAw==}
     engines: {node: '>=20'}
-    hasBin: true
-
-  '@protobuf-ts/protoc@2.11.1':
-    resolution: {integrity: sha512-mUZJaV0daGO6HUX90o/atzQ6A7bbN2RSuHtdwo8SSF2Qoe3zHwa4IHyCN1evftTeHfLmdz+45qo47sL+5P8nyg==}
     hasBin: true
 
   '@radix-ui/react-accessible-icon@1.2.3':
@@ -2776,11 +2772,11 @@ snapshots:
 
   '@adobe/css-tools@4.5.0': {}
 
-  '@ag-ui/client@1.0.5(zod@4.6.7)':
+  '@ag-ui/client@1.0.7(zod@4.6.7)':
     dependencies:
-      '@ag-ui/core': 1.0.5(zod@4.6.7)
-      '@ag-ui/encoder': 1.0.5(zod@4.6.7)
-      '@ag-ui/proto': 1.0.5(zod@4.6.7)
+      '@ag-ui/core': 1.0.7(zod@4.6.7)
+      '@ag-ui/encoder': 1.0.7(zod@4.6.7)
+      '@ag-ui/proto': 1.0.7(zod@4.6.7)
       '@types/uuid': 10.0.0
       compare-versions: 6.1.1
       fast-json-patch: 3.1.1
@@ -2789,21 +2785,20 @@ snapshots:
       uuid: 11.1.1
       zod: 4.6.7
 
-  '@ag-ui/core@1.0.5(zod@4.6.7)':
+  '@ag-ui/core@1.0.7(zod@4.6.7)':
     optionalDependencies:
       zod: 4.6.7
 
-  '@ag-ui/encoder@1.0.5(zod@4.6.7)':
+  '@ag-ui/encoder@1.0.7(zod@4.6.7)':
     dependencies:
-      '@ag-ui/core': 1.0.5(zod@4.6.7)
-      '@ag-ui/proto': 1.0.5(zod@4.6.7)
+      '@ag-ui/core': 1.0.7(zod@4.6.7)
+      '@ag-ui/proto': 1.0.7(zod@4.6.7)
       zod: 4.6.7
 
-  '@ag-ui/proto@1.0.5(zod@4.6.7)':
+  '@ag-ui/proto@1.0.7(zod@4.6.7)':
     dependencies:
-      '@ag-ui/core': 1.0.5(zod@4.6.7)
+      '@ag-ui/core': 1.0.7(zod@4.6.7)
       '@bufbuild/protobuf': 2.14.0
-      '@protobuf-ts/protoc': 2.11.1
       zod: 4.6.7
 
   '@assistant-ui/core@0.3.44(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.29(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.29(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)':
@@ -2840,7 +2835,7 @@ snapshots:
 
   '@assistant-ui/react-ag-ui@0.1.13(patch_hash=f436efc11a60fff1fb832556ee2c4ee58e5b0c3f5074e97e83e071d90a1511ed)(@assistant-ui/react@0.15.45(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.29(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.29(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)(zod@4.6.7)':
     dependencies:
-      '@ag-ui/client': 1.0.5(zod@4.6.7)
+      '@ag-ui/client': 1.0.7(zod@4.6.7)
       '@assistant-ui/core': 0.3.44(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.29(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.29(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)
       '@assistant-ui/generative-ui': 0.0.13(@assistant-ui/react@0.15.45(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)(zod@4.6.7)
       '@assistant-ui/store': 0.3.26(@assistant-ui/tap@0.9.29(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)
@@ -3073,8 +3068,6 @@ snapshots:
   '@playwright/test@1.66.0':
     dependencies:
       playwright: 1.66.0
-
-  '@protobuf-ts/protoc@2.11.1': {}
 
   '@radix-ui/react-accessible-icon@1.2.3(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
