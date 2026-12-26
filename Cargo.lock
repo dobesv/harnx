@@ -1023,11 +1023,10 @@ dependencies = [
 
 [[package]]
 name = "bashkit"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c72c13922958addece203e6c520b25a471163b391a97d2793dea8177064291f2"
+checksum = "de1cedd18c449752757deca19ac130f4bfd1bcd2fd7d8b70e5d5428f0a8e8876"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.23.1",
  "bashkit-monty",
@@ -1040,7 +1039,7 @@ dependencies = [
  "bzip2",
  "chrono",
  "clap",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "flate2",
  "foldhash 0.2.0",
  "futures-util",
@@ -1071,14 +1070,14 @@ dependencies = [
 
 [[package]]
 name = "bashkit-monty"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a206d0ca7e30180026d2c7bb29eba43eee88c2a88a2cf622c6393c27891f4403"
+checksum = "fc14054e12282976c7b5d969d0ac8eeeb80e6263cc10bacecc4be07d4bdfa532"
 dependencies = [
  "ahash",
  "bashkit-monty-types",
  "chrono",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "getrandom 0.4.3",
  "hashbrown 0.16.1",
  "indexmap 2.15.0",
@@ -1113,9 +1112,9 @@ dependencies = [
 
 [[package]]
 name = "bashkit-monty-types"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8039a40e2f48104d1b9337717e54d16c1baf7e5ef0db494693b3b13afa138ac5"
+checksum = "c6e0e94b9659d3186243f70db26bb81c80a0cc1b8899b146de2c6ebae13fb3d8"
 dependencies = [
  "chrono",
  "jiff 0.2.46",
@@ -3582,7 +3581,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -10136,7 +10135,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
