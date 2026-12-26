@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod bucket;
+pub mod cursor;
 mod events;
 pub(crate) mod feedback;
 pub mod idempotency;
@@ -17,6 +18,7 @@ mod threads;
 mod validation;
 mod viewed;
 
+pub(crate) use config::RETENTION_SECONDS;
 pub use config::{ReviewOptions, ReviewPolicy};
 pub use events::ReviewEvents;
 pub use store::ReviewStore;

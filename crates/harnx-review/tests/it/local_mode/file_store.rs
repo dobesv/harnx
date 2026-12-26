@@ -12,23 +12,32 @@ use crate::{
     },
 };
 use axum::http::{Method, StatusCode};
+use chrono::{DateTime, TimeDelta, Utc};
 use harnx_review::{
     auth::{
         config::{OAuthEndpoints, OAuthProvider},
         AuthOptions,
     },
     github::Backend,
-    reviews::ReviewPolicy,
-    runtime::{ModeSettings, OAuthSettings, Runtime, RuntimeSettings},
+    plan_source::PlanRoots,
+    reviews::{
+        bucket::{
+            files::{FileBucket, FileStore},
+            KvBucket,
+        },
+        ReviewPolicy,
+    },
+    runtime::{ModeSettings, OAuthSettings, Runtime, RuntimeSettings, StoreSettings},
 };
 use serde_json::{json, Value};
 use std::{
     future::IntoFuture,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-fn store_dir(f: &AuthFixture) -> PathBuf {
+pub(super) fn store_dir(f: &AuthFixture) -> PathBuf {
     f.git.root.path().join("store")
 }
 
@@ -37,6 +46,45 @@ pub(super) async fn start(f: &AuthFixture) -> Local {
     let local = Local::start_files(f, instances(f), store_dir(f)).await;
     local.ready().await;
     local
+}
+
+/// [`start`] with plan files only from `plan_roots`.
+pub(super) async fn start_within(f: &AuthFixture, plan_roots: PlanRoots) -> Local {
+    let mut settings = settings_files(f, instances(f), store_dir(f));
+    settings.store = StoreSettings::Files {
+        dir: store_dir(f),
+        plan_roots,
+    };
+    let local = Local::from_settings(settings).await.unwrap();
+    local.ready().await;
+    local
+}
+
+/// The only plan record in the store's `plans` bucket: its key, content and bucket.
+async fn plan_record(f: &AuthFixture) -> (String, Value, Arc<FileBucket>) {
+    let store = FileStore::open(&store_dir(f), ReviewPolicy::default().retention).unwrap();
+    let plans = store.bucket("plans", 64 * 1024).unwrap();
+    let keys = plans.keys("").await.unwrap();
+    let [key] = &keys[..] else {
+        panic!("{keys:?}");
+    };
+    let entry = plans.get(key).await.unwrap().unwrap();
+    let record = serde_json::from_slice(&entry.value.unwrap()).unwrap();
+    (key.clone(), record, plans)
+}
+
+/// Makes the store's only plan look last renewed two days ago.
+pub(super) async fn age_plan_record(f: &AuthFixture) {
+    let (key, mut record, plans) = plan_record(f).await;
+    record["renewed_at"] = json!(Utc::now() - TimeDelta::days(2));
+    plans.put(&key, record.to_string().into()).await.unwrap();
+}
+
+pub(super) async fn assert_plan_record_renewed(f: &AuthFixture) {
+    let (_, record, _) = plan_record(f).await;
+    let renewed_at: DateTime<Utc> = serde_json::from_value(record["renewed_at"].clone()).unwrap();
+    let age = Utc::now() - renewed_at;
+    assert!(age < TimeDelta::minutes(1), "{renewed_at}");
 }
 
 /// How many records `bucket` holds, expired ones included.
@@ -226,7 +274,9 @@ async fn an_unlinked_file_plan_is_not_served() {
     let file = f.git.root.path().join("plan.md");
     std::fs::write(&file, "# Plan\n").unwrap();
     let plans = local.runtime.file_plans.as_ref().unwrap();
-    let plan = plans.register(Path::new("/"), &[file]).await.unwrap();
+    let roots = PlanRoots::open(f.git.root.path(), &[]).unwrap();
+    let plan = plans.register(Path::new("/"), &[file], &roots).await;
+    let plan = plan.unwrap();
     let (status, error) = local.get(&plan_api::api(&plan, "")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
     assert_eq!(error["error"], "not_found");

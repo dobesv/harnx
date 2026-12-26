@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-pub(super) const RETENTION_SECONDS: u64 = 30 * 86400;
+pub(crate) const RETENTION_SECONDS: u64 = 30 * 86400;
 pub(super) const MAX_RETENTION_SECONDS: u64 = 365 * 86400;
 pub(super) const RECONCILE_SECONDS: u64 = 15;
 pub(super) const RECHECK_SECONDS: u64 = 30;

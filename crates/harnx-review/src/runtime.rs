@@ -20,7 +20,7 @@ use crate::{
     http::{self, AppState},
     listener::Bounds,
     local::LocalAccess,
-    plan_source::{FilePlans, PlanSource},
+    plan_source::{FilePlans, PlanRoots, PlanSource},
     reviews::{
         api::{
             plan::{attachment::AttachmentState, PlanAccess, PlanReviewState},
@@ -41,6 +41,7 @@ use url::Url;
 mod attachments;
 mod backing;
 mod cli;
+mod standalone;
 use attachments::{bind_attachments, check_mode, BoundAttachments};
 pub use attachments::{AttachmentServing, AttachmentSettings};
 use backing::Backing;
@@ -77,6 +78,8 @@ pub enum StoreSettings {
     /// A directory on this host, local mode only.
     Files {
         dir: PathBuf,
+        /// The directories plan files may come from.
+        plan_roots: PlanRoots,
     },
 }
 
@@ -109,6 +112,8 @@ pub struct Runtime {
     pub plans: Arc<dyn PlanSource>,
     /// Registers plans held in local files; `None` with the NATS store.
     pub file_plans: Option<Arc<FilePlans>>,
+    /// The directories those plans' files may come from.
+    pub plan_roots: Option<PlanRoots>,
     /// Plan review tokens and attachment links.
     pub plan_access: Arc<PlanAccess>,
     pub addr: SocketAddr,
@@ -168,6 +173,7 @@ impl Runtime {
             replicas: backing.replicas(),
             plans: plans.source,
             file_plans: plans.files,
+            plan_roots: backing.plan_roots(),
             plan_access: Arc::new(plan_access),
             addr,
             bounds,

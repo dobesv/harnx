@@ -10,6 +10,7 @@
 
 use super::{
     bucket::{
+        files::FileStore,
         nats::{BucketPolicy, NatsBucket},
         Entry, KvBucket,
     },
@@ -53,6 +54,8 @@ pub enum Route {
     Local { worker_id: String },
     /// Any worker of `cluster`.
     Cluster,
+    /// Nothing to wake: the session polls for feedback (`harnx-review wait`).
+    Wait,
 }
 
 pub struct Registrations {
@@ -73,6 +76,12 @@ impl Registrations {
         };
         let bucket = NatsBucket::open(js, BUCKET, policy).await?;
         Ok(Self::with_bucket(Arc::new(bucket)))
+    }
+
+    /// Session links in `store`'s `registrations` bucket.
+    pub fn open_files(store: &FileStore) -> anyhow::Result<Self> {
+        let bucket = store.bucket("registrations", RECORD_BYTES)?;
+        Ok(Self::with_bucket(bucket))
     }
 
     /// Session links kept in `bucket`, which must expire rows with review retention.
@@ -192,5 +201,20 @@ impl Registrations {
             eprintln!("harnx-review skipped unreadable registration {key}");
         }
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_route_round_trips() {
+        let stored = serde_json::json!({"kind": "wait"});
+        assert_eq!(serde_json::to_value(Route::Wait).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_value::<Route>(stored).unwrap(),
+            Route::Wait
+        );
     }
 }

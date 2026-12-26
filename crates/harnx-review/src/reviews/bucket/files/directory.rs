@@ -35,6 +35,8 @@ pub(super) struct Directory {
     pub(super) path: PathBuf,
     pub(super) retention: TimeDelta,
     pub(super) record_bytes: usize,
+    /// Refuses every change, and allows the directory to be missing.
+    pub(super) read_only: bool,
 }
 
 impl Directory {
@@ -80,15 +82,27 @@ impl Directory {
     /// Names that aren't UTF-8 are left out: nothing here creates one.
     pub(super) fn file_names(&self) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
-        for entry in fs::read_dir(&self.path)? {
+        let entries = match fs::read_dir(&self.path) {
+            Err(error) if self.read_only && error.kind() == ErrorKind::NotFound => {
+                return Ok(names)
+            }
+            entries => entries?,
+        };
+        for entry in entries {
             names.extend(entry?.file_name().into_string().ok());
         }
         Ok(names)
     }
 
-    /// Waits for the bucket's lock. A lock belongs to its open file, so each call opens the file
-    /// again: two tasks of one process exclude each other too.
+    /// Waits for the bucket's lock, which every change needs. A lock belongs to its open file, so
+    /// each call opens the file again: two tasks of one process exclude each other too.
     pub(super) fn exclusive(&self) -> io::Result<Locked<'_>> {
+        if self.read_only {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "the store is open for reading only",
+            ));
+        }
         let started = Instant::now();
         let file = open_lock_file(&self.path.join(LOCK))?;
         let mut delay = Duration::from_millis(policy::LOCK_POLL_MIN_MILLIS);
@@ -341,6 +355,7 @@ mod tests {
             path: base.path().to_owned(),
             retention: TimeDelta::seconds(60),
             record_bytes: 64,
+            read_only: false,
         };
         fs::write(dir.record("r.1"), "garbage").unwrap();
         for error in [
@@ -358,6 +373,7 @@ mod tests {
             path: base.path().join("bucket"),
             retention: TimeDelta::seconds(60),
             record_bytes: 64,
+            read_only: false,
         };
         fs::create_dir(&dir.path).unwrap();
         let locked = dir.exclusive().unwrap();

@@ -18,6 +18,7 @@ pub mod plan_source;
 pub mod reviews;
 pub mod runtime;
 pub mod tools;
+pub mod wait;
 
 use std::sync::Arc;
 

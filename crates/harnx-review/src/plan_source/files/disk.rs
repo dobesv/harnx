@@ -2,6 +2,8 @@
 
 //! The files of a file plan as they are on disk now, and the plan items they make up.
 
+mod open;
+
 use super::super::{ItemContent, PlanItemKind, PlanSourceError};
 use anyhow::anyhow;
 use sha2::{Digest as _, Sha256};
@@ -13,6 +15,7 @@ use std::{
 
 /// The browser sends revisions back as JSON numbers, which are exact only up to 2^53.
 const REVISION_MASK: u64 = (1 << 53) - 1;
+const READ_FAILED: &str = "reading a plan file failed";
 /// The shortest Markdown code fence.
 const FENCE_LENGTH: usize = 3;
 /// A Markdown line indented by this many spaces is code, so it can't be a fence.
@@ -25,16 +28,43 @@ pub(super) struct PlanFile {
     pub path: PathBuf,
 }
 
+/// How a file is read.
+pub(super) struct Access {
+    /// The directory that nothing may lead out of, which holds the file's path. `None` opens the
+    /// path wherever it leads.
+    pub root: Option<PathBuf>,
+    pub denied: Denied,
+}
+
+/// What a file is when permissions keep its path from being resolved.
+pub(super) enum Denied {
+    /// The same as a missing one.
+    Missing,
+    /// One that can't be read, though it may well exist.
+    Unreadable,
+}
+
 impl PlanFile {
-    /// Reads the file as it is now. At most one byte over `max` is read, however large it is.
-    pub(super) fn read(self, max: usize) -> Result<ItemContent, PlanSourceError> {
-        let Some(file) = open_regular(&self.path).map_err(read_failed)? else {
+    /// Reads the file as it is now. At most one byte over `max` is read, however large it is. A
+    /// file whose path leads somewhere else now, or can't be resolved, is a missing one: someone
+    /// who can write in an allowed directory could otherwise swap a directory for a link that leads
+    /// out, or for one that keeps the rest of the plan from loading.
+    pub(super) fn read(self, max: usize, access: Access) -> Result<ItemContent, PlanSourceError> {
+        if let Some(reason) = moved(&self.path, access.denied)? {
+            eprintln!(
+                "harnx-review plan file {}: {reason}, so it is not read",
+                self.url
+            );
+            return Err(PlanSourceError::NotFound(self.url));
+        }
+        let opened = open::open_regular(&self.path, access.root.as_deref());
+        let Some(file) = opened.map_err(read_failed)? else {
             return Err(PlanSourceError::NotFound(self.url));
         };
         let bytes = read_bounded(file, max as u64)?;
         let revision = revision_of(&bytes);
         let content = String::from_utf8(bytes)
-            .map_err(|_| PlanSourceError::Read(anyhow!("plan file is not UTF-8")))?;
+            .map_err(|_| PlanSourceError::Read(anyhow!("not UTF-8 text").context(READ_FAILED)))?;
         Ok(ItemContent {
             title: title(&content, &self.path),
             url: self.url,
@@ -42,6 +72,18 @@ impl PlanFile {
             content,
             revision,
         })
+    }
+}
+
+/// Why the canonical `path` no longer leads to what it did, if it doesn't.
+fn moved(path: &Path, denied: Denied) -> Result<Option<String>, PlanSourceError> {
+    match (path.canonicalize(), denied) {
+        (Ok(now), _) if now == path => Ok(None),
+        (Ok(_), _) => Ok(Some("its path now resolves elsewhere".to_owned())),
+        (Err(error), Denied::Unreadable) if error.kind() == ErrorKind::PermissionDenied => {
+            Err(read_failed(error))
+        }
+        (Err(error), _) => Ok(Some(format!("its path can't be resolved ({error})"))),
     }
 }
 
@@ -63,69 +105,7 @@ fn read_bounded(file: File, max: u64) -> Result<Vec<u8>, PlanSourceError> {
 }
 
 fn read_failed(error: io::Error) -> PlanSourceError {
-    PlanSourceError::Read(anyhow!(error).context("reading a plan file failed"))
-}
-
-/// `path` resolved to the regular file it names, which must be readable. Errors name it as `given`.
-pub(super) async fn canonical_file(path: &Path, given: &Path) -> Result<String, PlanSourceError> {
-    let not_found = || PlanSourceError::NotFound(given.display().to_string());
-    let canonical = tokio::fs::canonicalize(path)
-        .await
-        .map_err(|_| not_found())?;
-    let opened = {
-        let canonical = canonical.clone();
-        blocking(move || Ok(open_regular(&canonical))).await?
-    };
-    if !matches!(opened, Ok(Some(_))) {
-        return Err(not_found());
-    }
-    canonical
-        .into_os_string()
-        .into_string()
-        .map_err(|_| PlanSourceError::InvalidPaths("plan file paths must be valid UTF-8"))
-}
-
-/// Opens the regular file at `path`, or returns `None` when there isn't one. The path had no links
-/// in it when it was registered. If its final component has become a link since, that isn't
-/// followed. Parent directories are trusted: only someone the user
-/// lets write there can replace them.
-fn open_regular(path: &Path) -> io::Result<Option<File>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => (),
-        Ok(_) => return Ok(None),
-        Err(error) if missing(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    open_unfollowed(path)
-}
-
-/// The file may have been swapped since it was checked, so this doesn't follow a link or wait for
-/// a FIFO.
-fn open_unfollowed(path: &Path) -> io::Result<Option<File>> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(crate::policy::OPEN_REPARSE_POINT);
-    }
-    match options.open(path) {
-        Ok(file) => Ok(file.metadata()?.is_file().then_some(file)),
-        Err(error) if missing(&error) => Ok(None),
-        // How `O_NOFOLLOW` refuses a link.
-        #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn missing(error: &io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    PlanSourceError::Read(anyhow!(error).context(READ_FAILED))
 }
 
 /// Runs file work off the async threads.
@@ -224,26 +204,45 @@ mod tests {
     #[test]
     fn a_file_can_be_read_without_a_size_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("plan.md");
+        // The temporary directory may itself be under a link.
+        let path = dir.path().canonicalize().unwrap().join("plan.md");
         std::fs::write(&path, "# Real\n").unwrap();
         let file = PlanFile {
             url: "cid:plan".into(),
             kind: PlanItemKind::Index,
             path,
         };
-        assert_eq!(file.read(usize::MAX).unwrap().content, "# Real\n");
+        let access = Access {
+            root: None,
+            denied: Denied::Missing,
+        };
+        assert_eq!(file.read(usize::MAX, access).unwrap().content, "# Real\n");
     }
 
-    /// As when a link takes the file's place after its metadata was checked.
+    /// The same path would otherwise be registered for one file and serve another.
     #[cfg(unix)]
     #[test]
-    fn a_link_found_at_open_is_a_missing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
-        std::fs::write(&target, "x").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(open_unfollowed(&link).unwrap().is_none());
-        assert!(open_unfollowed(&target).unwrap().is_some());
+    fn a_path_through_a_link_inside_the_root_is_a_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/a.md"), "x").unwrap();
+        std::os::unix::fs::symlink("notes", root.join("link")).unwrap();
+        let read = |name: &str| {
+            let file = PlanFile {
+                url: name.into(),
+                kind: PlanItemKind::Note,
+                path: root.join(name),
+            };
+            let access = Access {
+                root: Some(root.clone()),
+                denied: Denied::Missing,
+            };
+            file.read(64, access)
+        };
+        assert_eq!(read("notes/a.md").unwrap().content, "x");
+        let through_link = read("link/a.md");
+        assert!(matches!(through_link, Err(PlanSourceError::NotFound(_))));
     }
 
     #[test]

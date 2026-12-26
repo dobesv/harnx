@@ -4,17 +4,21 @@ mod delivery;
 mod file_plans;
 mod file_store;
 mod link;
+mod mcp_stdio;
 #[cfg(unix)]
 mod permissions;
 mod plan_api;
 mod plan_source;
 pub(crate) mod process;
 mod security;
+mod standalone_tools;
 mod tools;
+mod wait;
 
 use crate::{
     fixtures::TOKEN,
     nats_auth::fixture::{body, call, headers, AuthFixture, SERVICE_USER_ID},
+    nats_reviews::fixture::selection,
 };
 use axum::{
     http::{header, HeaderMap, Method, StatusCode},
@@ -27,6 +31,7 @@ use harnx_review::{
     github::{Endpoints, RepoContext},
     listener::Bounds,
     local::{Identity, LocalAccess},
+    plan_source::PlanRoots,
     reviews::{ReviewPolicy, ReviewStore},
     runtime::{self, Listeners, ModeSettings, Runtime, RuntimeSettings, StoreSettings},
     Service,
@@ -160,6 +165,20 @@ impl Local {
         assert_eq!(status, StatusCode::OK, "{review}");
         comparison
     }
+    /// Submits every comment of the comparison's review.
+    async fn submit(&self, comparison: &Value) {
+        let (status, review) = self.get(&review_path(comparison, "")).await;
+        assert_eq!(status, StatusCode::OK, "{review}");
+        let request = json!({
+            "generation": review["review"]["generation"],
+            "expected_revision": review["revision"],
+            "selected": selection(review["review"]["comments"].as_array().unwrap()),
+        });
+        let path = review_path(comparison, "/submit");
+        let headers = self.write_headers();
+        let (status, submitted) = self.send(Method::POST, &path, &headers, request).await;
+        assert_eq!(status, StatusCode::OK, "{submitted}");
+    }
 }
 
 fn review_path(comparison: &Value, suffix: &str) -> String {
@@ -199,10 +218,14 @@ fn settings(
     }
 }
 
-/// [`settings`] with the reviews in `store_dir` instead of NATS.
+/// [`settings`] with the reviews in `store_dir` instead of NATS, and plan files from the fixture's
+/// directory.
 fn settings_files(f: &AuthFixture, cache_root: PathBuf, store_dir: PathBuf) -> RuntimeSettings {
     RuntimeSettings {
-        store: StoreSettings::Files { dir: store_dir },
+        store: StoreSettings::Files {
+            dir: store_dir,
+            plan_roots: PlanRoots::open(f.git.root.path(), &[]).unwrap(),
+        },
         ..settings(f, cache_root, token_file(f), Duration::from_secs(10))
     }
 }
