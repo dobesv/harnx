@@ -1,6 +1,6 @@
 //! Fullscreen rendering for independently monitored nested sessions.
 
-use crate::markdown_render::RenderedEntry;
+use crate::markdown_render::{render_entries, EntryFocus, RenderedEntry};
 use crate::types::{
     MonitoredSessionKey, MonitoredSessionState, RenderEntryState, SubAgentInvocationProgress,
     SubAgentStatus, TranscriptItem, Tui, SPINNER_FRAMES,
@@ -456,28 +456,12 @@ fn render_child_body(
     render: ChildEntryRender<'_>,
 ) {
     let entries = render_child_entries(&mut state.transcript, render);
-    scroll_focused_child_into_view(state, area);
-    state.scroll.render(frame, area, &entries, |entry| {
-        (entry.total_height as usize, entry.clone())
-    });
-    if !state.scroll.follow {
-        state.scroll.position = state.scroll.position.min(state.scroll.last_max_position);
-    }
-}
-
-fn scroll_focused_child_into_view(state: &mut MonitoredSessionState, area: Rect) {
-    if !state.scroll_to_focused_item {
-        return;
-    }
-    if let Some(focus) = state.transcript_focus {
-        state.scroll.position = state.scroll.scroll_position_to_show_item(
-            focus,
-            area.width,
-            area.height as usize,
-            state.transcript.len(),
-        );
-    }
-    state.scroll_to_focused_item = false;
+    let show = std::mem::take(&mut state.scroll_to_focused_item);
+    let focus = EntryFocus {
+        item: state.transcript_focus,
+        show,
+    };
+    render_entries(frame, area, &mut state.scroll, &entries, focus);
 }
 
 /// Child-view footer. An active notice (refusal, paste consumed, no-target)

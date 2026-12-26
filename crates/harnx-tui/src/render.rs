@@ -1,4 +1,8 @@
-use crate::markdown_render::{MarkdownBlockData, RenderedEntry};
+use crate::assistant_render::render_assistant_text;
+use crate::hyperlink::web_link_style;
+use crate::markdown_render::{
+    hard_wrap_long_url, render_entries, EntryFocus, MarkdownBlockData, RenderedEntry,
+};
 use crate::subagent_render::{render_subagent_detail, render_subagent_row};
 use crate::types::{
     App, InteractionFocus, ModalState, TranscriptItem, MAX_INPUT_HEIGHT, MIN_INPUT_HEIGHT,
@@ -7,10 +11,11 @@ use crate::types::{
 use crate::types::{RenderEntryState, RenderedCache, Tui};
 use harnx_core::event::{AgentEvent, SessionEvent, TurnEvent};
 use harnx_runtime::config::GlobalConfig;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 use syntect::highlighting::Theme;
 use unicode_width::UnicodeWidthStr;
@@ -271,7 +276,7 @@ impl Tui {
                 // unclosed `**bold` mid-stream simply renders as literal
                 // asterisks for the moment, then upgrades to bold once the
                 // closing `**` arrives in a later chunk.
-                let mut entry = crate::assistant_render::render_assistant_text(text, width, theme);
+                let mut entry = render_assistant_text(text, width, theme, state.skip_cache);
                 if let Some(suffix) =
                     Self::render_meta_suffix(*seq, *timestamp, show_seq, show_ts, use_utc)
                 {
@@ -565,60 +570,27 @@ impl Tui {
         )
     }
 
+    /// Shows the complete label and target. Terminals that find URLs in the
+    /// text themselves, and anyone copying one, need it whole and without added
+    /// spaces, so rows break between any two characters and continue in the
+    /// first column.
     fn render_markdown_link(text: &str, url: &str, width: u16) -> RenderedEntry {
-        let max_w = usize::from(width);
-        let prefix = "  → ";
-        let prefix_w = UnicodeWidthStr::width(prefix);
-        if max_w <= prefix_w {
-            let truncated: String = prefix.chars().take(max_w).collect();
-            return RenderedEntry::from_lines(
-                vec![Line::from(vec![Span::styled(
-                    truncated,
-                    Style::default().fg(Color::DarkGray),
-                )])],
-                width,
-            );
-        }
-        let remaining = max_w - prefix_w;
-
+        let link = web_link_style(url).unwrap_or_default();
+        let dim = Style::default().fg(Color::DarkGray);
+        let cyan = Style::default().fg(Color::Cyan).patch(link);
         let spans = if text.is_empty() || text == url {
-            let display_url = truncate_display_str(url, remaining);
-            vec![
-                Span::styled(prefix, Style::default().fg(Color::DarkGray)),
-                Span::styled(display_url, Style::default().fg(Color::Cyan)),
-            ]
+            vec![Span::styled(url.to_string(), cyan)]
         } else {
-            let text_w = UnicodeWidthStr::width(text);
-            let url_formatted = format!(" ({url})");
-            let url_w = UnicodeWidthStr::width(url_formatted.as_str());
-            if text_w + url_w <= remaining {
-                vec![
-                    Span::styled(prefix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(text.to_string(), Style::default().fg(Color::Cyan)),
-                    Span::styled(url_formatted, Style::default().fg(Color::DarkGray)),
-                ]
-            } else if text_w + 5 <= remaining {
-                let url_budget = remaining - text_w;
-                let inner_budget = url_budget.saturating_sub(3);
-                let truncated_url = truncate_display_str(url, inner_budget);
-                vec![
-                    Span::styled(prefix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(text.to_string(), Style::default().fg(Color::Cyan)),
-                    Span::styled(
-                        format!(" ({truncated_url})"),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]
-            } else {
-                let display_text = truncate_display_str(text, remaining);
-                vec![
-                    Span::styled(prefix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(display_text, Style::default().fg(Color::Cyan)),
-                ]
-            }
+            vec![
+                Span::styled(text.to_string(), cyan),
+                Span::styled(" (", dim),
+                Span::styled(url.to_string(), dim.patch(link)),
+                Span::styled(")", dim),
+            ]
         };
-
-        RenderedEntry::from_lines(vec![Line::from(spans)], width)
+        let prefix: String = "  → ".chars().take(usize::from(width)).collect();
+        let lines = hard_wrap_long_url(vec![Span::styled(prefix, dim)], spans, width);
+        RenderedEntry::from_lines(lines, width)
     }
 
     fn bottom_region_height(&self, input_width: u16, screen_height: u16) -> u16 {
@@ -865,13 +837,9 @@ impl Tui {
             &selection,
         );
 
-        self.app
-            .scroll_state
-            .render(frame, chunks[0], &transcript_entries, |entry| {
-                (entry.total_height as usize, entry.clone())
-            });
-
-        self.clamp_scroll_position();
+        let scroll = &mut self.app.scroll_state;
+        let focus = EntryFocus::default();
+        render_entries(frame, chunks[0], scroll, &transcript_entries, focus);
 
         self.app.last_known_input_width = chunks[1].width.saturating_sub(2).max(1);
 
@@ -984,31 +952,6 @@ impl Tui {
         self.interaction_pending()
             && self.app.interaction_focus == InteractionFocus::Tray
             && self.read_view_active()
-    }
-
-    /// Clamp position to the freshly-updated last_max_position.
-    ///
-    /// `scroll_down()` and `scroll_up()` operate against the *previous*
-    /// render's `last_max_position`.  When content grows between frames
-    /// (e.g. a streaming LLM response makes a transcript item taller),
-    /// the old ceiling is too small: `scroll_down` hits it prematurely and
-    /// sets `follow = true` at the wrong value.  On the next render the
-    /// real max is updated, but by then `position` is stuck above the
-    /// actual maximum.  Every subsequent `scroll_up` tick then burns off
-    /// the excess before any visual movement occurs — the "dead zone".
-    ///
-    /// Clamping here, immediately after the real max is known, prevents
-    /// position from ever drifting above `last_max_position`.  This costs
-    /// nothing (it is a simple saturating compare) and eliminates the
-    /// dead zone completely.
-    fn clamp_scroll_position(&mut self) {
-        if !self.app.scroll_state.follow {
-            self.app.scroll_state.position = self
-                .app
-                .scroll_state
-                .position
-                .min(self.app.scroll_state.last_max_position);
-        }
     }
 
     /// Render the retained read view into the main region when the pending
@@ -1568,23 +1511,29 @@ impl Tui {
         lines
     }
 
-    fn cid_document_entries(&self, width: u16) -> Vec<RenderedEntry> {
+    /// The body and the "Links" heading of an open document keep to `margins`;
+    /// the link rows after them get the full `width`.
+    fn cid_document_entries(&self, margins: Margins, width: u16) -> Vec<DocEntry> {
         let Some(view) = &self.app.doc_view else {
             return Vec::new();
         };
-        if width == 0 {
+        if margins.width == 0 {
             return Vec::new();
         }
-        let mut entries = vec![crate::markdown_render::render_markdown(
+        let body = crate::markdown_render::render_markdown(
             &view.text,
             Style::default(),
-            width,
+            margins.width,
             self.code_theme.as_ref(),
-        )];
+        );
+        let mut entries = vec![DocEntry {
+            entry: body,
+            margins,
+        }];
         if view.links.is_empty() {
             return entries;
         }
-        entries.push(RenderedEntry::from_lines(
+        let heading = RenderedEntry::from_lines(
             vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -1592,14 +1541,19 @@ impl Tui {
                     Style::default().add_modifier(Modifier::BOLD),
                 )),
             ],
-            width,
-        ));
+            margins.width,
+        );
+        entries.push(DocEntry {
+            entry: heading,
+            margins,
+        });
         entries.extend(view.links.iter().enumerate().map(|(index, link)| {
-            let mut rendered = Self::render_markdown_link(&link.text, &link.url, width);
+            let mut entry = Self::render_markdown_link(&link.text, &link.url, width);
             if view.focused_link == Some(index) {
-                rendered.reverse_style();
+                entry.reverse_style();
             }
-            rendered
+            let margins = Margins { left: 0, width };
+            DocEntry { entry, margins }
         }));
         entries
     }
@@ -1634,12 +1588,29 @@ impl Tui {
 
     fn render_cid_document_content(&mut self, frame: &mut Frame<'_>, area: ratatui::layout::Rect) {
         let areas = cid_document_scroll_areas(area);
-        let entries = self.cid_document_entries(areas.content.width);
-        self.app
-            .detail_view_scroll
-            .render_in_areas(frame, areas, &entries, |entry| {
-                (usize::from(entry.total_height.max(1)), entry.clone())
-            });
+        let margins = Margins::between(area, areas.content);
+        let entries = self.cid_document_entries(margins, area.width);
+        let focused_entry = self
+            .app
+            .doc_view
+            .as_ref()
+            .and_then(|view| view.focused_link)
+            .map(doc_link_entry);
+        // Link rows take the whole width, and the body keeps the margins itself.
+        let areas = ratatui_widget_scrolling::ScrollAreas {
+            content: Rect {
+                x: area.x,
+                width: area.width,
+                ..areas.content
+            },
+            ..areas
+        };
+        let scroll = &mut self.app.detail_view_scroll;
+        let heights = entries.iter().map(DocEntry::height).collect();
+        scroll.lay_out(areas.content, heights, focused_entry, false);
+        scroll.render_in_areas(frame, areas, &entries, |entry| {
+            (entry.height(), entry.clone())
+        });
     }
 
     pub(super) fn render_detail_view(
@@ -1847,27 +1818,6 @@ impl Tui {
         let use_utc = self.app.use_utc_timestamps;
         let selection = self.frame_selection();
 
-        if self.app.scroll_to_focused_item {
-            if let Some(focus) = self.app.transcript_focus {
-                // Prime the browsing-view height cache from the main scroll state so that
-                // scroll_position_to_show_item has accurate per-item heights even on the
-                // very first render of the browsing overlay (before it has rendered anything
-                // itself). Without this, the cache defaults to height=1 per item, producing
-                // a wildly incorrect scroll position for multi-line transcript items.
-                self.app
-                    .browsing_view_scroll
-                    .copy_height_cache_from(&self.app.scroll_state);
-                let position = self.app.browsing_view_scroll.scroll_position_to_show_item(
-                    focus,
-                    chunks[0].width,
-                    chunks[0].height as usize,
-                    self.app.transcript.len(),
-                );
-                self.app.browsing_view_scroll.position = position;
-            }
-            self.app.scroll_to_focused_item = false;
-        }
-
         let transcript_entries = self.prepare_transcript_entries(
             chunks[0].width,
             show_seq,
@@ -1876,18 +1826,13 @@ impl Tui {
             &selection,
         );
 
-        self.app
-            .browsing_view_scroll
-            .render(frame, chunks[0], &transcript_entries, |entry| {
-                (entry.total_height as usize, entry.clone())
-            });
-
-        // Clamp position to the freshly-updated last_max_position
-        self.app.browsing_view_scroll.position = self
-            .app
-            .browsing_view_scroll
-            .position
-            .min(self.app.browsing_view_scroll.last_max_position);
+        let show = std::mem::take(&mut self.app.scroll_to_focused_item);
+        let focus = EntryFocus {
+            item: self.app.transcript_focus,
+            show,
+        };
+        let scroll = &mut self.app.browsing_view_scroll;
+        render_entries(frame, chunks[0], scroll, &transcript_entries, focus);
 
         self.render_browsing_footer(frame, chunks[1], &selection.fold);
     }
@@ -1954,6 +1899,51 @@ fn push_surface_detail_lines(
     if let Some(resolved) = resolved {
         runtime_note::push_detail_field(lines, label_style, "answered", resolved);
     }
+}
+
+/// Columns that an entry of a document is drawn in.
+#[derive(Clone, Copy)]
+struct Margins {
+    left: u16,
+    width: u16,
+}
+
+impl Margins {
+    fn between(outer: Rect, inner: Rect) -> Self {
+        Self {
+            left: inner.x - outer.x,
+            width: inner.width,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DocEntry {
+    entry: RenderedEntry,
+    margins: Margins,
+}
+
+impl DocEntry {
+    fn height(&self) -> usize {
+        usize::from(self.entry.total_height.max(1))
+    }
+}
+
+impl Widget for DocEntry {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let area = Rect {
+            x: area.x + self.margins.left,
+            width: self.margins.width,
+            ..area
+        };
+        self.entry.render(area, buf);
+    }
+}
+
+/// Index in the scrolled document of the row for link `index`: the body and the
+/// "Links" heading come first.
+pub(crate) fn doc_link_entry(index: usize) -> usize {
+    index + 2
 }
 
 pub(crate) fn cid_document_scroll_areas(

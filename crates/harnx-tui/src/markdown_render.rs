@@ -1,8 +1,9 @@
 use std::ops::Range;
 use std::sync::LazyLock;
 
+use crate::hyperlink::web_link_style;
 use pulldown_cmark::{
-    CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
+    CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
 };
 use ratatui::{
     buffer::Buffer,
@@ -10,7 +11,9 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Cell, Paragraph, Row, Table, Widget, Wrap},
+    Frame,
 };
+use ratatui_widget_scrolling::ScrollState;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color as SyntectColor, FontStyle, Theme};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
@@ -60,18 +63,37 @@ pub struct RenderedEntry {
     pub links: Vec<ExtractedLink>,
 }
 
+/// The entry with the focus, if any, and whether to scroll to it: the last two
+/// arguments of [`ScrollState::lay_out`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EntryFocus {
+    pub item: Option<usize>,
+    pub show: bool,
+}
+
+/// Draws `entries` below each other in `area`, scrolled by `scroll`.
+pub(crate) fn render_entries(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scroll: &mut ScrollState,
+    entries: &[RenderedEntry],
+    focus: EntryFocus,
+) {
+    let height = |entry: &RenderedEntry| usize::from(entry.total_height);
+    let heights = entries.iter().map(height).collect();
+    scroll.lay_out(area, heights, focus.item, focus.show);
+    scroll.render(frame, area, entries, |entry| (height(entry), entry.clone()));
+}
+
 impl RenderedEntry {
     pub fn from_lines(lines: Vec<Line<'static>>, width: u16) -> RenderedEntry {
         if lines.is_empty() {
             return RenderedEntry::default();
         }
-        let height = Paragraph::new(lines.clone())
-            .wrap(Wrap { trim: false })
-            .line_count(width) as u16;
-        let total_height = height;
+        let height = paragraph_height(&lines, width);
         RenderedEntry {
             blocks: vec![MarkdownBlockData::Paragraph { lines, height }],
-            total_height,
+            total_height: height,
             links: Vec::new(),
         }
     }
@@ -625,6 +647,7 @@ impl BlockEmitter {
     }
 }
 
+// qual:allow(srp, god_struct) reason: "one handler per kind of parser event, all of them writing to the same line, cell and block state"
 struct MarkdownRenderer<'a> {
     emitter: BlockEmitter,
     theme: Option<&'a Theme>,
@@ -638,6 +661,57 @@ struct MarkdownRenderer<'a> {
     links: Vec<ExtractedLink>,
     current_link: Option<(String, String)>,
     split_url: SplitUrl<'a>,
+    linking: Linking,
+}
+
+/// Which web links in the text become hyperlinks. Every target takes a slot in
+/// a registry that is never emptied, so one that nobody can click must not be
+/// registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Linking {
+    /// None: the text isn't shown, or the user should see where a link goes.
+    Off,
+    /// Those whose target is complete, while more text may be on the way. A bare
+    /// URL that ends the text may grow, and so may the definition that a
+    /// reference link takes its target from. `[text](url)` and `<url>` are links
+    /// only once they are closed.
+    Streaming,
+    All,
+}
+
+impl Linking {
+    /// The hyperlink part of the style of text that links to `url`.
+    fn target_style(self, url: &str) -> Style {
+        (self != Self::Off)
+            .then_some(url)
+            .and_then(web_link_style)
+            .unwrap_or_default()
+    }
+
+    /// Like [`Linking::target_style`] for a link in Markdown syntax.
+    fn markdown_link_style(self, link_type: LinkType, url: &str) -> Style {
+        let complete = matches!(
+            link_type,
+            LinkType::Inline | LinkType::Autolink | LinkType::Email
+        );
+        if self == Self::Streaming && !complete {
+            return Style::default();
+        }
+        self.target_style(url)
+    }
+
+    /// Like [`Linking::target_style`] for a bare URL. `rest` follows it in its
+    /// text event, and `source` follows that event.
+    fn bare_url_style(self, url: &str, rest: &str, source: &str) -> Style {
+        if self == Self::Streaming
+            && ![rest, source]
+                .iter()
+                .any(|text| text.contains(char::is_whitespace))
+        {
+            return Style::default();
+        }
+        self.target_style(url)
+    }
 }
 
 /// Follows a bare URL across the emphasis events pulldown-cmark splits it
@@ -650,6 +724,10 @@ struct MarkdownRenderer<'a> {
 /// URL as written. Anything else ends it, so `**https://x.test**'s` or a URL
 /// in a table cell keeps just the visible URL. So does trailing punctuation
 /// that `trimmed_url_len` drops: `https://x.test.**Next**` stops at `test`.
+///
+/// Until the URL ends, its text is all that gets pushed and none of it is
+/// wrapped or moved to a table row. `MarkdownRenderer::finish_split_url` relies
+/// on that to link the text once the target is final.
 struct SplitUrl<'a> {
     source: &'a str,
     pending: Option<PendingUrl>,
@@ -658,6 +736,8 @@ struct SplitUrl<'a> {
 struct PendingUrl {
     /// Index of the extracted link in `MarkdownRenderer::links`.
     link: usize,
+    /// Index of the URL's first span in `active_spans`.
+    first_span: usize,
     /// The URL as written so far: displayed text plus emphasis delimiters.
     written: String,
     /// Source offset the URL has been followed to.
@@ -670,11 +750,27 @@ struct PendingUrl {
     closed_len: usize,
 }
 
+/// The spans that inline text is being added to.
+fn active_spans<'a>(
+    table: &'a mut Option<TableState>,
+    line: &'a mut Vec<Span<'static>>,
+) -> &'a mut Vec<Span<'static>> {
+    match table {
+        Some(table) => &mut table.current_cell_spans,
+        None => line,
+    }
+}
+
 impl SplitUrl<'_> {
+    fn source_after(&self, offset: usize) -> &str {
+        self.source.get(offset..).unwrap_or_default()
+    }
+
     /// Starts following a URL whose text reaches the end of its event.
-    fn start(&mut self, link: usize, written: &str, source_end: usize) {
+    fn start(&mut self, link: usize, first_span: usize, written: &str, source_end: usize) {
         self.pending = Some(PendingUrl {
             link,
+            first_span,
             written: written.to_string(),
             source_end,
             depth: 0,
@@ -682,14 +778,14 @@ impl SplitUrl<'_> {
         });
     }
 
-    /// Continues the URL through emphasis start/end events; any other
-    /// non-text event ends it.
-    fn observe(&mut self, event: &Event<'_>, range: &Range<usize>, links: &mut [ExtractedLink]) {
+    /// Whether the URL carries on after a non-text event. Only the start or end
+    /// of an emphasis can continue it.
+    fn continue_event(&mut self, event: &Event<'_>, range: &Range<usize>) -> bool {
         let source = self.source;
         let Some(pending) = self.pending.as_mut() else {
-            return;
+            return false;
         };
-        let continues = match event {
+        match event {
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
                 let opens = source
                     .get(range.start..)
@@ -709,27 +805,18 @@ impl SplitUrl<'_> {
                 joined
             }
             _ => false,
-        };
-        if !continues {
-            self.finish(links);
         }
     }
 
-    /// Bytes at the start of `content` that continue the URL. Trailing
-    /// punctuation the URL drops is left out and ends it.
-    fn continue_text(
-        &mut self,
-        content: &str,
-        range: &Range<usize>,
-        links: &mut [ExtractedLink],
-    ) -> usize {
+    /// Bytes at the start of `content` that continue the URL. If that isn't all
+    /// of it, the URL ends there: trailing punctuation the URL drops is left out.
+    fn continue_text(&mut self, content: &str, range: &Range<usize>) -> usize {
         let source = self.source;
         let Some(pending) = self.pending.as_mut() else {
             return 0;
         };
         let run = url_run_len(content);
         if run == 0 || !pending.append_delimiters(source, range.start) {
-            self.finish(links);
             return 0;
         }
         let before = pending.written.len();
@@ -737,17 +824,12 @@ impl SplitUrl<'_> {
         let kept = pending.trimmed_len().saturating_sub(before);
         pending.written.truncate(before + kept);
         pending.source_end = range.end;
-        if kept < content.len() {
-            self.finish(links);
-        }
         kept
     }
 
     /// Stops following the URL and stores the target it grew to.
-    fn finish(&mut self, links: &mut [ExtractedLink]) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
+    fn finish(&mut self, links: &mut [ExtractedLink]) -> Option<PendingUrl> {
+        let pending = self.pending.take()?;
         let url = &pending.written[..pending.trimmed_len()];
         // Only ever lengthen the target: the visible URL is a safe floor.
         if let Some(link) = links
@@ -757,6 +839,7 @@ impl SplitUrl<'_> {
             link.url = url.to_string();
             link.text = url.to_string();
         }
+        Some(pending)
     }
 }
 
@@ -805,6 +888,23 @@ impl<'a> MarkdownRenderer<'a> {
                 source,
                 pending: None,
             },
+            linking: Linking::All,
+        }
+    }
+
+    /// Ends the bare URL being followed, if any, and links its text. Call it
+    /// before pushing anything that isn't part of the URL. `rest` is what's left
+    /// of the text event that the URL ends in.
+    fn finish_split_url(&mut self, rest: &str) {
+        let Some(ended) = self.split_url.finish(&mut self.links) else {
+            return;
+        };
+        let url = &self.links[ended.link].url;
+        let source = self.split_url.source_after(ended.source_end);
+        let style = self.linking.bare_url_style(url, rest, source);
+        let spans = active_spans(&mut self.table_state, &mut self.emitter.current_spans);
+        for span in &mut spans[ended.first_span..] {
+            span.style = span.style.patch(style);
         }
     }
 
@@ -865,8 +965,8 @@ impl<'a> MarkdownRenderer<'a> {
     }
 
     fn handle_event(&mut self, event: Event<'_>, range: Range<usize>) {
-        if !matches!(event, Event::Text(_)) {
-            self.split_url.observe(&event, &range, &mut self.links);
+        if !matches!(event, Event::Text(_)) && !self.split_url.continue_event(&event, &range) {
+            self.finish_split_url("");
         }
         let span_style = resolve_span_style(
             self.emitter.base_style,
@@ -914,29 +1014,38 @@ impl<'a> MarkdownRenderer<'a> {
         }
         // pulldown-cmark has no GFM autolink-literal extension, so bare URLs
         // arrive as plain text. Style them and collect them like real links.
-        let continued = self
-            .split_url
-            .continue_text(content, &range, &mut self.links);
+        let continued = self.split_url.continue_text(content, &range);
         if continued > 0 {
             self.push_text_or_cell(&content[..continued], span_style.patch(link_style()));
         }
         let content = &content[continued..];
+        if !content.is_empty() {
+            self.finish_split_url(content);
+        }
         let mut cursor = 0;
         for url in find_bare_urls(content) {
             if url.start > cursor {
                 self.push_text_or_cell(&content[cursor..url.start], span_style);
             }
             let url_text = &content[url.clone()];
-            self.push_text_or_cell(url_text, span_style.patch(link_style()));
+            // Only a URL that runs to the end of the event can continue in
+            // the next one; dropped trailing punctuation is a gap that ends it.
+            let rest = &content[url.end..];
+            let first_span =
+                active_spans(&mut self.table_state, &mut self.emitter.current_spans).len();
+            let mut url_style = span_style.patch(link_style());
+            if !rest.is_empty() {
+                let source = self.split_url.source_after(range.end);
+                url_style = url_style.patch(self.linking.bare_url_style(url_text, rest, source));
+            }
+            self.push_text_or_cell(url_text, url_style);
             self.links.push(ExtractedLink {
                 text: url_text.to_string(),
                 url: url_text.to_string(),
             });
-            // Only a URL that runs to the end of the event can continue in
-            // the next one; dropped trailing punctuation is a gap that ends it.
-            if url.end == content.len() {
+            if rest.is_empty() {
                 self.split_url
-                    .start(self.links.len() - 1, url_text, range.end);
+                    .start(self.links.len() - 1, first_span, url_text, range.end);
             }
             cursor = url.end;
         }
@@ -1034,9 +1143,15 @@ impl<'a> MarkdownRenderer<'a> {
             Tag::Emphasis | Tag::Strong | Tag::Strikethrough => {
                 push_inline(&mut self.inline_stack, inline_style_for_tag(&tag), false);
             }
-            Tag::Link { dest_url, .. } => {
+            Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            } => {
+                let target = self.linking.markdown_link_style(link_type, &dest_url);
+                let style = link_style().patch(target);
                 self.current_link = Some((String::new(), dest_url.into_string()));
-                push_inline(&mut self.inline_stack, link_style(), true);
+                push_inline(&mut self.inline_stack, style, true);
             }
             Tag::CodeBlock(kind) => self.start_code_block(kind),
             Tag::Table(_) => {
@@ -1156,7 +1271,7 @@ impl<'a> MarkdownRenderer<'a> {
     }
 
     fn finish(mut self) -> RenderedEntry {
-        self.split_url.finish(&mut self.links);
+        self.finish_split_url("");
         self.emitter.finish(&mut self.tracker, self.links)
     }
 }
@@ -1454,6 +1569,38 @@ pub fn render_markdown(
     width: u16,
     theme: Option<&Theme>,
 ) -> RenderedEntry {
+    render_linked(text, base_style, width, theme, Linking::All)
+}
+
+/// [`render_markdown`] without hyperlinks, for text that the user judges before
+/// allowing it. A link's label could hide where it goes.
+pub(crate) fn render_unlinked_markdown(
+    text: &str,
+    base_style: Style,
+    width: u16,
+    theme: Option<&Theme>,
+) -> RenderedEntry {
+    render_linked(text, base_style, width, theme, Linking::Off)
+}
+
+/// [`render_markdown`] for text that is still arriving. A bare URL becomes a
+/// hyperlink once whitespace follows it, a reference link not at all.
+pub(crate) fn render_streaming_markdown(
+    text: &str,
+    base_style: Style,
+    width: u16,
+    theme: Option<&Theme>,
+) -> RenderedEntry {
+    render_linked(text, base_style, width, theme, Linking::Streaming)
+}
+
+fn render_linked(
+    text: &str,
+    base_style: Style,
+    width: u16,
+    theme: Option<&Theme>,
+    linking: Linking,
+) -> RenderedEntry {
     // The parser emits adjacent `Text` events around entities, escapes and
     // unmatched delimiters (`a=1&amp;b=2` arrives as three events). Merging
     // them lets bare-URL detection see each URL whole.
@@ -1461,6 +1608,7 @@ pub fn render_markdown(
         Parser::new_ext(text, markdown_parser_options()).into_offset_iter(),
     );
     let mut renderer = MarkdownRenderer::new(base_style, width, theme, text);
+    renderer.linking = linking;
 
     for (event, range) in parser {
         renderer.handle_event(event, range);
@@ -1488,7 +1636,7 @@ fn web_scheme_len(url: &str) -> Option<usize> {
 
 /// Extracts unique links from markdown text, deduplicated by URL (preserving first appearance).
 pub fn extract_markdown_links(markdown: &str) -> Vec<ExtractedLink> {
-    let rendered = render_markdown(markdown, Style::default(), 80, None);
+    let rendered = render_linked(markdown, Style::default(), 80, None, Linking::Off);
     let mut seen = std::collections::HashSet::new();
     let mut unique = Vec::new();
     for link in rendered.links {
@@ -1911,7 +2059,7 @@ fn split_long_url_tokens(content: Vec<Span<'static>>, avail: usize) -> Vec<WrapP
 /// at column 0 and use the full width. Indenting them would put spaces
 /// inside the URL for anyone copying the rows or relying on the terminal's
 /// URL detection, which is the bug this avoids (#3594).
-fn hard_wrap_long_url(
+pub(crate) fn hard_wrap_long_url(
     first_prefix: Vec<Span<'static>>,
     url: Vec<Span<'static>>,
     width: u16,

@@ -51,6 +51,7 @@ impl Tui {
             return;
         };
         view.focused_link = next_link(view.focused_link, view.links.len());
+        self.show_focused_doc_link();
     }
 
     fn focus_previous_doc_link(&mut self) {
@@ -58,6 +59,26 @@ impl Tui {
             return;
         };
         view.focused_link = previous_link(view.focused_link, view.links.len());
+        self.show_focused_doc_link();
+    }
+
+    /// Scrolls to the focused link's row, so ENTER never opens a target the user
+    /// can't see. A row that is already whole on screen doesn't move.
+    fn show_focused_doc_link(&mut self) {
+        let focused = self
+            .app
+            .doc_view
+            .as_ref()
+            .and_then(|view| view.focused_link);
+        let scroll = &mut self.app.detail_view_scroll;
+        let Some(entry) = focused.map(crate::render::doc_link_entry) else {
+            return;
+        };
+        // From here on, a resize keeps the focused row on screen, not the end.
+        scroll.follow = false;
+        if !scroll.is_fully_visible(entry) {
+            scroll.scroll_to_item(entry);
+        }
     }
 
     async fn open_focused_doc_link(&mut self) {

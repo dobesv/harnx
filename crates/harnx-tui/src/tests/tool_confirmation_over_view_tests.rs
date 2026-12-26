@@ -76,3 +76,18 @@ async fn tool_confirmation_scrolls_instead_of_the_view_behind_it() {
     wheel(&mut tui, ScrollUp, 0);
     assert_ne!(drawn_rows(&mut tui, SIZE), view, "the view can scroll");
 }
+
+#[tokio::test]
+async fn a_long_tool_confirmation_shows_its_scrollbar_over_the_border() {
+    let mut tui = Tui::init(&test_config()).await.unwrap();
+    tui.app.modal = Some(tool_confirmation_modal(
+        serde_json::json!({ "text": "line\n".repeat(60) }),
+        ConfirmView::RawYaml,
+        false,
+        None,
+        None,
+    ));
+    let rows = drawn_rows(&mut tui, SIZE);
+    let edge: String = rows.iter().filter_map(|row| row.chars().last()).collect();
+    assert!(edge.contains("↑█") && edge.contains("║↓"), "{edge}");
+}

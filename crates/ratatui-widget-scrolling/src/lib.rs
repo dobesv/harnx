@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::iter::zip;
+use std::ops::Range;
 
+use ratatui_core::buffer::{Buffer, Cell, CellWidth};
 use ratatui_core::layout::Rect;
 use ratatui_core::terminal::Frame;
 use ratatui_core::widgets::Widget;
@@ -50,6 +52,8 @@ pub struct ScrollState {
     pub position: usize,
     pub follow: bool,
     render_height_cache: HashMap<u16, Vec<usize>>,
+    /// Width and height that [`ScrollState::lay_out`] last ran for.
+    laid_out: Option<(u16, u16)>,
 }
 
 impl Default for ScrollState {
@@ -65,6 +69,7 @@ impl ScrollState {
             position: 0,
             follow: true,
             render_height_cache: HashMap::new(),
+            laid_out: None,
         }
     }
 
@@ -110,21 +115,73 @@ impl ScrollState {
     }
 
     /// Returns the cached element heights recorded for `width`, if any.
-    // qual:api — inspected by harnx-tui resize tests to verify post-margin cache keys.
     pub fn cached_heights_for_width(&self, width: u16) -> Option<&[usize]> {
         self.render_height_cache.get(&width).map(Vec::as_slice)
     }
 
-    /// Copy the height cache from `other` into `self`.
+    /// Sets the height of every element before they are drawn in `area`.
+    /// Rendering alone learns only the heights of elements it draws and takes
+    /// the others for one line, which puts the position wrong after a resize or
+    /// before the first draw.
     ///
-    /// This is used when a secondary scroll view (e.g. the browsing-mode overlay)
-    /// needs to immediately compute an accurate scroll position for
-    /// `scroll_position_to_show_item` without having rendered any content yet.
-    /// Copying the cache from the primary scroll view — which has already rendered
-    /// the same items at the same width — primes the secondary view with accurate
-    /// per-item heights so the first position calculation is correct.
-    pub fn copy_height_cache_from(&mut self, other: &Self) {
-        self.render_height_cache = other.render_height_cache.clone();
+    /// Keeps the position within the content, which may have shrunk. A position
+    /// past the end would make the next scrolls up show nothing.
+    ///
+    /// Scrolls to `focus` if `show` is set, or if resizing the area moved it
+    /// from the screen. A focus the user scrolled away from stays where it is,
+    /// also when they went to the end: the view then keeps following it. An area
+    /// without lines can't show the focus, so resizing to it moves nothing.
+    pub fn lay_out(&mut self, area: Rect, heights: Vec<usize>, focus: Option<usize>, show: bool) {
+        let was_visible = focus.is_some_and(|item| self.is_visible(item));
+        let size = (area.width, area.height);
+        let resized = self.laid_out.replace(size) != Some(size) && area.height > 0;
+        let max = heights
+            .iter()
+            .sum::<usize>()
+            .saturating_sub(usize::from(area.height));
+        self.render_height_cache.insert(area.width, heights);
+        self.position = if self.follow {
+            max
+        } else {
+            self.position.min(max)
+        };
+        if let Some(item) = focus
+            && (show || (resized && !self.follow && was_visible && !self.is_visible(item)))
+        {
+            self.scroll_to_item(item);
+        }
+    }
+
+    /// Scrolls as [`ScrollState::scroll_position_to_show_item`] says for the last
+    /// layout, and stops following the end.
+    pub fn scroll_to_item(&mut self, item: usize) {
+        let Some((width, height)) = self.laid_out else {
+            return;
+        };
+        let count = self.cached_heights_for_width(width).map_or(0, <[_]>::len);
+        self.position = self.scroll_position_to_show_item(item, width, height.into(), count);
+        self.follow = false;
+    }
+
+    /// Whether all lines of `item` were on screen in the last layout.
+    pub fn is_fully_visible(&self, item: usize) -> bool {
+        self.lines(item)
+            .is_some_and(|(lines, screen)| screen.start <= lines.start && lines.end <= screen.end)
+    }
+
+    fn is_visible(&self, item: usize) -> bool {
+        self.lines(item)
+            .is_some_and(|(lines, screen)| lines.start < screen.end && screen.start < lines.end)
+    }
+
+    /// The lines that `item` takes up and those on screen, both counted from the
+    /// start of the content. `None` if the screen has no lines.
+    fn lines(&self, item: usize) -> Option<(Range<usize>, Range<usize>)> {
+        let (width, height) = self.laid_out.filter(|(_, height)| *height > 0)?;
+        let heights = self.cached_heights_for_width(width)?;
+        let start = heights.iter().take(item).sum();
+        let screen = self.position..self.position + usize::from(height);
+        Some((start..start + heights.get(item)?, screen))
     }
 
     fn get_height_log_from_cache_for_width(
@@ -183,13 +240,13 @@ impl ScrollState {
 
     fn render_scrollbar(
         frame: &mut Frame,
-        scrollbar_area: Option<Rect>,
+        areas: ScrollAreas,
         scroll_position: usize,
         max_scroll_offset: usize,
     ) {
         use ratatui_widgets::scrollbar::{Scrollbar, ScrollbarState};
 
-        let Some(scrollbar_area) = scrollbar_area else {
+        let Some(scrollbar_area) = areas.scrollbar else {
             return;
         };
         if scrollbar_area.is_empty() || max_scroll_offset == 0 {
@@ -200,7 +257,17 @@ impl ScrollState {
             .end_symbol(Some("↓"));
         let mut scrollbar_state =
             ScrollbarState::new(max_scroll_offset).position(max_scroll_offset - scroll_position);
+        let column = scrollbar_area.right().saturating_sub(1);
+        let buffer = &*frame.buffer_mut();
+        let content: Vec<_> = scrollbar_area
+            .rows()
+            .filter(|row| takes_cell(buffer, areas.content, column, row.y))
+            .map(|row| (row.y, buffer[(column, row.y)].clone()))
+            .collect();
         frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        for (row, cell) in content {
+            frame.buffer_mut()[(column, row)] = cell;
+        }
     }
 
     fn scroll_offsets(
@@ -220,6 +287,7 @@ impl ScrollState {
     /// Renders the currently visible elements according to the scroll position.
     /// The `render_element` closure receives a reference to an element and has to
     /// return the expected height of the rendered element and a widget that renders it.
+    /// Elements can be taller than the screen, up to 65,535 lines (`u16::MAX`).
     /// The closure might get called zero or more times.
     pub fn render<'a, Element, ElementWidget, F>(
         &mut self,
@@ -249,6 +317,9 @@ impl ScrollState {
 
     /// Renders visible elements into `areas.content` and paints overflow scrollbar
     /// chrome into `areas.scrollbar` (or suppresses it when `None`).
+    ///
+    /// The content may include the scrollbar's column. The scrollbar then leaves
+    /// out the rows where an element took that column.
     // qual:allow(iosp) — retry loop converges cached element heights across try_render_scroll_state passes
     pub fn render_in_areas<'a, Element, ElementWidget, F>(
         &mut self,
@@ -284,11 +355,24 @@ impl ScrollState {
             if result.is_ok() {
                 self.render_height_cache.insert(viewport_width, height_log);
                 self.last_max_position = max_scroll_offset;
-                Self::render_scrollbar(frame, areas.scrollbar, scroll_offset, max_scroll_offset);
+                Self::render_scrollbar(frame, areas, scroll_offset, max_scroll_offset);
                 break;
             }
         }
     }
+}
+
+/// Whether an element drawn in `content` takes the cell at `column` and `row`: it
+/// changed the cell, if only the style of a space, or a wide character to the
+/// left of it extends into it. Ratatui leaves the second cell of those empty.
+fn takes_cell(buffer: &Buffer, content: Rect, column: u16, row: u16) -> bool {
+    let covers = |x: u16| {
+        buffer
+            .cell((x, row))
+            .is_some_and(|cell| x + cell.symbol().cell_width() > column)
+    };
+    content.contains((column, row).into())
+        && (buffer[(column, row)] != Cell::EMPTY || (content.x..column).any(covers))
 }
 
 /// This functions tries to render the elements that are visible with the given scroll position.
@@ -324,8 +408,6 @@ where
     ElementWidget: Widget,
     F: Fn(&'a Element) -> (ElementHeight, ElementWidget),
 {
-    use ratatui_core::buffer::Buffer;
-
     fn copy_partial_top_widget_to_frame(
         frame: &mut Frame,
         area: Rect,
@@ -622,6 +704,8 @@ pub fn get_areas_to_render_from_scroll_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui_core::style::{Modifier, Style};
+    use ratatui_core::text::{Line, Text};
 
     #[test]
     fn single_item_no_fit_no_scroll() {
@@ -1392,5 +1476,216 @@ mod tests {
         });
         assert_eq!(rows, vec!["row2", "row3"]);
         assert!(!rows.iter().any(|r| r.contains('↑') || r.contains('↓')));
+    }
+
+    /// A state laid out for items of `heights` in 10 rows, scrolled to `position`.
+    fn laid_out(heights: &[usize], position: usize) -> ScrollState {
+        let mut state = ScrollState::new();
+        state.follow = false;
+        state.position = position;
+        state.lay_out(Rect::new(0, 0, 80, 10), heights.to_vec(), None, false);
+        state
+    }
+
+    #[test]
+    fn lay_out_keeps_the_position_within_the_content() {
+        assert_eq!(laid_out(&[4, 20, 6], 7).position, 7);
+        assert_eq!(laid_out(&[4, 20, 6], 99).position, 20);
+        assert_eq!(laid_out(&[4], 3).position, 0);
+        assert_eq!(laid_out(&[], 3).position, 0);
+    }
+
+    #[test]
+    fn lay_out_follows_the_end() {
+        let mut state = ScrollState::new();
+        for (width, heights, end) in [(80, vec![4, 20, 6], 20), (20, vec![9, 60, 11], 70)] {
+            state.lay_out(Rect::new(0, 0, width, 10), heights, Some(0), false);
+            assert_eq!((state.position, state.follow), (end, true));
+        }
+    }
+
+    #[test]
+    fn lay_out_shows_the_focus_when_asked() {
+        let mut state = laid_out(&[30, 5, 30], 0);
+        let area = Rect::new(0, 0, 80, 10);
+        state.lay_out(area, vec![30, 5, 30], Some(1), false);
+        assert_eq!(state.position, 0);
+        state.lay_out(area, vec![30, 5, 30], None, true);
+        assert_eq!(state.position, 0);
+        state.lay_out(area, vec![30, 5, 30], Some(1), true);
+        assert_eq!(state.position, 28);
+        assert!(state.is_fully_visible(1));
+
+        state.follow = true;
+        state.lay_out(area, vec![30, 5, 30], Some(0), true);
+        assert_eq!((state.position, state.follow), (0, false));
+    }
+
+    #[test]
+    fn lay_out_returns_to_a_visible_focus_only_after_a_resize() {
+        let wide = Rect::new(0, 0, 80, 10);
+        let start = || {
+            let mut state = laid_out(&[30, 5, 30], 0);
+            state.scroll_to_item(1);
+            state
+        };
+        // Narrower: the items above grew.
+        let mut state = start();
+        state.lay_out(Rect::new(0, 0, 20, 10), vec![99, 9, 99], Some(1), false);
+        assert_eq!(state.position, 99);
+        // Shorter, so that the item no longer fits below the same position.
+        let mut state = start();
+        state.position = 22;
+        state.lay_out(Rect::new(0, 0, 80, 4), vec![30, 5, 30], Some(1), false);
+        assert_eq!(state.position, 30);
+        // Same size: new content above doesn't pull the view along.
+        let mut state = start();
+        state.lay_out(wide, vec![99, 9, 99], Some(1), false);
+        assert_eq!(state.position, 28);
+        // Out of sight before the resize.
+        let mut state = start();
+        state.position = 0;
+        state.lay_out(Rect::new(0, 0, 20, 10), vec![99, 9, 99], Some(1), false);
+        assert_eq!(state.position, 0);
+        // Still partly visible, so there's no need to move.
+        let mut state = start();
+        state.lay_out(Rect::new(0, 0, 70, 10), vec![36, 5, 30], Some(1), false);
+        assert_eq!(state.position, 28);
+    }
+
+    #[test]
+    fn scroll_to_item_waits_for_a_layout_and_stops_following() {
+        let mut state = ScrollState::new();
+        state.scroll_to_item(1);
+        assert_eq!((state.position, state.follow), (0, true));
+
+        state.lay_out(Rect::new(0, 0, 80, 10), vec![30, 40, 30], None, false);
+        state.scroll_to_item(1);
+        assert_eq!((state.position, state.follow), (30, false));
+    }
+
+    #[test]
+    fn is_fully_visible_needs_every_line_on_screen() {
+        assert!(!ScrollState::new().is_fully_visible(0));
+        for (position, visible) in [(5, false), (6, true), (9, true), (10, false)] {
+            let state = laid_out(&[9, 7, 30], position);
+            assert_eq!(state.is_fully_visible(1), visible, "{position}");
+        }
+        let state = laid_out(&[12, 7], 0);
+        assert!(!state.is_fully_visible(0));
+        assert!(!state.is_fully_visible(2));
+    }
+
+    #[test]
+    fn heights_from_lay_out_place_an_item_that_was_never_drawn() {
+        let lines = PlainLines(&["a1", "a2", "a3", "a4", "a5"]);
+        let items = [lines, PlainLines(&["b1", "b2"]), PlainLines(&["c1"])];
+        let mut state = ScrollState::new();
+        let rows = draw_rows(3, 2, |frame| {
+            let area = Rect::new(0, 0, 2, 2);
+            state.lay_out(area, vec![5, 2, 1], Some(1), true);
+            state.render(frame, area, &items, |item| {
+                (item.0.len(), PlainLines(item.0))
+            });
+        });
+        assert_eq!(rows, ["b1 ", "b2 "]);
+    }
+
+    /// Draws a 9-line element in an area of `size` whose last column is both
+    /// the element's and the scrollbar's. The element starts with `lines`.
+    fn under_scrollbar(size: (u16, u16), lines: &[&str], style: Style) -> Vec<String> {
+        let mut state = ScrollState::new();
+        state.follow = false;
+        draw_rows(size.0, size.1, |frame| {
+            let content = frame.area();
+            let areas = ScrollAreas {
+                content,
+                scrollbar: Some(Rect::new(content.right() - 1, 0, 1, content.height)),
+            };
+            state.render_in_areas(frame, areas, &[()], |()| {
+                let lines = lines.iter().map(|line| Line::styled(*line, style));
+                (9, Text::from_iter(lines))
+            });
+        })
+    }
+
+    #[test]
+    fn the_scrollbar_leaves_out_rows_that_reach_its_column() {
+        assert_eq!(
+            under_scrollbar((7, 4), &["abcdefg", "abcdef", "abcdefg"], Style::new()),
+            ["abcdefg", "abcdef█", "abcdefg", "      ↓"]
+        );
+    }
+
+    #[test]
+    fn content_that_fits_has_no_scrollbar() {
+        let rows = under_scrollbar((3, 9), &["ab"], Style::new());
+        assert_eq!(rows.concat().trim_end(), "ab");
+    }
+
+    #[test]
+    fn a_scrollbar_outside_the_content_covers_what_is_there() {
+        let mut state = ScrollState::new();
+        state.follow = false;
+        let rows = draw_rows(3, 3, |frame| {
+            frame.render_widget(PlainLines(&["  |", "  |", "  |"]), frame.area());
+            state.render(frame, Rect::new(0, 0, 2, 3), &[()], |()| {
+                (4, PlainLines(&["a", "b", "c", "d"]))
+            });
+        });
+        assert_eq!(rows, ["a ↑", "b █", "c ↓"]);
+    }
+
+    #[test]
+    fn the_scrollbar_leaves_styled_spaces() {
+        let style = Style::new().add_modifier(Modifier::DIM);
+        assert_eq!(
+            under_scrollbar((3, 3), &["ab cd"], style),
+            ["ab ", "  █", "  ↓"]
+        );
+    }
+
+    #[test]
+    fn the_scrollbar_leaves_a_wide_character_whole() {
+        // The second cell is under the scrollbar in all but the third row.
+        let lines = ["abcde文", "abcde⚠️", "abcd文", "abcde文"];
+        assert_eq!(
+            under_scrollbar((7, 4), &lines, Style::new()),
+            ["abcde文 ", "abcde⚠️ ", "abcd文 ║", "abcde文 "]
+        );
+    }
+
+    #[test]
+    fn lay_out_keeps_following_the_end_when_the_focus_leaves_the_screen() {
+        let mut state = laid_out(&[30, 5, 3], 0);
+        state.scroll_to_bottom();
+        state.lay_out(Rect::new(0, 0, 80, 10), vec![30, 5, 3], Some(1), false);
+        assert!(state.is_fully_visible(1));
+        state.lay_out(Rect::new(0, 0, 20, 10), vec![90, 15, 12], Some(1), false);
+        assert_eq!((state.position, state.follow), (107, true));
+        assert!(!state.is_visible(1));
+
+        state.lay_out(Rect::new(0, 0, 20, 10), vec![90, 15, 12], Some(1), true);
+        assert_eq!((state.position, state.follow), (90, false));
+    }
+
+    #[test]
+    fn nothing_is_visible_on_a_screen_without_lines() {
+        let mut state = laid_out(&[30, 5, 30], 32);
+        assert!(state.is_visible(1));
+        state.lay_out(Rect::new(0, 0, 80, 0), vec![30, 5, 30], None, false);
+        assert_eq!(state.position, 32);
+        assert!(!state.is_visible(1));
+        assert!(!state.is_fully_visible(1));
+    }
+
+    #[test]
+    fn resizing_to_no_lines_and_back_keeps_the_position() {
+        let mut state = laid_out(&[4, 40, 4], 20);
+        for height in [0, 10] {
+            let area = Rect::new(0, 0, 80, height);
+            state.lay_out(area, vec![4, 40, 4], Some(1), false);
+            assert_eq!(state.position, 20, "height {height}");
+        }
     }
 }

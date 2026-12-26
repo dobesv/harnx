@@ -147,9 +147,9 @@ fn render_tool_call_body_entry(
         .add_modifier(Modifier::DIM);
     let entry = match body {
         ToolCallBody::Markdown(markdown) => {
-            crate::markdown_render::render_markdown(markdown, dim, width, theme)
+            crate::markdown_render::render_unlinked_markdown(markdown, dim, width, theme)
         }
-        ToolCallBody::Yaml(yaml) => crate::markdown_render::render_markdown(
+        ToolCallBody::Yaml(yaml) => crate::markdown_render::render_unlinked_markdown(
             &format!("```yaml\n{yaml}\n```"),
             dim,
             width,
@@ -624,7 +624,7 @@ impl Tui {
     fn confirmation_pinned_height(&self, width: u16, reason: Option<&str>) -> u16 {
         let mut height = 2u16; // header + spacer
         if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
-            let entry = crate::markdown_render::render_markdown(
+            let entry = crate::markdown_render::render_unlinked_markdown(
                 reason,
                 Style::default(),
                 width,
@@ -785,7 +785,7 @@ impl Tui {
             return;
         }
 
-        let entry = crate::markdown_render::render_markdown(
+        let entry = crate::markdown_render::render_unlinked_markdown(
             reason,
             Style::default(),
             area.width,
