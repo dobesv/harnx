@@ -17,7 +17,7 @@
   "dependencies": {
     "@ag-ui/client": "1.0.7",
     "@assistant-ui/react": "0.15.45",
-    "@assistant-ui/react-ag-ui": "0.1.13",
+    "@assistant-ui/react-ag-ui": "0.1.18",
     "@assistant-ui/react-markdown": "0.14.29",
     "@assistant-ui/react-syntax-highlighter": "0.14.7",
     "@radix-ui/react-dropdown-menu": "2.2.4",
