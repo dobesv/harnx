@@ -281,7 +281,7 @@ git commit -m "fix(tui): report interrupted turns in a form Orca accepts"
 
 ## Decisions and learnings
 
-Written from the working session and its notes, the branch's commits and diff, Orca 1.4.323's source, and two code reviews.
+Written from the working session and its notes, the branch's commits and diff, Orca 1.4.323's source, and three code reviews.
 
 ### Decisions
 
@@ -294,7 +294,12 @@ Written from the working session and its notes, the branch's commits and diff, O
 - **Refuse `--print`.** Orca uses the default agent to write commit messages. Supporting that with a one-shot prompt was left out as a separate feature. A reviewer found the problem.
 - **Name session files by agent and session ID, and date them by last activity.** A reviewer found that IDs repeat across agents, and that Orca picks files by modification time.
 - **Run one sync at a time, using a file lock.** An independent review found that overlapping syncs could fail while removing old files.
-- **Deferred:** Windows line endings in a draft become double line breaks; waiting syncs repeat the listing; a dead network mount can block later syncs; an entry deleted in Orca's history returns at the next sync; the guide doesn't mention Orca's "Available to install" list; Orca's command-line tool lists the agent as "unknown".
+- **Deferred:** Windows line endings in a draft become double line breaks; waiting syncs repeat the listing; a dead network mount can block later syncs; an entry deleted in Orca's history returns at the next sync; the guide doesn't mention Orca's "Available to install" list.
+- **Reopen a tab's session when Orca restarts its terminal.** The design left this out. The developer asked for it after tabs came back to harnx's agent picker. The script now reports the open session to Orca's local server, as OMP's own Orca extension does.
+- **Learn the open session from a general option, `harnx prompt --tui --session-file`.** The agent decided this. Matching a tab to a session by folder is ambiguous, and an ID chosen at launch goes stale when the user switches sessions.
+- **Use `agent:session_id` as the session's ID in Orca.** The agent decided this. harnx needs both parts to reopen a session, and the ID works before the history sync has written a file. The files' separate `harnxAgent` field is gone.
+- **Send `session_start` before harnx opens and `model_select` afterwards.** The agent decided this after trying both events on Orca's server code. `session_start` marks the tab as OMP but also as idle, so it must not arrive during a turn. `model_select` keeps the tab's status, but Orca ignores it until it knows the tab runs OMP.
+- **Open harnx even if Orca's settings file is damaged, and leave no temporary folder when harnx is missing.** An independent review found both problems.
 
 ### Learnings
 
@@ -304,8 +309,13 @@ Written from the working session and its notes, the branch's commits and diff, O
 - Orca lists sessions by the folder recorded in the file, reopens only those with a message, and can reuse a model list for up to six hours.
 - harnx learns a session's folder from its first tool call, so a session can't be placed in a worktree before then.
 - `harnx --list-assistant-agents` waits for an open stdin to close, so the script must give it none.
+- Orca reopens a session after losing a terminal only if the agent reported one to its local server. OSC 9999 can't carry a session, but later OSC 9999 states keep the one already reported.
+- Tabs that seemed to be put to sleep had lost their terminals: Orca's log showed its terminal host stopping, which ends every tab. Why it stops is unknown.
+- Orca rewrites its server's address in a file when it restarts, while a running terminal's environment keeps the old one.
 - The tmux tests skip without failing when Unix sockets are blocked, so a pass counts only if the output has no `skipping` line.
 
 ### Not verified at delivery
 
 In the real Orca app, a launch from its command line sent a short prompt, showed the turn as done, and wrote the session file. A multi-line prompt from the create dialog, a linked-issue draft, reopening from the history panel, and an interrupted turn had not been tried.
+
+For reopening after a lost terminal, Orca saved the right session for a live tab, and its resume command opened that session in a separate terminal. No tab had yet lost its terminal and come back with this version.
