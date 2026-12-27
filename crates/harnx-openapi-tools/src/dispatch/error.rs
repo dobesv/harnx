@@ -13,6 +13,7 @@ pub struct DispatchConfigError(pub(super) String, pub(super) ConfigErrorKind);
 pub(super) enum ConfigErrorKind {
     Operator,
     IdentityHeader,
+    ToolPatch,
 }
 
 impl DispatchConfigError {
@@ -32,7 +33,20 @@ impl DispatchConfigError {
     pub fn is_identity_header_config(&self) -> bool {
         self.1 == ConfigErrorKind::IdentityHeader
     }
+
+    /// A per-call patch that doesn't compile. The message names its own flag.
+    pub(super) fn tool_patch(message: impl Into<String>) -> Self {
+        Self(message.into(), ConfigErrorKind::ToolPatch)
+    }
+
+    /// Whether this failure is about a per-call patch such as
+    /// `--tool-result-patch`, so callers don't blame `--spec-patch` for it.
+    pub fn is_tool_patch_config(&self) -> bool {
+        self.1 == ConfigErrorKind::ToolPatch
+    }
 }
+
+const PATCH_ERROR: &str = "patch_error";
 
 #[derive(Debug, Serialize)]
 pub(super) struct DispatchError {
@@ -65,6 +79,27 @@ impl DispatchError {
 
     pub(super) fn http(status: StatusCode, message: String) -> Self {
         Self::new("http_error", message).with_status(status)
+    }
+
+    /// The upstream call completed but a result patch failed. Saying so, with
+    /// the original status, keeps an agent from repeating a finished write.
+    /// `reason` must not contain response data.
+    pub(super) fn patch(status: StatusCode, reason: &str) -> Self {
+        let message = format!(
+            "upstream call completed with HTTP {}, but its result was withheld: {reason}",
+            status.as_u16()
+        );
+        Self::new(PATCH_ERROR, message).with_status(status)
+    }
+
+    /// Tell the operator a patch withheld a result. Other errors can quote the
+    /// upstream body, so they must not be logged. This uses `log`, whose logger
+    /// the server binary installs: a `tracing` event would be dropped inside the
+    /// transport's `NoSubscriber`. That scope doesn't stop `log` records.
+    pub(super) fn warn_if_patch_failed(&self, server: &str) {
+        if self.kind == PATCH_ERROR {
+            log::warn!("API server '{server}': {}", self.message);
+        }
     }
 
     pub(super) fn with_status(mut self, status: StatusCode) -> Self {

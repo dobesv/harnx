@@ -18,6 +18,7 @@ const OWN_VALUE_FLAGS: &[&str] = &[
     "--spec-tls-key",
     "--base-url",
     "--spec-patch",
+    "--tool-result-patch",
     "--include-operation",
     "--allow-header",
     "--header",

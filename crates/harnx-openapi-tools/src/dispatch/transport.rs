@@ -19,6 +19,7 @@ use super::{
     error::{DispatchError, DispatchResult},
     headers::{check_header_budget, HeaderPolicy},
     limits::{DispatchLimits, HEADER_COUNT},
+    patches::ResultPatch,
     response,
 };
 
@@ -67,12 +68,13 @@ impl HttpDispatch {
         request: Request,
         headers: &HeaderPolicy,
         limits: DispatchLimits,
+        patch: ResultPatch<'_>,
     ) -> DispatchResult<serde_json::Value> {
         let clients = self.client.get_or_try_init(|| self.initialize()).await?;
         let method = request.method().clone();
         let (response, sent) = clients.send(request).await?;
         let redactor = build_redactor(headers, clients.oauth.as_ref(), &sent)?;
-        response::finish(response, &method, limits, &redactor).await
+        response::finish(response, &method, limits, &redactor, patch).await
     }
 
     async fn initialize(&self) -> DispatchResult<HttpClients> {

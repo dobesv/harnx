@@ -9,6 +9,7 @@ mod dispatch_limits;
 mod dispatch_output_policy;
 mod dispatch_params;
 mod dispatch_recorder;
+mod dispatch_result_patch;
 mod dispatch_stop;
 mod dispatch_wire;
 mod display_templates;

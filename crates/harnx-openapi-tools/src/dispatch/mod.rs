@@ -10,6 +10,7 @@ mod identity;
 mod limits;
 mod output;
 mod params;
+mod patches;
 mod response;
 mod transport;
 
@@ -39,6 +40,7 @@ use self::{
     headers::{canonicalize_headers, check_header_budget, shape_schema, HeaderPolicy},
     identity::{trusted_identity, InvocationIdentity},
     output::owning_session,
+    patches::ResultPatches,
     transport::{HttpDispatch, INVOCATION_TIMEOUT},
 };
 
@@ -53,6 +55,7 @@ pub struct Dispatcher {
     protected_queries: Vec<String>,
     http: HttpDispatch,
     limits: DispatchLimits,
+    result_patches: ResultPatches,
     results: ResultLimits,
     invocation_timeout: Duration,
 }
@@ -68,6 +71,7 @@ impl Dispatcher {
     /// Compile configured tool inputs and validate the operator configuration.
     /// No DNS, API/IdP requests, secret file access, or TLS file access.
     pub fn new(mut catalog: Catalog, config: DispatchConfig) -> Result<Self, DispatchConfigError> {
+        let result_patches = ResultPatches::compile(&config.result_patches)?;
         let headers = HeaderPolicy::from_config(
             &config,
             std::mem::take(&mut catalog.credential_header_names),
@@ -98,6 +102,7 @@ impl Dispatcher {
             headers,
             protected_queries: catalog.credential_query_names,
             limits: config.limits,
+            result_patches,
             results,
             http: HttpDispatch::lazy(endpoints, config),
             invocation_timeout: INVOCATION_TIMEOUT,
@@ -330,17 +335,21 @@ impl Dispatcher {
         let request = self
             .prepare(tool, &args, identity)
             .map_err(ToolInvokeError::from)?;
+        let patch = self.result_patches.for_tool(tool);
         // The transport can trace upstream-controlled and credentialed traffic.
         // Keep wire-level diagnostics out of the host subscriber.
         let run = self
             .http
-            .execute(request, &self.headers, self.limits)
+            .execute(request, &self.headers, self.limits, patch)
             .with_subscriber(tracing::subscriber::NoSubscriber::default());
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(DispatchError::transport("API invocation cancelled").into()),
             completed = tokio::time::timeout(self.invocation_timeout, run) => {
-                completed.map_err(|_| DispatchError::transport("API invocation timed out"))?.map_err(Into::into)
+                completed
+                    .map_err(|_| DispatchError::transport("API invocation timed out"))?
+                    .inspect_err(|error| error.warn_if_patch_failed(&self.name))
+                    .map_err(Into::into)
             }
         }
     }

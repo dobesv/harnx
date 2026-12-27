@@ -5237,6 +5237,7 @@ dependencies = [
  "harnx-toolset-server",
  "jsonschema",
  "libc",
+ "log",
  "mime",
  "percent-encoding",
  "rcgen",

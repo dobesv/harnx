@@ -61,14 +61,14 @@ See `crates/harnx-mcp-bridge/README.md#request-timeout-policy`.
 
 ### MCP message patches and hardened jaq
 
-Operator-supplied JSON patches on peer or untrusted data (`--spec-patch` in
-`harnx-openapi-tools` and `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
+Operator-supplied JSON patches on peer or untrusted data (`--spec-patch` and
+`--tool-result-patch` in `harnx-openapi-tools`, and `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
 on `harnx-mcp-bridge` and `harnx-mcp-remote`) use `harnx-jaq-patch` (which has
 no `harnx-*` dependencies), not `harnx_core::jaq`. `harnx_core::jaq` uses
 `unwrap_valr` (which calls `std::process::exit` on `halt`), leaves host
 builtins and `fromjson` unbounded, and quotes expressions and inputs in error text.
 
-Invariants in `harnx-jaq-patch` and the MCP adapters:
+Invariants in `harnx-jaq-patch` and the servers that use it:
 
 - **Depth and `serde_json` recursion**: `serde_json` caps parse recursion at 128
   by default. `val_to_json` (`crates/harnx-jaq-patch/src/run.rs`) enables
@@ -99,10 +99,23 @@ Invariants in `harnx-jaq-patch` and the MCP adapters:
   shared mode's `SharedToolset::tool_result` in
   `crates/harnx-mcp-remote/src/shared_nats/toolset.rs` also replaces failed
   OAuth results before patching).
+- **OpenAPI result patches**: `response::finish` in
+  `crates/harnx-openapi-tools/src/dispatch/response.rs` redacts the envelope,
+  then calls `ResultPatch::apply` (`dispatch/patches.rs`), before the output
+  policy sizes or stores anything. Unlike the MCP path, only a body the patch
+  changed is redacted again. Redaction isn't idempotent (the replacement marker
+  can itself contain a configured secret), so a second pass could corrupt an
+  unchanged body, and scrubbing the whole envelope could turn `status` into a
+  string. The transport future runs under `NoSubscriber`, which drops `tracing`
+  events but not `log` records, so nothing in that scope may pass response data
+  to `log`. `Dispatcher` warns about patch failures through `log`, and about no
+  other error, because HTTP errors can quote the upstream body. The shared
+  crate's size and depth messages include the measured value; `patches.rs`
+  rewords them to give only the limit.
 - **Sanitized failure logs**: Patch-failure warnings log only the sanitized
-  error and configured server name (`MCP server '<name>'`, or `remote MCP proxy`
-  in proxy mode), never the requested tool name, which is caller-chosen and
-  unchecked (proxy metrics likewise record `"unknown"` for rejected calls). See
+  error and configured server name (`MCP server '<name>'`,
+  `API server '<name>'`, or `remote MCP proxy` in proxy mode), never the
+  requested tool name, which is caller-chosen and unchecked (proxy metrics likewise record `"unknown"` for rejected calls). See
   [Patching MCP Messages](../configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch)
   for user-facing limits and semantics.
 

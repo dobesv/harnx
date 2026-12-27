@@ -6,16 +6,19 @@ use reqwest::{
     header::{CONTENT_TYPE, LOCATION},
     Method, Response, StatusCode,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use url::Url;
 
 use super::{
     error::{DispatchError, DispatchResult},
     headers::check_header_budget,
     limits::DispatchLimits,
+    patches::{Envelope, ResultPatch},
 };
 
 const MAX_ERROR_DETAIL: usize = 1024;
+const PATCHED_ERROR_DETAIL: &str =
+    "upstream detail omitted because --tool-result-patch is configured";
 const MAX_LOCATION_PATH_DECODE_LAYERS: usize = 4;
 const RESPONSE_HEADERS: &[&str] = &[
     "content-type",
@@ -37,6 +40,7 @@ pub(super) async fn finish(
     method: &Method,
     limits: DispatchLimits,
     redactor: &SecretRedactor,
+    patch: ResultPatch<'_>,
 ) -> DispatchResult<Value> {
     let status = response.status();
     check_header_budget(response.headers()).map_err(|error| error.with_status(status))?;
@@ -47,12 +51,18 @@ pub(super) async fn finish(
     let (body_encoding, body) = decode(&bytes, encoding, redactor);
     let headers = sanitized_headers(&response, redactor);
     if !status.is_success() && !status.is_redirection() {
-        return Err(http_error(status, body_encoding, &body));
+        return Err(http_error(
+            status,
+            error_detail(body_encoding, &body, patch.configured()),
+        ));
     }
+    let envelope = Envelope {
+        headers,
+        body_encoding,
+        body,
+    };
     // Results too large for a reply are bounded by the output policy later.
-    Ok(
-        json!({"status":status.as_u16(), "headers":headers, "body_encoding":body_encoding, "body":body}),
-    )
+    Ok(patch.apply(status, envelope, redactor)?.into_value(status))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,7 +114,7 @@ fn decode(bytes: &[u8], encoding: Encoding, redactor: &SecretRedactor) -> (&'sta
 }
 
 // qual:allow(iosp) — each JSON value kind selects an in-place scrub operation.
-fn scrub_json(value: &mut Value, redactor: &SecretRedactor) {
+pub(super) fn scrub_json(value: &mut Value, redactor: &SecretRedactor) {
     match value {
         Value::String(text) => *text = redactor.text(text).into_owned(),
         Value::Array(array) => array.iter_mut().for_each(|v| scrub_json(v, redactor)),
@@ -198,13 +208,19 @@ fn safe_location(base: &Url, value: &str, redactor: &SecretRedactor) -> Option<S
     Some(url.into())
 }
 
-fn http_error(status: StatusCode, encoding: &str, body: &Value) -> DispatchError {
-    let detail = match encoding {
+/// Upstream detail for an HTTP error message. Result patches don't run on
+/// error bodies, so with any configured none of the body may be shown.
+fn error_detail(encoding: &str, body: &Value, patched: bool) -> Option<String> {
+    match encoding {
+        "empty" => None,
+        _ if patched => Some(PATCHED_ERROR_DETAIL.into()),
         "text" => body.as_str().map(str::to_owned),
         "json" => Some(body.to_string()),
-        "base64" => Some("binary upstream body omitted".into()),
-        _ => None,
-    };
+        _ => Some("binary upstream body omitted".into()),
+    }
+}
+
+fn http_error(status: StatusCode, detail: Option<String>) -> DispatchError {
     let mut message = format!("upstream returned HTTP {}", status.as_u16());
     if let Some(detail) = detail {
         message.push_str(": ");
