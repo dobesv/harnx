@@ -496,6 +496,7 @@ impl Tui {
             picker_unread_toggle_abort: None,
             picker_unread_toggle_seq: 0,
             needs_full_redraw: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_file: None,
             app,
             event_tx,
             event_rx,
@@ -1044,13 +1045,7 @@ impl Tui {
             }
 
             if last_tick.elapsed() >= TICK_RATE {
-                self.app.spinner_index = (self.app.spinner_index + 1) % SPINNER_FRAMES.len();
-                {
-                    let cfg = self.config.read();
-                    self.app.show_sequence_numbers = cfg.show_sequence_numbers;
-                    self.app.show_timestamps = cfg.show_timestamps;
-                }
-                self.refresh_input_chrome();
+                self.refresh_on_tick();
                 last_tick = Instant::now();
 
                 // Check for async hook results that need a follow-up prompt (fix #2)
@@ -1062,6 +1057,24 @@ impl Tui {
             self.emit_session_list_reconcile_if_due(&mut last_session_list_reconcile);
         }
         Ok(())
+    }
+
+    /// Keep the agent and ID of the open session in `path`, as JSON.
+    pub fn keep_session_file(&mut self, path: &std::path::Path) {
+        self.session_file = Some(crate::session_file::SessionFile::new(path));
+    }
+
+    pub(crate) fn refresh_on_tick(&mut self) {
+        self.app.spinner_index = (self.app.spinner_index + 1) % SPINNER_FRAMES.len();
+        {
+            let cfg = self.config.read();
+            self.app.show_sequence_numbers = cfg.show_sequence_numbers;
+            self.app.show_timestamps = cfg.show_timestamps;
+        }
+        self.refresh_input_chrome();
+        if let Some(file) = self.session_file.as_mut() {
+            file.follow(&self.config);
+        }
     }
 
     fn emit_session_list_reconcile_if_due(&self, last_reconcile: &mut Instant) {

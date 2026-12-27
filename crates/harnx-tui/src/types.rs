@@ -257,6 +257,7 @@ pub enum InitialPrompt {
 
 pub struct Tui {
     pub(super) config: GlobalConfig,
+    pub(super) session_file: Option<crate::session_file::SessionFile>,
     pub(super) code_theme: Option<Theme>,
     /// Set to `true` by the after-editor hook so the main loop can call
     /// `terminal.clear()` before the next draw, forcing a full repaint after

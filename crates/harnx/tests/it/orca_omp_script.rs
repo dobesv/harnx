@@ -1,11 +1,14 @@
 //! `example_config/orca/omp`, the script that lets Orca run harnx as OMP.
 //! A stand-in harnx lists two agents, answers `list sessions --json` from
-//! `$HOME/sessions.json`, and otherwise prints its arguments.
+//! `$HOME/sessions.json`, and otherwise prints its arguments. Given an
+//! `open-session.json`, it reports that session as open until the test is done.
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -30,6 +33,12 @@ if [ -e "$HOME/later-sessions.json" ]; then
     # Change the list while harnx is open, after its first sync.
     until [ -e "$HOME/.omp/agent/sessions/harnx/coding%2Fcoder.first.jsonl" ]; do sleep 0.05; done
     mv "$HOME/later-sessions.json" "$HOME/sessions.json"
+fi
+if [ -e "$HOME/open-session.json" ]; then
+    while [ "$1" != --session-file ]; do shift; done
+    cp "$HOME/open-session.json" "$2"
+    # A failed test removes the home directory.
+    until [ -e "$HOME/close" ] || [ ! -d "$HOME" ]; do sleep 0.05; done
 fi
 "#;
 
@@ -62,7 +71,12 @@ impl Fixture {
             .env("HOME", self.home.path())
             .env("HARNX_BIN", self.home.path().join("bin/stand-in"))
             .env_remove("ORCA_OMP_PREFILL")
-            .env_remove("ORCA_OMP_SOURCE_AGENT_DIR");
+            .env_remove("ORCA_OMP_SOURCE_AGENT_DIR")
+            // The tests may themselves run in an Orca terminal.
+            .env_remove("ORCA_PANE_KEY")
+            .env_remove("ORCA_AGENT_HOOK_ENDPOINT")
+            .env_remove("ORCA_AGENT_HOOK_PORT")
+            .env_remove("ORCA_AGENT_HOOK_TOKEN");
         command
     }
 
@@ -95,6 +109,53 @@ impl Fixture {
 
     fn sync(&self) -> Output {
         run(self.command(&["sync-harnx-sessions"]), "")
+    }
+}
+
+/// Orca's local server for agent status.
+pub(crate) struct Orca {
+    pub(crate) port: u16,
+    posts: mpsc::Receiver<Value>,
+}
+
+impl Orca {
+    pub(crate) fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, posts) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                    head += &format!("{line}\n");
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                if sender.send(json!({"head": head, "body": body})).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { port, posts }
+    }
+
+    pub(crate) fn next_post(&self) -> Value {
+        self.posts.recv_timeout(TIME_LIMIT).expect("a post to Orca")
     }
 }
 
@@ -299,8 +360,8 @@ fn sync_writes_a_file_orca_can_read() {
     assert_eq!(
         records[..3],
         [
-            json!({"type": "session", "id": "first", "cwd": fixture.home.path(),
-                   "timestamp": time, "harnxAgent": "coding/coder"}),
+            json!({"type": "session", "id": "coding/coder:first", "cwd": fixture.home.path(),
+                   "timestamp": time}),
             json!({"type": "title", "v": 1, "title": "Fix the bug", "source": "auto",
                    "updatedAt": time}),
             json!({"type": "model_change", "model": "coding/coder", "timestamp": time}),
@@ -492,4 +553,139 @@ fn resume_reopens_the_session() {
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("foreign.jsonl"), "{stderr}");
+}
+
+#[test]
+fn resume_accepts_the_id_reported_to_orca() {
+    let fixture = Fixture::new();
+    for (id, agent) in [
+        ("coding/coder:first", "coding/coder"),
+        ("coding/coder@prod:first", "coding/coder@prod"),
+    ] {
+        assert_eq!(
+            launched_args(fixture.command(&["--resume", id, "--config", "F"])),
+            ["prompt", "--tui", "-a", agent, "-s", "first"]
+        );
+    }
+    let refused = run(fixture.command(&["--resume", "first"]), "");
+    assert!(!refused.status.success());
+}
+
+/// Orca restarts a lost terminal with the session it was last told about.
+#[test]
+fn launch_tells_orca_which_session_is_open() {
+    let fixture = Fixture::new();
+    fixture.write_sessions("sessions.json", &[]);
+    let home = fixture.home.path();
+    std::fs::write(
+        home.join("open-session.json"),
+        json!({"agent": "coding/coder", "session_id": "first"}).to_string(),
+    )
+    .unwrap();
+    let orca = Orca::start();
+    // Orca rewrites this file when it restarts; the environment stays as it was.
+    let endpoint = home.join("endpoint.env");
+    std::fs::write(
+        &endpoint,
+        format!(
+            "ORCA_AGENT_HOOK_PORT={}\nORCA_AGENT_HOOK_TOKEN=new-token\n",
+            orca.port
+        ),
+    )
+    .unwrap();
+    let mut command = fixture.command(&["--model", "coding/coder", "--", "hi"]);
+    command
+        .env("ORCA_PANE_KEY", "tab:pane")
+        .env("ORCA_TAB_ID", "tab")
+        .env("ORCA_WORKTREE_ID", "tree")
+        .env("ORCA_AGENT_HOOK_ENDPOINT", &endpoint)
+        .env("ORCA_AGENT_HOOK_PORT", "1")
+        .env("ORCA_AGENT_HOOK_TOKEN", "old-token")
+        .stdout(Stdio::piped());
+    let child = command.spawn().unwrap();
+
+    let started = orca.next_post();
+    let opened = orca.next_post();
+    std::fs::write(home.join("close"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    let head = started["head"].as_str().unwrap();
+    assert!(head.starts_with("post /hook/omp "), "{head}");
+    assert!(
+        head.contains("x-orca-agent-hook-token: new-token"),
+        "{head}"
+    );
+    assert_eq!(started["body"]["paneKey"], "tab:pane");
+    assert_eq!(started["body"]["tabId"], "tab");
+    assert_eq!(started["body"]["worktreeId"], "tree");
+    // Before harnx opens, so it can't replace the status of a running turn.
+    assert_eq!(
+        started["body"]["payload"],
+        json!({"hook_event_name": "session_start"})
+    );
+    // This one leaves the status alone.
+    assert_eq!(
+        opened["body"]["payload"],
+        json!({"hook_event_name": "model_select", "session_id": "coding/coder:first",
+               "model": "coding/coder"})
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let args: Vec<_> = stdout.split_terminator('\0').collect();
+    let [before @ .., file, "--", "hi"] = args.as_slice() else {
+        panic!("{args:?}");
+    };
+    assert_eq!(
+        before,
+        ["prompt", "--tui", "-a", "coding/coder", "--session-file"]
+    );
+    // Nothing is left behind once harnx has closed.
+    let deadline = Instant::now() + TIME_LIMIT;
+    while Path::new(file).parent().unwrap().exists() {
+        assert!(Instant::now() < deadline, "{file} is still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn launch_does_not_need_orca_to_answer() {
+    let fixture = Fixture::new();
+    let damaged = fixture.home.path().join("endpoint.env");
+    std::fs::write(&damaged, b"ORCA_AGENT_HOOK_PORT=\xff\n").unwrap();
+    for endpoint in [Path::new("/missing"), &damaged] {
+        let mut command = fixture.command(&["--resume", "coding/coder:first"]);
+        command
+            .env("ORCA_PANE_KEY", "tab:pane")
+            .env("ORCA_AGENT_HOOK_ENDPOINT", endpoint)
+            .env("ORCA_AGENT_HOOK_PORT", "1")
+            .env("ORCA_AGENT_HOOK_TOKEN", "token");
+        assert_eq!(
+            launched_args(command)[..6],
+            ["prompt", "--tui", "-a", "coding/coder", "-s", "first"]
+        );
+    }
+}
+
+#[test]
+fn launch_without_harnx_leaves_nothing_behind() {
+    let fixture = Fixture::new();
+    let temp = fixture.home.path().join("temp");
+    std::fs::create_dir(&temp).unwrap();
+    let python = Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    // Run by its interpreter, with nothing on the PATH.
+    let mut command = Command::new(String::from_utf8(python.stdout).unwrap().trim());
+    command
+        .args(["-I".as_ref(), script_path().as_os_str()])
+        .env("HOME", fixture.home.path())
+        .env("PATH", "")
+        .env("TMPDIR", &temp)
+        .env("ORCA_PANE_KEY", "tab:pane")
+        .env_remove("HARNX_BIN")
+        .env_remove("ORCA_AGENT_HOOK_ENDPOINT")
+        .env_remove("ORCA_AGENT_HOOK_PORT");
+    assert!(!run(command, "").status.success());
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
 }

@@ -89,3 +89,14 @@ fn tui_prompt_draft_is_not_sent() {
     assert_eq!(parse(&["prompt", "--tui"]).initial_prompt(None), None);
     assert!(Cli::try_parse_from(["harnx", "prompt", "--draft", "--", "x"]).is_err());
 }
+
+#[test]
+fn session_file_needs_the_tui() {
+    let cli = parse(&["prompt", "--tui", "--session-file", "/tmp/open.json"]);
+    assert_eq!(
+        cli.session_file(),
+        Some(std::path::Path::new("/tmp/open.json"))
+    );
+    assert_eq!(parse(&["prompt", "--tui"]).session_file(), None);
+    assert!(Cli::try_parse_from(["harnx", "prompt", "--session-file", "x", "--", "x"]).is_err());
+}

@@ -3,6 +3,7 @@ use super::{stdin_prompt, Cli, Commands};
 use anyhow::Result;
 use clap::Args;
 use harnx_tui::types::InitialPrompt;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug, PartialEq, Eq)]
 pub struct PromptArgs {
@@ -12,6 +13,9 @@ pub struct PromptArgs {
     /// Put the prompt in the TUI's composer without sending it
     #[arg(long, requires = "tui")]
     pub draft: bool,
+    /// Keep the agent and ID of the session open in the TUI in this file, as JSON
+    #[arg(long, requires = "tui", value_name = "PATH")]
+    pub session_file: Option<PathBuf>,
     /// Input text
     #[arg(trailing_var_arg = true)]
     pub text: Vec<String>,
@@ -58,6 +62,11 @@ impl Cli {
         } else {
             InitialPrompt::Send
         })
+    }
+
+    /// Where `harnx prompt --tui` keeps the open session's agent and ID.
+    pub fn session_file(&self) -> Option<&Path> {
+        self.tui_prompt_args()?.session_file.as_deref()
     }
 
     /// The prompt text from the arguments, or else from a non-terminal stdin.

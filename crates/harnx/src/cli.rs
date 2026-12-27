@@ -929,6 +929,7 @@ mod tests {
                 Some(Commands::Prompt(super::PromptArgs {
                     tui: false,
                     draft: false,
+                    session_file: None,
                     text: vec!["hello".to_string()],
                 }))
             );
@@ -1017,6 +1018,7 @@ mod tests {
             Some(Commands::Prompt(super::PromptArgs {
                 tui: false,
                 draft: false,
+                session_file: None,
                 text: vec!["review".to_string(), "--staged".to_string()],
             }))
         );

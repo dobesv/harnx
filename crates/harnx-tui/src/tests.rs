@@ -119,6 +119,7 @@ mod picker_info_ownership_tests;
 mod rebuild_failure_policy_tests;
 mod resume_section_tests;
 mod runtime_note_rendering_tests;
+mod session_file_tests;
 mod session_picker_match_tests;
 mod shared_session_event_tests;
 mod subagent_session_tests;

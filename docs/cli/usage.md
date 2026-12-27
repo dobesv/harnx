@@ -111,6 +111,13 @@ text waits in the composer. It is always sent as a message, even if it starts
 with `.`. `--tui` doesn't read a prompt from stdin and can't be combined with
 `--file`.
 
+A program that starts the TUI can add `--session-file PATH` to learn which
+session is open. harnx keeps `{"agent": "agent1", "session_id": "abc123"}` in that
+file and replaces it when you switch sessions. `harnx prompt --tui -a agent1 -s
+abc123` then opens the same session. The file doesn't exist until a session is
+open, keeps the last one while none is, and has a null `agent` for a session
+without a named agent.
+
 For a normal one-shot prompt, Harnx writes the root agent and session heading
 to stderr after creating the session. Delegations also write a start line, a
 running status line every 10 seconds, and an immediate done or failed line.
