@@ -59,6 +59,7 @@ use harnx_render::{render_error, MarkdownRender};
 use harnx_runtime::config::SessionMeta;
 use harnx_runtime::nats_admin::{CanonicalMetadataPurge, SessionDeleteResult};
 use harnx_runtime::utils::*;
+use harnx_tui::types::InitialPrompt;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -130,6 +131,28 @@ fn format_sessions_for_output(sessions: &[SessionMeta]) -> String {
     ids.join("\n")
 }
 
+/// Format session metadata as a JSON array for scripts.
+fn format_sessions_as_json(sessions: &[SessionMeta]) -> Result<String> {
+    let sessions: Vec<_> = sessions
+        .iter()
+        .map(|session| {
+            let updated_at = session.modified.map(|modified| {
+                chrono::DateTime::<chrono::Utc>::from(modified)
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+            });
+            serde_json::json!({
+                "agent": session.agent_name,
+                "session_id": session.id,
+                "title": session.title,
+                "updated_at": updated_at,
+                "parent_session_id": session.parent_session_id,
+                "directory": session.directory(),
+            })
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&sessions)?)
+}
+
 /// Outcome of a remote list-sessions operation.
 /// This pure helper enables unit-testing the error-propagation path without
 /// mocking the async NATS client or relying on assertion side-effects.
@@ -147,9 +170,19 @@ enum ListSessionsOutcome {
 ///
 /// This helper exists to make error-propagation genuinely testable.
 /// The handler calls this and then performs the actual println/eprintln/return-Err.
-fn remote_list_outcome(result: Result<Vec<SessionMeta>, anyhow::Error>) -> ListSessionsOutcome {
-    match result {
-        Ok(sessions) => ListSessionsOutcome::Print(format_sessions_for_output(&sessions)),
+fn remote_list_outcome(
+    result: Result<Vec<SessionMeta>, anyhow::Error>,
+    json: bool,
+) -> ListSessionsOutcome {
+    let output = result.and_then(|sessions| {
+        if json {
+            format_sessions_as_json(&sessions)
+        } else {
+            Ok(format_sessions_for_output(&sessions))
+        }
+    });
+    match output {
+        Ok(output) => ListSessionsOutcome::Print(output),
         Err(e) => ListSessionsOutcome::Error(format!("{e:#}")),
     }
 }
@@ -232,12 +265,22 @@ async fn dispatch_cli(cli: Cli) -> Result<(Option<anyhow::Error>, u8)> {
         }
         Some(Commands::Prompt(_)) | None => {}
     }
+    run_prompt_or_tui(cli).await
+}
 
-    let text = cli.text()?;
-    let working_mode = match (&cli.command, &text, cli.file.is_empty()) {
-        (Some(Commands::Prompt(_)), _, _) | (_, Some(_), _) | (_, _, false) => WorkingMode::Cmd,
+fn prompt_working_mode(cli: &Cli, has_text: bool) -> WorkingMode {
+    match &cli.command {
+        Some(Commands::Prompt(args)) if args.tui => WorkingMode::Tui,
+        Some(Commands::Prompt(_)) => WorkingMode::Cmd,
+        _ if has_text || !cli.file.is_empty() => WorkingMode::Cmd,
         _ => WorkingMode::Tui,
-    };
+    }
+}
+
+async fn run_prompt_or_tui(mut cli: Cli) -> Result<(Option<anyhow::Error>, u8)> {
+    cli.prepare_tui_prompt()?;
+    let text = cli.text()?;
+    let working_mode = prompt_working_mode(&cli, text.is_some());
     let info_flag = legacy_info_flag(&cli);
     let config = Arc::new(ConfigLock::new(
         init_frontend_config(working_mode, info_flag).await?,
@@ -683,7 +726,9 @@ async fn run_list_command(
     interrupt: &CommandInterrupt,
 ) -> Result<u8> {
     match &list_args.command {
-        ListSubcommands::Sessions => run_list_sessions(cli, interrupt).await.map(|()| 0),
+        ListSubcommands::Sessions(args) => run_list_sessions(cli, args.json, interrupt)
+            .await
+            .map(|()| 0),
         ListSubcommands::OrphanStreams(args) => {
             orphan_streams_cmd::run_list_orphan_streams_command(args)
                 .await
@@ -703,7 +748,7 @@ async fn run_list_command(
     }
 }
 
-async fn run_list_sessions(cli: &Cli, interrupt: &CommandInterrupt) -> Result<()> {
+async fn run_list_sessions(cli: &Cli, json: bool, interrupt: &CommandInterrupt) -> Result<()> {
     let mut config = init_frontend_config(WorkingMode::Cmd, true).await?;
 
     // Activate remote agent if specified via --agent
@@ -727,14 +772,14 @@ async fn run_list_sessions(cli: &Cli, interrupt: &CommandInterrupt) -> Result<()
             let result = config
                 .list_remote_sessions_with_abort(&cluster, Some(abort))
                 .await;
-            remote_list_outcome(result)
+            remote_list_outcome(result, json)
         }
         ListSessionsTarget::Local => {
             let cluster = config.default_cluster_key().to_string();
             let result = config
                 .list_remote_sessions_with_abort(&cluster, Some(abort))
                 .await;
-            remote_list_outcome(result)
+            remote_list_outcome(result, json)
         }
     };
     match outcome {
@@ -980,11 +1025,14 @@ fn apply_cli_model_and_tool_options(config: &GlobalConfig, cli: &Cli) -> Result<
     Ok(())
 }
 
-async fn start_tui_mode(config: &GlobalConfig) -> Result<()> {
+async fn start_tui_mode(
+    config: &GlobalConfig,
+    initial_prompt: Option<InitialPrompt>,
+) -> Result<()> {
     if !*IS_STDOUT_TERMINAL {
         bail!("No TTY for TUI")
     }
-    start_interactive(config).await
+    start_interactive(config, initial_prompt).await
 }
 
 async fn run_mode(
@@ -1005,7 +1053,7 @@ async fn run_mode(
         return Ok(());
     }
     if is_tui {
-        start_tui_mode(config).await
+        start_tui_mode(config, cli.initial_prompt(text)).await
     } else {
         run_one_shot(config, cli, text, abort_signal.clone()).await
     }
@@ -1302,7 +1350,10 @@ async fn start_directive(
     )
 }
 
-async fn start_interactive(config: &GlobalConfig) -> Result<()> {
+async fn start_interactive(
+    config: &GlobalConfig,
+    initial_prompt: Option<InitialPrompt>,
+) -> Result<()> {
     // Pre-terminal Ctrl-C must exit through cleanup, not a raw SIGINT death:
     // `Tui::init` blocks on broker acquisition/history reads before the
     // terminal is set up, so race the bootstrap Ctrl-C against it. Losing
@@ -1316,7 +1367,7 @@ async fn start_interactive(config: &GlobalConfig) -> Result<()> {
         }
         tui = Tui::init(config) => tui?,
     };
-    let result = tui.run().await;
+    let result = tui.run(initial_prompt).await;
     if let Some(details) = tui.exit_interrupt_error() {
         eprintln!("Warning: failed to interrupt active session while exiting ({details}).");
     }
@@ -1820,6 +1871,7 @@ mod tests_list_sessions_routing {
 
     fn session_meta(id: &str) -> SessionMeta {
         SessionMeta {
+            parent_session_id: None,
             id: id.to_string(),
             session_id: Some(id.to_string()),
             agent_name: Some("reviewer".into()),
@@ -1963,7 +2015,7 @@ mod tests_list_sessions_routing {
     #[test]
     fn test_remote_list_outcome_empty_ok() {
         let result: Result<Vec<SessionMeta>, anyhow::Error> = Ok(vec![]);
-        let outcome = remote_list_outcome(result);
+        let outcome = remote_list_outcome(result, false);
         assert_eq!(outcome, ListSessionsOutcome::Print(String::new()));
     }
 
@@ -1972,10 +2024,51 @@ mod tests_list_sessions_routing {
     fn test_remote_list_outcome_ok_with_sessions() {
         let sessions = vec![session_meta("sess-a"), session_meta("sess-b")];
         let result: Result<Vec<SessionMeta>, anyhow::Error> = Ok(sessions);
-        let outcome = remote_list_outcome(result);
+        let outcome = remote_list_outcome(result, false);
         assert_eq!(
             outcome,
             ListSessionsOutcome::Print("reviewer\tsess-a\nreviewer\tsess-b".to_string())
+        );
+    }
+
+    #[test]
+    fn session_list_json_has_every_field() {
+        use harnx_core::execution_context::ExecutionContextObservation;
+
+        assert_eq!(format_sessions_as_json(&[]).unwrap(), "[]");
+
+        let directory = tempfile::tempdir().unwrap();
+        let context = ExecutionContextObservation::observe(directory.path(), directory.path());
+        let mut child = session_meta("child");
+        child.title = Some("Fix \"it\"".to_string());
+        child.parent_session_id = Some("parent".to_string());
+        child.modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+        child.contexts = vec![context.clone()];
+        let mut inline = session_meta("inline");
+        inline.agent_name = None;
+        inline.modified = None;
+
+        let json = format_sessions_as_json(&[child, inline]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!([
+                {
+                    "agent": "reviewer",
+                    "session_id": "child",
+                    "title": "Fix \"it\"",
+                    "updated_at": "1970-01-01T00:00:01Z",
+                    "parent_session_id": "parent",
+                    "directory": context.working_directory,
+                },
+                {
+                    "agent": null,
+                    "session_id": "inline",
+                    "title": null,
+                    "updated_at": null,
+                    "parent_session_id": null,
+                    "directory": null,
+                },
+            ])
         );
     }
 
@@ -1986,7 +2079,7 @@ mod tests_list_sessions_routing {
     fn test_remote_list_outcome_error() {
         let error = anyhow::anyhow!("connection refused");
         let result: Result<Vec<SessionMeta>, anyhow::Error> = Err(error);
-        let outcome = remote_list_outcome(result);
+        let outcome = remote_list_outcome(result, false);
         // Critical: must be Error variant, NOT Print("")
         match outcome {
             ListSessionsOutcome::Error(msg) => {

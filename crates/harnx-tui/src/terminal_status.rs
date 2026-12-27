@@ -45,16 +45,17 @@ impl TerminalStatus {
         // Pre-computed const byte slices for each variant.
         // OSC 9;4: ESC ] 9 ; 4 ; <state> ST
         // OSC 9999: ESC ] 9999 ; {"state":"<state>"} ST
+        // Orca discards a payload whose state isn't working, blocked, waiting
+        // or done, and reads `interrupted` only next to done.
         match self {
             TerminalStatus::Working => b"\x1b]9;4;3\x1b\\\x1b]9999;{\"state\":\"working\"}\x1b\\",
             TerminalStatus::Blocked => b"\x1b]9;4;4\x1b\\\x1b]9999;{\"state\":\"blocked\"}\x1b\\",
             TerminalStatus::Done => b"\x1b]9;4;0\x1b\\\x1b]9999;{\"state\":\"done\"}\x1b\\",
             TerminalStatus::Interrupted => {
-                b"\x1b]9;4;0\x1b\\\x1b]9999;{\"state\":\"interrupted\"}\x1b\\"
+                b"\x1b]9;4;0\x1b\\\x1b]9999;{\"state\":\"done\",\"interrupted\":true}\x1b\\"
             }
             TerminalStatus::Error => {
-                // orcatui rejects "failed", use "interrupted" for compatibility
-                b"\x1b]9;4;2\x1b\\\x1b]9999;{\"state\":\"interrupted\"}\x1b\\"
+                b"\x1b]9;4;2\x1b\\\x1b]9999;{\"state\":\"done\",\"interrupted\":true}\x1b\\"
             }
             TerminalStatus::Clear => b"\x1b]9;4;0\x1b\\\x1b]9999;{\"state\":\"done\"}\x1b\\",
         }
@@ -372,12 +373,12 @@ mod tests {
         assert!(output.starts_with(b"\x1b]9;4;0\x1b\\"));
         assert!(std::str::from_utf8(&output)
             .unwrap()
-            .contains(r#"{"state":"interrupted"}"#));
+            .contains(r#"{"state":"done","interrupted":true}"#));
     }
 
     #[test]
     fn test_error_emits_interrupted_json() {
-        // Error uses state=2 for OSC 9;4 (red bar) but "interrupted" JSON
+        // Error uses state=2 for OSC 9;4 (red bar) but the interrupted JSON
         let state = TerminalStatusState::new(true);
         state.set_enabled(true, &mut Vec::new());
 
@@ -386,7 +387,7 @@ mod tests {
         assert!(output.starts_with(b"\x1b]9;4;2\x1b\\"));
         assert!(std::str::from_utf8(&output)
             .unwrap()
-            .contains(r#"{"state":"interrupted"}"#));
+            .contains(r#"{"state":"done","interrupted":true}"#));
     }
 
     #[test]
@@ -679,8 +680,8 @@ mod tests {
         let mut buf = Vec::new();
         state.set_status(TerminalStatus::Interrupted, &mut buf);
 
-        // Exact expected bytes: OSC 9;4;0 ST + OSC 9999;{"state":"interrupted"} ST
-        let expected = b"\x1b]9;4;0\x1b\\\x1b]9999;{\"state\":\"interrupted\"}\x1b\\";
+        // Exact expected bytes: OSC 9;4;0 ST + OSC 9999;{"state":"done","interrupted":true} ST
+        let expected = b"\x1b]9;4;0\x1b\\\x1b]9999;{\"state\":\"done\",\"interrupted\":true}\x1b\\";
         assert_eq!(
             &buf[..],
             expected,
@@ -696,9 +697,9 @@ mod tests {
         let mut buf = Vec::new();
         state.set_status(TerminalStatus::Error, &mut buf);
 
-        // Exact expected bytes: OSC 9;4;2 ST + OSC 9999;{"state":"interrupted"} ST
-        // Note: Error uses state=2 (red bar) but "interrupted" JSON for orcatui compatibility
-        let expected = b"\x1b]9;4;2\x1b\\\x1b]9999;{\"state\":\"interrupted\"}\x1b\\";
+        // Exact expected bytes: OSC 9;4;2 ST + OSC 9999;{"state":"done","interrupted":true} ST
+        // Note: Error uses state=2 (red bar) but the interrupted JSON, which Orca accepts
+        let expected = b"\x1b]9;4;2\x1b\\\x1b]9999;{\"state\":\"done\",\"interrupted\":true}\x1b\\";
         assert_eq!(
             &buf[..],
             expected,
@@ -769,7 +770,7 @@ mod tests {
         let s = std::str::from_utf8(&buf).unwrap();
         assert!(s.contains(r#"{"state":"working"}"#), "should have Working");
         assert!(
-            s.contains(r#"{"state":"interrupted"}"#),
+            s.contains(r#"{"state":"done","interrupted":true}"#),
             "should have Error (interrupted JSON)"
         );
         assert!(!s.contains(r#"{"state":"done"}"#), "should NOT have Done");
@@ -799,7 +800,7 @@ mod tests {
         let s = std::str::from_utf8(&buf).unwrap();
         assert!(s.contains(r#"{"state":"working"}"#), "should have Working");
         assert!(
-            s.contains(r#"{"state":"interrupted"}"#),
+            s.contains(r#"{"state":"done","interrupted":true}"#),
             "should have Interrupted"
         );
         assert!(!s.contains(r#"{"state":"done"}"#), "should NOT have Done");
@@ -1023,7 +1024,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Error uses "interrupted" (never "failed") in OSC 9999 JSON
+    // Error reports an interrupted "done" (never "failed") in OSC 9999 JSON
     // =========================================================================
 
     #[test]
@@ -1036,9 +1037,9 @@ mod tests {
 
         let s = std::str::from_utf8(&buf).unwrap();
 
-        // Must use "interrupted" for orcatui compatibility
+        // Orca only accepts working, blocked, waiting and done as states
         assert!(
-            s.contains(r#"{"state":"interrupted"}"#),
+            s.contains(r#"{"state":"done","interrupted":true}"#),
             "Error must use 'interrupted' JSON"
         );
         assert!(!s.contains("failed"), "Error must not use 'failed' in JSON");

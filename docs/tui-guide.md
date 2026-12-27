@@ -3,7 +3,7 @@
 Harnx has two runtime modes:
 
 - **CLI mode** – non-interactive, one-shot. Invoked when you pass a prompt, a file (`-f`), or STDIN. Runs the request and exits.
-- **TUI mode** – interactive chat UI (ratatui-based). Entered by running `harnx` with no prompt or input. Inside the TUI you type messages or `.`-prefixed **dot-commands**.
+- **TUI mode** – interactive chat UI (ratatui-based). Entered by running `harnx` with no prompt or input, or `harnx prompt --tui` to start with a prompt. Inside the TUI you type messages or `.`-prefixed **dot-commands**.
 
 There is no readline-based REPL.
 

@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct SessionMeta {
     pub id: String,
     pub session_id: Option<String>,
+    /// The session that delegated to this one, for a sub-agent's session.
+    pub parent_session_id: Option<String>,
     pub agent_name: Option<String>,
     pub title: Option<String>,
     pub user_id: Option<String>,
@@ -183,6 +185,19 @@ fn local_directory_matches(
 }
 
 impl SessionMeta {
+    /// Where the session last worked: the Git worktree of its latest tool
+    /// call inside one, or the latest folder if none was. `None` until a tool
+    /// call reports a folder.
+    pub fn directory(&self) -> Option<&str> {
+        self.contexts
+            .iter()
+            .max_by_key(|context| (context.repository.is_some(), context.observed_at))
+            .map(|context| match &context.repository {
+                Some(repository) => repository.worktree_root.as_str(),
+                None => context.working_directory.as_str(),
+            })
+    }
+
     // qual:api — keep the single-line label for callers outside the TUI.
     pub fn picker_label(&self) -> String {
         let heading = self.picker_heading(None);
@@ -249,6 +264,7 @@ mod tests {
 
     fn session_meta(name: &str) -> SessionMeta {
         SessionMeta {
+            parent_session_id: None,
             id: name.to_string(),
             session_id: None,
             agent_name: None,
@@ -288,6 +304,25 @@ mod tests {
                 "scope", "fs", "read", "call",
             )),
         }
+    }
+
+    #[test]
+    fn directory_prefers_the_latest_git_worktree() {
+        let mut session = session_meta("session");
+        assert_eq!(session.directory(), None);
+
+        let mut outside_git = context(None, None, "/notes/latest", 1);
+        outside_git.repository = None;
+        let mut older_outside_git = context(None, None, "/notes/older", 9);
+        older_outside_git.repository = None;
+        session.contexts = vec![older_outside_git, outside_git];
+        assert_eq!(session.directory(), Some("/notes/latest"));
+
+        let mut worktree = context(None, None, "/repo/latest", 5);
+        worktree.working_directory = "/repo/latest/src".to_string();
+        session.contexts.push(context(None, None, "/repo/older", 7));
+        session.contexts.push(worktree);
+        assert_eq!(session.directory(), Some("/repo/latest"));
     }
 
     #[test]

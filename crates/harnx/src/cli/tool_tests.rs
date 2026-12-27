@@ -200,7 +200,9 @@ fn tool_commands_reject_invalid_subjects_missing_and_extra_arguments() {
 
 #[test]
 fn tool_json_flags_do_not_change_existing_subjects() {
-    assert!(Cli::try_parse_from(["harnx", "list", "sessions", "--json"]).is_err());
+    let orphans = ["harnx", "list", "orphan-streams", "--cluster", "c"];
+    assert!(Cli::try_parse_from(orphans).is_ok());
+    assert!(Cli::try_parse_from(orphans.iter().chain(&["--json"])).is_err());
     assert!(Cli::try_parse_from(["harnx", "info", "agent", "atlas", "--json"]).is_err());
     let cli = Cli::try_parse_from(["harnx", "prompt", "call", "tool", "fs.inspect", "{}"]).unwrap();
     let Some(Commands::Prompt(args)) = cli.command else {

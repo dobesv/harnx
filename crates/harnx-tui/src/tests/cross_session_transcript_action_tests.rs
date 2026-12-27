@@ -17,6 +17,7 @@ use tokio::sync::{watch, Notify};
 
 fn picker_meta(id: &str) -> harnx_runtime::config::SessionMeta {
     harnx_runtime::config::SessionMeta {
+        parent_session_id: None,
         id: id.to_string(),
         session_id: Some(id.to_string()),
         agent_name: Some("test-agent".to_string()),

@@ -10,6 +10,8 @@ mod interact_cli;
 mod interrupt_e2e;
 mod openai_responses_e2e;
 #[cfg(unix)]
+mod orca_omp_script;
+#[cfg(unix)]
 mod patient_nats_cli;
 mod session_cli_e2e;
 mod session_dump_history_nats;

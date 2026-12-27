@@ -30,8 +30,9 @@ compatible terminals via OSC escape sequences:
 - **Auto-disable**: Emission is suppressed when stdout is not a TTY,
   `TERM=dumb`, or `CI` is set in the environment.
 
-Error state renders as a red progress bar (OSC 9;4 state=2) and uses
-`"interrupted"` in the OSC 9999 JSON payload for compatibility with orcatui.
+Error state renders as a red progress bar (OSC 9;4 state=2). In OSC 9999, both
+interrupted and failed turns are sent as `{"state":"done","interrupted":true}`,
+because Orca has no separate state for a failed turn.
 
 Example `config.yaml`:
 

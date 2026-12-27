@@ -112,6 +112,8 @@ Opens an attachment or plan document in the system default application. Supports
 
 Lists available sessions as tab-separated agent names and session IDs, one session per line. `<inline>` identifies sessions without a named agent. For local agents, lists sessions in the local NATS store. When targeting a remote agent via `--agent <remote-agent>`, lists sessions in that remote cluster. (Replaces the deprecated `--list-sessions` flag.)
 
+`--json` prints a JSON array instead. Each entry has `agent`, `session_id`, `title`, `updated_at`, `parent_session_id` and `directory`; a value harnx doesn't have is `null`. `parent_session_id` is set for sub-agent sessions. `directory` is the Git worktree the session last worked in, or its last folder outside Git, and stays `null` until a tool call reports one.
+
 ### `harnx delete session <session-id> --agent <agent> --cluster <cluster>`
 
 Deletes the specified agent’s NATS session from the specified cluster. If the agent selector includes `@cluster`, it must match `--cluster`. (Replaces the old `harnx session delete` command.)

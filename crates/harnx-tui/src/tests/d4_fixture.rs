@@ -520,6 +520,7 @@ async fn switch_via_picker_and_cancel(
 ) {
     tui.app.modal = Some(crate::types::ModalState::SessionPicker {
         sessions: vec![harnx_runtime::config::SessionMeta {
+            parent_session_id: None,
             id: target_session.to_string(),
             session_id: Some(target_session.to_string()),
             agent_name: Some("archive".to_string()),

@@ -36,6 +36,11 @@ fn listed_session_to_meta(record: &ListedSession) -> SessionMeta {
         .map(|activity| activity.last_activity_at)
         .unwrap_or(record.metadata.created_at);
     SessionMeta {
+        parent_session_id: record
+            .metadata
+            .parent
+            .as_ref()
+            .map(|parent| parent.session_id.clone()),
         id: record.metadata.session_id.clone(),
         session_id: Some(record.metadata.session_id.clone()),
         agent_name: record.metadata.agent.name().map(str::to_string),
@@ -334,6 +339,10 @@ mod tests_remote_sessions {
             SessionInitializer::named("hephaestus", Default::default()),
         );
         metadata.title.value = Some("Canonical title".to_string());
+        metadata.parent = Some(crate::nats_session_metadata::ParentLink {
+            session_id: "parent-session".to_string(),
+            tool_call_id: "call".to_string(),
+        });
         let record = ListedSession {
             metadata,
             metadata_revision: 7,
@@ -350,6 +359,7 @@ mod tests_remote_sessions {
         assert_eq!(meta.session_id.as_deref(), Some("test-session-123"));
         assert_eq!(meta.agent_name.as_deref(), Some("hephaestus"));
         assert_eq!(meta.title.as_deref(), Some("Canonical title"));
+        assert_eq!(meta.parent_session_id.as_deref(), Some("parent-session"));
         assert!(meta.modified.is_some());
         let modified = meta.modified.unwrap();
         assert_eq!(

@@ -570,6 +570,7 @@ async fn assert_picker_paths_retire_rename(
     park_title_rename(fix, harness, "SessionPicker Parked").await;
     harness.tui().app.modal = Some(ModalState::SessionPicker {
         sessions: vec![SessionMeta {
+            parent_session_id: None,
             id: shared_id.to_string(),
             session_id: Some(shared_id.to_string()),
             agent_name: Some("athena".to_string()),
