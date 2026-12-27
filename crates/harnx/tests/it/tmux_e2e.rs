@@ -1481,15 +1481,19 @@ fn orca_omp_launch_sends_the_first_message() -> Result<()> {
     };
 
     // A file carries the prompt's newline, which typing would submit.
+    let orca = crate::orca_omp_script::Orca::start();
     let omp_dir = session._temp.path().join("omp");
     let launcher = session._temp.path().join("launch.sh");
     std::fs::write(
         &launcher,
         format!(
-            "export HARNX_BIN={} ORCA_OMP_SOURCE_AGENT_DIR={}\n{} --model {RETRY_AGENT_NAME} --config /dev/null -- {}\necho TUI_EXITED\n",
+            "export HARNX_BIN={} ORCA_OMP_SOURCE_AGENT_DIR={}\n\
+             export ORCA_PANE_KEY=tab:pane ORCA_AGENT_HOOK_ENDPOINT= ORCA_AGENT_HOOK_PORT={}\n\
+             {} --model {RETRY_AGENT_NAME} --config /dev/null -- {}\necho TUI_EXITED\n",
             shell_escape(session.harnx_bin.to_string_lossy().as_ref()),
             // Keeps the session history sync out of the developer's home.
             shell_escape(omp_dir.to_string_lossy().as_ref()),
+            orca.port,
             shell_escape(
                 repo_root()?
                     .join("example_config/orca/omp")
@@ -1512,6 +1516,20 @@ fn orca_omp_launch_sends_the_first_message() -> Result<()> {
     )?;
     assert!(screen.contains("ORCA_LAUNCH_REPLY"), "{screen}");
     assert!(!screen.contains("TUI_EXITED"), "{screen}");
+
+    // Orca learns which session to reopen.
+    assert_eq!(
+        orca.next_post()["body"]["payload"]["hook_event_name"],
+        "session_start"
+    );
+    let opened = orca.next_post();
+    let reported = opened["body"]["payload"]["session_id"].as_str().unwrap();
+    assert!(
+        reported
+            .strip_prefix(&format!("{RETRY_AGENT_NAME}:"))
+            .is_some_and(|id| !id.is_empty()),
+        "{opened}"
+    );
 
     // The real `list sessions --json` satisfied the script's first sync.
     let synced = omp_dir.join("sessions/harnx/.synced");

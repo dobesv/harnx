@@ -66,6 +66,7 @@ use clap::Parser;
 use harnx_runtime::config::ConfigLock;
 use harnx_runtime::nats_local_server::LocalBrokerScope;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 fn invocation_limit_reached(error: &anyhow::Error) -> bool {
@@ -1028,11 +1029,12 @@ fn apply_cli_model_and_tool_options(config: &GlobalConfig, cli: &Cli) -> Result<
 async fn start_tui_mode(
     config: &GlobalConfig,
     initial_prompt: Option<InitialPrompt>,
+    session_file: Option<&Path>,
 ) -> Result<()> {
     if !*IS_STDOUT_TERMINAL {
         bail!("No TTY for TUI")
     }
-    start_interactive(config, initial_prompt).await
+    start_interactive(config, initial_prompt, session_file).await
 }
 
 async fn run_mode(
@@ -1053,7 +1055,7 @@ async fn run_mode(
         return Ok(());
     }
     if is_tui {
-        start_tui_mode(config, cli.initial_prompt(text)).await
+        start_tui_mode(config, cli.initial_prompt(text), cli.session_file()).await
     } else {
         run_one_shot(config, cli, text, abort_signal.clone()).await
     }
@@ -1353,6 +1355,7 @@ async fn start_directive(
 async fn start_interactive(
     config: &GlobalConfig,
     initial_prompt: Option<InitialPrompt>,
+    session_file: Option<&Path>,
 ) -> Result<()> {
     // Pre-terminal Ctrl-C must exit through cleanup, not a raw SIGINT death:
     // `Tui::init` blocks on broker acquisition/history reads before the
@@ -1367,6 +1370,9 @@ async fn start_interactive(
         }
         tui = Tui::init(config) => tui?,
     };
+    if let Some(path) = session_file {
+        tui.keep_session_file(path);
+    }
     let result = tui.run(initial_prompt).await;
     if let Some(details) = tui.exit_interrupt_error() {
         eprintln!("Warning: failed to interrupt active session while exiting ({details}).");

@@ -27,6 +27,7 @@ pub mod prompt;
 pub mod render;
 pub mod render_helpers;
 mod session_activity;
+mod session_file;
 mod session_history_loader;
 mod session_overlay;
 mod subagent_failure;

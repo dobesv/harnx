@@ -6,12 +6,14 @@ command in Orca's settings to its full path. See docs/orca.md.
 """
 import fcntl
 import glob
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from calendar import timegm
 from urllib.parse import quote
@@ -26,6 +28,7 @@ SYNC_COMMAND = "sync-harnx-sessions"
 SYNC_SECONDS = 60
 RECENT_SYNC_SECONDS = 30
 MAX_SESSIONS = 500
+SESSION_ID = r"\w[\w.-]*"
 
 
 def find_harnx():
@@ -106,16 +109,21 @@ def can_show(session):
         and not session["parent_session_id"]
         and session["directory"]
         and os.path.isdir(session["directory"])
-        and re.fullmatch(r"\w[\w.-]*", session["session_id"])
+        and re.fullmatch(SESSION_ID, session["session_id"])
     )
+
+
+def orca_id(agent, session_id):
+    """The session's ID in Orca. It names the agent, which harnx needs to reopen it."""
+    return f"{agent}:{session_id}"
 
 
 def session_records(session):
     """The session as the start of an OMP transcript, which is what Orca reads."""
     agent, updated = session["agent"], session["updated_at"]
     return [
-        {"type": "session", "id": session["session_id"], "cwd": session["directory"],
-         "timestamp": updated, "harnxAgent": agent},
+        {"type": "session", "id": orca_id(agent, session["session_id"]),
+         "cwd": session["directory"], "timestamp": updated},
         {"type": "title", "v": 1, "title": session["title"] or agent, "source": "auto",
          "updatedAt": updated},
         {"type": "model_change", "model": agent, "timestamp": updated},
@@ -187,17 +195,71 @@ def synced_recently():
         return False
 
 
-def sync_while_open(harnx_pid):
-    """Sync until the harnx that this process belongs to closes, then once more."""
+def orca_settings():
+    """The environment, with newer values from the file Orca rewrites when it restarts."""
+    settings = dict(os.environ)
+    try:
+        lines = read_text(settings.get("ORCA_AGENT_HOOK_ENDPOINT", "")).splitlines()
+    except (OSError, ValueError):
+        lines = []
+    settings.update(line.split("=", 1) for line in lines if "=" in line)
+    return settings
+
+
+def tell_orca(event, **details):
+    """Send an event for this terminal the way Orca's own OMP extension does."""
+    settings = orca_settings()
+    body = {
+        "paneKey": settings.get("ORCA_PANE_KEY"),
+        "launchToken": settings.get("ORCA_AGENT_LAUNCH_TOKEN", ""),
+        "tabId": settings.get("ORCA_TAB_ID", ""),
+        "worktreeId": settings.get("ORCA_WORKTREE_ID", ""),
+        "env": settings.get("ORCA_AGENT_HOOK_ENV", ""),
+        "version": settings.get("ORCA_AGENT_HOOK_VERSION", ""),
+        "payload": {"hook_event_name": event, **details},
+    }
+    headers = {"Content-Type": "application/json",
+               "X-Orca-Agent-Hook-Token": settings.get("ORCA_AGENT_HOOK_TOKEN", "")}
+    try:
+        orca = http.client.HTTPConnection(
+            "127.0.0.1", int(settings.get("ORCA_AGENT_HOOK_PORT", "")), timeout=1)
+        orca.request("POST", "/hook/omp", json.dumps(body), headers)
+        return orca.getresponse().status < 300
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+
+
+def open_session(session_file):
+    """The agent and ID of the session that harnx has open, or None."""
+    try:
+        session = json.loads(read_text(session_file))
+    except (OSError, ValueError):
+        return None  # harnx is still starting, or in its picker.
+    agent, session_id = session["agent"], session["session_id"]
+    return (agent, session_id) if agent and re.fullmatch(SESSION_ID, session_id) else None
+
+
+def sync_while_open(harnx_pid, session_file=None):
+    """Keep Orca up to date until the harnx that started this process closes."""
+    reported = None
+    next_sync = time.monotonic()
     while os.getppid() == harnx_pid:
-        try:
-            if not synced_recently():
-                sync_sessions()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass  # Try again next time.
-        next_sync = time.monotonic() + SYNC_SECONDS
-        while os.getppid() == harnx_pid and time.monotonic() < next_sync:
-            time.sleep(1)
+        session = open_session(session_file) if session_file else None
+        # Orca reopens this session when it restarts the terminal. This event
+        # is the one that leaves the status in Orca as it is.
+        if session and session != reported and tell_orca(
+                "model_select", session_id=orca_id(*session), model=session[0]):
+            reported = session
+        if time.monotonic() >= next_sync:
+            try:
+                if not synced_recently():
+                    sync_sessions()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass  # Try again next time.
+            next_sync = time.monotonic() + SYNC_SECONDS
+        time.sleep(1)
+    if session_file:
+        shutil.rmtree(os.path.dirname(session_file), ignore_errors=True)
     sync_sessions()
 
 
@@ -212,13 +274,24 @@ def start_sync(*args):
         pass  # The history is a convenience. Orca still gets its answer.
 
 
-def recorded_session(path):
-    """The agent and session ID in a file that sync_sessions wrote."""
+def session_to_resume(target):
+    """The agent and session ID for an ID given to Orca, or a file with one."""
     try:
-        record = json.loads(read_text(path).split("\n", 1)[0])
-        return record["harnxAgent"], record["id"]
-    except (OSError, ValueError, KeyError, TypeError):
-        sys.exit(f"omp: {path} isn't a harnx session.")
+        orca_name = json.loads(read_text(target).split("\n", 1)[0])["id"] \
+            if target.endswith(".jsonl") else target
+        agent, session_id = orca_name.rsplit(":", 1)
+        return agent, session_id
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        sys.exit(f"omp: {target} isn't a harnx session.")
+
+
+def follow_session(resumed):
+    """Set up a file where harnx names its open session, for Orca to reopen."""
+    # Until Orca knows that this terminal runs OMP, it ignores the sessions
+    # reported for it. This event also marks the terminal as idle, so it has to
+    # come before harnx starts a turn.
+    tell_orca("session_start", **({"session_id": resumed} if resumed else {}))
+    return os.path.join(tempfile.mkdtemp(prefix="harnx-orca-"), "session.json")
 
 
 def launch(args):
@@ -235,22 +308,30 @@ def launch(args):
         text = [draft]
     agent = option(options, "--model")
     resume = option(options, "--resume")
+    resumed = None
     if resume:
-        agent, session = recorded_session(resume)
+        agent, session = session_to_resume(resume)
+        resumed = orca_id(agent, session)
         command += ["-a", agent, "-s", session]
     elif agent and agent != CHOOSE_IN_HARNX:
         command += ["-a", agent]
+    harnx = find_harnx()
+    # harnx takes over this process, so it keeps the process ID.
+    sync = [str(os.getpid())]
+    if os.environ.get("ORCA_PANE_KEY"):
+        session_file = follow_session(resumed)
+        command += ["--session-file", session_file]
+        sync.append(session_file)
     if text:
         command += ["--", *text]
-    # harnx takes over this process, so it keeps the process ID.
-    start_sync(str(os.getpid()))
-    os.execv(find_harnx(), ["omp", *command])
+    start_sync(*sync)
+    os.execv(harnx, ["omp", *command])
 
 
 def main(args):
     if args[:1] == [SYNC_COMMAND]:
         if args[1:]:
-            sync_while_open(int(args[1]))
+            sync_while_open(int(args[1]), *args[2:])
         else:
             sync_sessions()
         return

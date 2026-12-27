@@ -11,6 +11,7 @@ My Pi). Afterwards you can:
 - choose a harnx agent from Orca's model menu
 - have the prompt you typed in Orca sent for you
 - find and reopen your harnx sessions in Orca's Agent Session History panel
+- return to the same session when Orca restarts a terminal
 
 Everything else about harnx stays the same: your agents, models, tools and
 sessions are the ones you use outside Orca. If you use the real OMP in Orca, this
@@ -21,11 +22,11 @@ untested, and Windows isn't supported.
 
 ## Before you start
 
-You need Python 3 and a harnx that has `harnx prompt --tui` and
+You need Python 3 and a harnx that has `harnx prompt --tui --session-file` and
 `harnx list sessions --json`. Check both, and that harnx finds your agents:
 
 ```sh
-harnx prompt --help | grep -e --tui
+harnx prompt --help | grep -e --session-file
 harnx list sessions --help | grep -e --json
 harnx --list-assistant-agents
 ```
@@ -108,6 +109,20 @@ when you open or refresh the panel, so a change can take a little while to show.
 - To update the list yourself, for example from a timer, run
   `omp sync-harnx-sessions` using the script's full path.
 
+## Restarted terminals
+
+Orca sometimes has to start a terminal again, for example after its terminal
+host stops or when it has put an idle tab to sleep. It then runs the script with
+the session that was open, and harnx opens that session. If you switch sessions
+inside harnx, Orca learns about it within a few seconds.
+
+A tab opens harnx's agent picker instead if no session was open yet, or if the
+session has no named agent.
+
+The script tells Orca about the session the way OMP does, through the local
+server whose address Orca puts in each terminal's environment. It gets the
+session from [`harnx prompt --tui --session-file`](cli/usage.md).
+
 ## Limits
 
 - You can't use the real OMP in Orca at the same time.
@@ -120,8 +135,8 @@ when you open or refresh the panel, so a change can take a little while to show.
 - Orca can't use harnx to write commit messages or pull request text. The script
   refuses, and the error names the setting to change.
 - The menu picks an agent. harnx still decides the model and thinking level.
-- Orca's command-line tool lists the agent as "unknown terminal". The tab shows
-  OMP's icon.
+- Orca calls the agent OMP, in its command-line tool too, and the tab shows OMP's
+  icon.
 - An Orca update can change what it expects from OMP and break the script.
 
 ## Troubleshooting
@@ -131,7 +146,8 @@ when you open or refresh the panel, so a change can take a little while to show.
 | The model menu says OMP's models haven't loaded, or shows only built-in ones | Run `omp acp < /dev/null` using the script's full path. It prints nothing when harnx can list its agents, and an error when it can't. Then reopen the menu. |
 | A new agent is missing from the menu | Orca can reuse a model list for up to six hours. Until it updates, use "Choose in harnx". |
 | The terminal says `can't find harnx` | Link harnx into `~/.cargo/bin`, as described above. |
-| The terminal says `unexpected argument '--tui'` | That harnx is too old. Check which one the script finds. |
+| The terminal says `unexpected argument '--tui'` or `'--session-file'` | That harnx is too old. Check which one the script finds. |
+| A restarted tab opens the agent picker | Tabs opened with an older version of the script can't be reopened this way. Pick the session once; Orca remembers it from then on. |
 | The history panel is empty | Run `omp sync-harnx-sessions` using the script's full path. It prints an error if harnx can't list its sessions. Then refresh the panel. |
 
 To undo the setup, clear OMP's command in Orca's settings and delete the script
