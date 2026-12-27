@@ -1451,6 +1451,90 @@ fn retry_all_fail_shows_warnings_in_tui() -> Result<()> {
     Ok(())
 }
 
+/// Launch harnx the way Orca launches OMP: the prompt is sent, and the TUI
+/// stays open afterwards.
+#[test]
+#[cfg(unix)]
+fn orca_omp_launch_sends_the_first_message() -> Result<()> {
+    const PROMPT: &str = "- first \"item\"\n- second item";
+    let script = MockOpenAiScript {
+        turns: vec![MockOpenAiTurn {
+            text_chunks: vec!["ORCA_LAUNCH_REPLY".to_string()],
+            tool_calls: vec![],
+            error: None,
+            expect: None,
+        }],
+        fallback_text: "Unexpected extra turn.".to_string(),
+        chunk_delay_ms: 0,
+    };
+    let agent_md = format!(
+        "---\nname: {RETRY_AGENT_NAME}\nmodel: mock-llm:primary\n---\nYou are a test agent.\n"
+    );
+    let Some(session) = setup_retry_tmux_session(
+        "orca_omp_launch_sends_the_first_message",
+        script,
+        &agent_md,
+        None,
+    )?
+    else {
+        return Ok(());
+    };
+
+    // A file carries the prompt's newline, which typing would submit.
+    let omp_dir = session._temp.path().join("omp");
+    let launcher = session._temp.path().join("launch.sh");
+    std::fs::write(
+        &launcher,
+        format!(
+            "export HARNX_BIN={} ORCA_OMP_SOURCE_AGENT_DIR={}\n{} --model {RETRY_AGENT_NAME} --config /dev/null -- {}\necho TUI_EXITED\n",
+            shell_escape(session.harnx_bin.to_string_lossy().as_ref()),
+            // Keeps the session history sync out of the developer's home.
+            shell_escape(omp_dir.to_string_lossy().as_ref()),
+            shell_escape(
+                repo_root()?
+                    .join("example_config/orca/omp")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            shell_escape(PROMPT),
+        ),
+    )?;
+    session.tmux.send_text(&format!(
+        "sh {}",
+        shell_escape(launcher.to_string_lossy().as_ref())
+    ))?;
+    session.tmux.send_keys(&["Enter"])?;
+
+    let screen = session.tmux.wait_for_stable(
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        |screen| screen.contains("ORCA_LAUNCH_REPLY") || screen.contains("TUI_EXITED"),
+    )?;
+    assert!(screen.contains("ORCA_LAUNCH_REPLY"), "{screen}");
+    assert!(!screen.contains("TUI_EXITED"), "{screen}");
+
+    // The real `list sessions --json` satisfied the script's first sync.
+    let synced = omp_dir.join("sessions/harnx/.synced");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !synced.exists() {
+        assert!(std::time::Instant::now() < deadline, "never synced");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let requests = session._mock.get_request_log();
+    let sent = requests.iter().any(|request| {
+        request_messages(request, "launch").is_ok_and(|messages| {
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && request_message_content(message, "launch")
+                        .is_ok_and(|content| content.contains(PROMPT))
+            })
+        })
+    });
+    assert!(sent, "{requests:#?}");
+    Ok(())
+}
+
 /// Test: succeed after retry — first attempt fails, second succeeds.
 #[test]
 fn retry_succeed_after_retry_shows_warning_then_response() -> Result<()> {

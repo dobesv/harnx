@@ -246,6 +246,15 @@ pub(crate) struct HistoryRebuildCompletion {
     pub result: Result<Vec<TranscriptItem>, String>,
 }
 
+/// Text the TUI starts with, given on the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitialPrompt {
+    /// Send it as the first message.
+    Send(String),
+    /// Leave it in the composer for the user to edit and send.
+    Draft(String),
+}
+
 pub struct Tui {
     pub(super) config: GlobalConfig,
     pub(super) code_theme: Option<Theme>,

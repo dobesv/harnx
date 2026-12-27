@@ -1,12 +1,14 @@
 use crate::agent_event_sink::install_tui_agent_event_sink;
 use crate::event_source::{CrosstermEventSource, EventSource};
-use crate::terminal::{cleanup_terminal_state, reenter_terminal_modes, PanicTerminalHookGuard};
+use crate::terminal::{
+    cleanup_terminal_state, reenter_terminal_modes, PanicTerminalHookGuard, TuiTerminal,
+};
 use crate::tool_confirmation::ToolConfirmationReply;
-use crate::types::Tui;
 use crate::types::{
     App, InteractionFocus, ModalState, PendingMessage, ToolConfirmationEvent, TranscriptItem,
     TuiEvent, SPINNER_FRAMES, TICK_RATE,
 };
+use crate::types::{InitialPrompt, Tui};
 use anyhow::Result;
 #[cfg(test)]
 use crossterm::event::KeyEvent;
@@ -857,7 +859,7 @@ impl Tui {
         self.exit_interrupt_error.as_deref()
     }
 
-    pub async fn run(&mut self) -> Result<()> {
+    pub async fn run(&mut self, initial_prompt: Option<InitialPrompt>) -> Result<()> {
         let _panic_terminal_hook = PanicTerminalHookGuard::install();
         // Transfer the broker-wait notice route to the live TUI channel
         // BEFORE terminal setup: bootstrap stderr routing stops here, so a
@@ -904,14 +906,29 @@ impl Tui {
         let terminal_status_enabled = self.config.read().terminal_status;
         crate::terminal_status::set_enabled(terminal_status_enabled);
 
-        let mut event_source = CrosstermEventSource;
-        let result = self.run_loop_inner(&mut terminal, &mut event_source).await;
+        let result = self.run_loop_from(&mut terminal, initial_prompt).await;
         // However the loop ended (quit, Ctrl+D, error), background picker
         // loads must not keep listing clusters after the TUI is gone.
         self.retire_resume_load();
         self.abandon_pending_exit_cancel().await;
         Self::restore_terminal(&mut terminal)?;
         result
+    }
+
+    /// Apply the startup prompt, then run the loop. Returns before the loop if
+    /// the prompt fails, so `run` restores the terminal either way.
+    // qual:allow(iosp) — one optional step before the loop; a second helper would only move the `if`.
+    async fn run_loop_from(
+        &mut self,
+        terminal: &mut TuiTerminal,
+        initial_prompt: Option<InitialPrompt>,
+    ) -> Result<()> {
+        if let Some(prompt) = initial_prompt {
+            // Boxed to keep the submission future out of this one's layout.
+            Box::pin(self.apply_initial_prompt(prompt)).await?;
+        }
+        self.run_loop_inner(terminal, &mut CrosstermEventSource)
+            .await
     }
 
     /// Generic run_loop that works with any Backend and EventSource.

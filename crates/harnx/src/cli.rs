@@ -3,14 +3,14 @@ use clap::{Args, Parser, Subcommand};
 use harnx_runtime::config::SessionFormat;
 use std::path::PathBuf;
 
-mod stdin_prompt;
-
 mod compaction_selector;
 pub use compaction_selector::CompactionSelector;
 mod credentials_args;
 mod delete_args;
 mod interact_args;
+mod prompt_args;
 mod script_usage_args;
+mod stdin_prompt;
 mod surface_args;
 mod validate_args;
 pub use credentials_args::{CredentialsArgs, CredentialsSubcommands};
@@ -19,6 +19,7 @@ pub use delete_args::{
     DeleteSubcommands,
 };
 pub use interact_args::*;
+pub use prompt_args::PromptArgs;
 pub use script_usage_args::InfoScriptUsageArgs;
 pub use surface_args::*;
 pub use validate_args::{OutputFormat, ToolsMode, ValidateArgs};
@@ -121,7 +122,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum Commands {
-    /// Run a non-interactive prompt
+    /// Run a prompt and exit, or open the TUI with it (--tui)
     Prompt(PromptArgs),
     /// Inspect harnx state
     Info(InfoArgs),
@@ -199,13 +200,6 @@ pub struct CompactSessionArgs {
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
-pub struct PromptArgs {
-    /// Input text
-    #[arg(trailing_var_arg = true)]
-    text: Vec<String>,
-}
-
-#[derive(Args, Debug, PartialEq, Eq)]
 pub struct ListArgs {
     #[command(subcommand)]
     pub command: ListSubcommands,
@@ -214,13 +208,20 @@ pub struct ListArgs {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum ListSubcommands {
     /// List sessions (local or remote based on --agent context)
-    Sessions,
+    Sessions(ListSessionsArgs),
     /// List remote NATS session streams that have no session metadata, and
     /// cohort session logs that no session record names (dry run, deletes
     /// nothing)
     OrphanStreams(ListOrphanStreamsArgs),
     /// List available tools, optionally matching a tool selector
     Tools(ListToolsArgs),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct ListSessionsArgs {
+    /// Print a JSON array with each session's title, folder and last activity
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -409,29 +410,6 @@ pub struct InfoSessionsArgs {
     /// Emit the typed JSON report instead of text
     #[arg(long)]
     pub json: bool,
-}
-
-impl Cli {
-    /// The prompt text from the arguments, or else from a non-terminal stdin.
-    pub fn text(&self) -> Result<Option<String>> {
-        self.text_or_else(stdin_prompt::read_non_terminal_stdin)
-    }
-
-    /// Prompt arguments win and leave stdin unread: a caller that passes the
-    /// prompt as arguments often leaves stdin an open pipe that never reaches
-    /// EOF (agent shell tools, CI steps, `ssh host harnx ...`).
-    fn text_or_else(&self, read_stdin: impl FnOnce() -> Result<String>) -> Result<Option<String>> {
-        let text_args = match &self.command {
-            Some(Commands::Prompt(args)) => &args.text,
-            _ => &self.text,
-        };
-        if !text_args.is_empty() {
-            return Ok(Some(text_args.join(" ")));
-        }
-        let stdin_text = read_stdin()?;
-        let trimmed = stdin_text.trim();
-        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
-    }
 }
 
 #[cfg(test)]
@@ -683,12 +661,20 @@ mod tests {
 
     #[test]
     fn parses_list_sessions() {
-        let cli = Cli::try_parse_from(["harnx", "list", "sessions"]).unwrap();
-        match cli.command {
-            Some(Commands::List(args)) => {
-                assert_eq!(args.command, ListSubcommands::Sessions);
+        for (argv, json) in [
+            (&["harnx", "list", "sessions"][..], false),
+            (&["harnx", "list", "sessions", "--json"], true),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            match cli.command {
+                Some(Commands::List(args)) => {
+                    assert_eq!(
+                        args.command,
+                        ListSubcommands::Sessions(ListSessionsArgs { json })
+                    );
+                }
+                other => panic!("unexpected command: {other:?}"),
             }
-            other => panic!("unexpected command: {other:?}"),
         }
     }
 
@@ -941,6 +927,8 @@ mod tests {
             assert_eq!(
                 cli.command,
                 Some(Commands::Prompt(super::PromptArgs {
+                    tui: false,
+                    draft: false,
                     text: vec!["hello".to_string()],
                 }))
             );
@@ -1027,6 +1015,8 @@ mod tests {
         assert_eq!(
             cli.command,
             Some(Commands::Prompt(super::PromptArgs {
+                tui: false,
+                draft: false,
                 text: vec!["review".to_string(), "--staged".to_string()],
             }))
         );
@@ -1142,6 +1132,10 @@ mod surface_command_tests;
 #[cfg(test)]
 #[path = "cli/stdin_prompt_tests.rs"]
 mod stdin_prompt_tests;
+
+#[cfg(test)]
+#[path = "cli/tui_prompt_tests.rs"]
+mod tui_prompt_tests;
 
 #[cfg(test)]
 #[path = "cli/tool_tests.rs"]

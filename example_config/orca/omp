@@ -1,0 +1,271 @@
+#!/usr/bin/env -S python3 -I
+"""Run harnx where Orca expects OMP (Oh My Pi), with harnx agents as models.
+
+Copy this file somewhere permanent, keep the name `omp`, and set the OMP
+command in Orca's settings to its full path. See docs/orca.md.
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from calendar import timegm
+from urllib.parse import quote
+
+# Orca needs 17.0.5 for the model menu, and treats lists from versions before
+# 19.3.0 as possibly incomplete.
+VERSION = "omp/19.3.0"
+CHOOSE_IN_HARNX = "harnx/choose"
+
+# This script's own command, which copies harnx's session list for Orca.
+SYNC_COMMAND = "sync-harnx-sessions"
+SYNC_SECONDS = 60
+RECENT_SYNC_SECONDS = 30
+MAX_SESSIONS = 500
+
+
+def find_harnx():
+    """Orca may not have the PATH that the user's shell sets up."""
+    installed = os.path.expanduser("~/.cargo/bin/harnx")
+    found = os.environ.get("HARNX_BIN") or shutil.which("harnx")
+    if not found and os.access(installed, os.X_OK):
+        found = installed
+    return found or sys.exit("omp: can't find harnx. Set HARNX_BIN to its full path.")
+
+
+def option(args, name):
+    """The value of `--name value` or `--name=value`, or None."""
+    for index, arg in enumerate(args):
+        if arg == name:
+            return args[index + 1] if index + 1 < len(args) else None
+        if arg.startswith(name + "="):
+            return arg[len(name) + 1:]
+    return None
+
+
+def harnx_output(*args):
+    # harnx waits for an open stdin to close, so don't share Orca's.
+    return subprocess.run(
+        [find_harnx(), *args],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, check=True, timeout=30,
+    ).stdout
+
+
+def list_agents():
+    output = harnx_output("--list-assistant-agents")
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def serve_agent_menu(args):
+    """Answer the part of the Agent Client Protocol that Orca lists models with."""
+    choices = [{"value": CHOOSE_IN_HARNX, "name": "Choose in harnx"}]
+    choices += [{"value": agent, "name": agent} for agent in list_agents()]
+    current = option(args, "--model") or CHOOSE_IN_HARNX
+
+    def menu():
+        return [{"id": "model", "name": "Agent", "category": "model", "type": "select",
+                 "currentValue": current, "options": choices}]
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        request = json.loads(line)
+        if "id" not in request:
+            continue
+        reply = {"jsonrpc": "2.0", "id": request["id"]}
+        method = request.get("method")
+        if method == "initialize":
+            reply["result"] = {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}
+        elif method == "session/new":
+            reply["result"] = {"sessionId": "harnx-agent-menu", "configOptions": menu()}
+        elif method == "session/set_config_option":
+            current = request.get("params", {}).get("value", current)
+            reply["result"] = {"configOptions": menu()}
+        else:
+            reply["error"] = {
+                "code": -32601,
+                "message": "harnx can't chat here. Use Orca's terminal mode for OMP.",
+            }
+        print(json.dumps(reply), flush=True)
+
+
+def sessions_dir():
+    """The folder in OMP's session history that belongs to this script."""
+    omp = os.environ.get("ORCA_OMP_SOURCE_AGENT_DIR") or os.path.expanduser("~/.omp/agent")
+    return os.path.join(omp, "sessions", "harnx")
+
+
+def can_show(session):
+    """Whether Orca can place the session in a worktree and reopen it here."""
+    return (
+        session["agent"]
+        and not session["parent_session_id"]
+        and session["directory"]
+        and os.path.isdir(session["directory"])
+        and re.fullmatch(r"\w[\w.-]*", session["session_id"])
+    )
+
+
+def session_records(session):
+    """The session as the start of an OMP transcript, which is what Orca reads."""
+    agent, updated = session["agent"], session["updated_at"]
+    return [
+        {"type": "session", "id": session["session_id"], "cwd": session["directory"],
+         "timestamp": updated, "harnxAgent": agent},
+        {"type": "title", "v": 1, "title": session["title"] or agent, "source": "auto",
+         "updatedAt": updated},
+        {"type": "model_change", "model": agent, "timestamp": updated},
+        # Orca only reopens sessions that have a message.
+        {"type": "message", "timestamp": updated,
+         "message": {"role": "assistant",
+                     "content": f"This is a harnx session with {agent}. Reopen it to read it."}},
+    ]
+
+
+def session_file(folder, session):
+    """The session's file. Two agents can use the same session ID."""
+    return os.path.join(folder, f"{quote(session['agent'], safe='')}.{session['session_id']}.jsonl")
+
+
+def write_private(path, text, modified=None):
+    """Replace a file in one step, so Orca never reads half of it."""
+    draft = f"{path}.{os.getpid()}.tmp"
+    with os.fdopen(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        out.write(text)
+    if modified is not None:
+        os.utime(draft, (modified, modified))
+    os.replace(draft, path)
+
+
+def sync_sessions():
+    folder = sessions_dir()
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, ".lock"), "w") as lock:
+        # Orca can run this script twice at once. Closing the file unlocks it.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_sessions(folder)
+        write_private(sync_marker(), "")
+
+
+def write_sessions(folder):
+    sessions = [s for s in json.loads(harnx_output("list", "sessions", "--json")) if can_show(s)]
+    sessions.sort(key=lambda s: s["updated_at"] or "", reverse=True)
+    stale = set(glob.glob(os.path.join(glob.escape(folder), "*.jsonl")))
+    for session in sessions[:MAX_SESSIONS]:
+        path = session_file(folder, session)
+        text = "".join(json.dumps(record) + "\n" for record in session_records(session))
+        # Orca rereads a file whose time changes, so leave equal ones alone.
+        if path not in stale or read_text(path) != text:
+            write_private(path, text, seconds(session["updated_at"]))
+        stale.discard(path)
+    for path in stale:
+        os.remove(path)
+
+
+def seconds(timestamp):
+    """A UTC timestamp from harnx as a file time. Orca shows the newest files first."""
+    return timegm(time.strptime(timestamp[:19], "%Y-%m-%dT%H:%M:%S")) if timestamp else 0
+
+
+def read_text(path):
+    with open(path, encoding="utf-8") as file:
+        return file.read()
+
+
+def sync_marker():
+    return os.path.join(sessions_dir(), ".synced")
+
+
+def synced_recently():
+    try:
+        return time.time() - os.path.getmtime(sync_marker()) < RECENT_SYNC_SECONDS
+    except OSError:
+        return False
+
+
+def sync_while_open(harnx_pid):
+    """Sync until the harnx that this process belongs to closes, then once more."""
+    while os.getppid() == harnx_pid:
+        try:
+            if not synced_recently():
+                sync_sessions()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # Try again next time.
+        next_sync = time.monotonic() + SYNC_SECONDS
+        while os.getppid() == harnx_pid and time.monotonic() < next_sync:
+            time.sleep(1)
+    sync_sessions()
+
+
+def start_sync(*args):
+    """Sync in a separate process, so that Orca never waits for it."""
+    try:
+        subprocess.Popen(
+            [os.path.abspath(__file__), SYNC_COMMAND, *args], start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass  # The history is a convenience. Orca still gets its answer.
+
+
+def recorded_session(path):
+    """The agent and session ID in a file that sync_sessions wrote."""
+    try:
+        record = json.loads(read_text(path).split("\n", 1)[0])
+        return record["harnxAgent"], record["id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit(f"omp: {path} isn't a harnx session.")
+
+
+def launch(args):
+    """Become harnx, keeping the process name Orca recognizes OMP by."""
+    split = args.index("--") if "--" in args else len(args)
+    options, text = args[:split], args[split + 1:]
+    if "--print" in options:
+        sys.exit("omp: harnx can't write text for Orca, such as commit messages. "
+                 "Choose another agent under Source Control AI defaults in Orca's settings.")
+    command = ["prompt", "--tui"]
+    draft = os.environ.get("ORCA_OMP_PREFILL")
+    if draft and not text:
+        command.append("--draft")
+        text = [draft]
+    agent = option(options, "--model")
+    resume = option(options, "--resume")
+    if resume:
+        agent, session = recorded_session(resume)
+        command += ["-a", agent, "-s", session]
+    elif agent and agent != CHOOSE_IN_HARNX:
+        command += ["-a", agent]
+    if text:
+        command += ["--", *text]
+    # harnx takes over this process, so it keeps the process ID.
+    start_sync(str(os.getpid()))
+    os.execv(find_harnx(), ["omp", *command])
+
+
+def main(args):
+    if args[:1] == [SYNC_COMMAND]:
+        if args[1:]:
+            sync_while_open(int(args[1]))
+        else:
+            sync_sessions()
+        return
+    if args[:1] in (["--version"], ["acp"]) and not synced_recently():
+        start_sync()
+    if args[:1] == ["--version"]:
+        print(VERSION)
+    elif args[:1] == ["acp"]:
+        serve_agent_menu(args[1:])
+    else:
+        launch(args)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"omp: can't run harnx: {error}")

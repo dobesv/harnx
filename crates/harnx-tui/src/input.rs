@@ -408,6 +408,39 @@ impl Tui {
         if self.app.modal.is_some() {
             return Ok(());
         }
+        self.submit_message(text).await
+    }
+
+    /// Apply the text the TUI was started with. A prompt that can't be sent
+    /// yet, because an agent or session must be picked first or a turn is
+    /// already running, waits in the composer.
+    // qual:allow(iosp) — whether the text is sent or waits depends on what each step opens; splitting it would hide that order.
+    pub(crate) async fn apply_initial_prompt(
+        &mut self,
+        prompt: crate::types::InitialPrompt,
+    ) -> Result<()> {
+        let text = match prompt {
+            crate::types::InitialPrompt::Send(text) => text,
+            crate::types::InitialPrompt::Draft(text) => {
+                self.set_input_text(&text);
+                return Ok(());
+            }
+        };
+        if self.app.modal.is_none() {
+            self.check_picker_modal().await;
+        }
+        if self.app.modal.is_some() || self.app.llm_busy {
+            self.set_input_text(&text);
+            return Ok(());
+        }
+        // Text starting with `.` is still a message here: it can come from
+        // another program, such as an issue title, and must not run a command.
+        self.mark_current_session_read_background();
+        self.push_history(text.clone());
+        self.submit_message(text).await
+    }
+
+    async fn submit_message(&mut self, text: String) -> Result<()> {
         let attachments_snapshot = self.app.attachments.clone();
         self.app.transcript.push(TranscriptItem::UserText {
             text: text.clone(),

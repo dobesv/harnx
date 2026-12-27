@@ -333,7 +333,7 @@ impl Drop for PanicTerminalHookGuard {
 }
 
 /// The terminal the TUI draws to.
-type TuiTerminal = Terminal<HyperlinkBackend<Stdout>>;
+pub(crate) type TuiTerminal = Terminal<HyperlinkBackend<Stdout>>;
 
 impl Tui {
     pub(super) fn new_input() -> TextArea<'static> {

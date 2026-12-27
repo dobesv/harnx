@@ -103,6 +103,7 @@ mod history_repair_fencing_tests;
 mod history_repair_tests;
 mod history_work_tests;
 mod hook_failure_tests;
+mod initial_prompt_tests;
 mod markdown_link_accessibility_tests;
 mod nats_background_mark_read_tests;
 mod nats_busy_attachment_enqueue_tests;
@@ -11052,6 +11053,7 @@ async fn session_picker_u_key_does_not_filter_query() {
     // Set up a SessionPicker with a mock session (no unread toggle logic needed for this test)
     tui.app.modal = Some(crate::types::ModalState::SessionPicker {
         sessions: vec![harnx_runtime::config::SessionMeta {
+            parent_session_id: None,
             id: "test-session".to_string(),
             session_id: Some("test-session".to_string()),
             agent_name: Some("test-agent".to_string()),

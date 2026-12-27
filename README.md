@@ -306,6 +306,7 @@ Harnx supports custom dark and light themes, which highlight response text and c
 Start with the [documentation index](docs/README.md) to find a guide by task.
 
 - [Use the CLI](docs/command-line-guide.md) or [TUI](docs/tui-guide.md).
+- [Use harnx in the Orca IDE](docs/orca.md), as a stand-in for an agent Orca supports.
 - [Define agents](docs/agent-guide.md) and [configure tools and access](docs/configuration-guide.md).
 - [Deploy with NATS](docs/nats-ha.md) or [Kubernetes](docs/kubernetes-deployment.md).
 - [Develop Harnx](docs/development/README.md): architecture, tests, and implementation contracts.

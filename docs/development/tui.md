@@ -16,9 +16,10 @@ Key invariants (verified by tests in `terminal_status.rs`):
    `Done` by the shared turn-end path. Only a new `Working` status resets and allows progression to
    `Done`. This prevents a successful completion from overwriting a failure the user should see.
 
-2. **Wire protocol constraint** — orcatui rejects JSON `"failed"` in OSC 9999 payloads. Error state
-   uses `"interrupted"` for compatibility: `{"state":"interrupted"}`. ConEmu progress (OSC 9;4) uses
-   state=2 (red bar).
+2. **Wire protocol constraint** — Orca discards an OSC 9999 payload whose `state` isn't `working`,
+   `blocked`, `waiting` or `done`, and reads `interrupted` only next to `done`. So `Interrupted` and
+   `Error` both send `{"state":"done","interrupted":true}`. ConEmu progress (OSC 9;4) still tells them
+   apart: `Error` uses state=2 (red bar).
 
 3. **Cancellation ordering** — when settling an interrupted prompt (`cancellation.rs`), `llm_busy` must
    be set to `false` **before** calling `cancel_tool_confirm()`. If reversed, `cancel_tool_confirm()`

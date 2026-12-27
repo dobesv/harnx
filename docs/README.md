@@ -11,6 +11,7 @@ For code changes, start with the [contributor guide](development/README.md).
 | Install Harnx and run a first prompt | [Project README](../README.md#install) |
 | Run prompts, inspect sessions, call tools, or clean up storage | [Command line](command-line-guide.md) |
 | Use interactive sessions and dot-commands | [TUI](tui-guide.md) |
+| Run harnx agents in the Orca IDE | [Orca](orca.md) |
 | Define agents, prompts, tools, or sub-agent workflows | [Agents](agent-guide.md) |
 | Reuse agent configurations | [Packages](packages.md), [private registries](private-registries.md) |
 | Automate dot-commands or add retrieval context | [Macros](macro-guide.md), [RAG](rag-guide.md) |

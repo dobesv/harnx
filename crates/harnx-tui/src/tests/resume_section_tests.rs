@@ -57,6 +57,7 @@ fn session_at(
     context: ExecutionContextObservation,
 ) -> SessionMeta {
     SessionMeta {
+        parent_session_id: None,
         id: id.to_string(),
         session_id: Some(id.to_string()),
         agent_name: Some(agent.to_string()),

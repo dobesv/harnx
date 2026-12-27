@@ -156,6 +156,7 @@ async fn nats_cancelled_switch_and_unrelated_error_never_mutate_target_log() {
     let accepts_before = fixture.proxy.accepted_count();
     tui.app.modal = Some(ModalState::SessionPicker {
         sessions: vec![SessionMeta {
+            parent_session_id: None,
             id: "session-b".to_string(),
             session_id: Some("session-b".to_string()),
             agent_name: Some(AGENT_NAME.to_string()),

@@ -165,6 +165,11 @@ test = ["harnx-proxy-auth", "harnx-core"]
 globs = ["example_config/agents/**"]
 test = ["harnx-runtime"]
 
+# orca_omp_script and tmux_e2e run the Orca launch script by path.
+[[test-path]]
+globs = ["example_config/orca/**"]
+test = ["harnx"]
+
 # Bridge direct-call fixtures run the SDK-backed mock MCP binary by path.
 [[test-edge]]
 on-affected = ["harnx-test-bins"]

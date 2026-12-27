@@ -251,6 +251,7 @@ mod tests {
 
     fn test_session(id: &str, modified: Option<SystemTime>) -> SessionMeta {
         SessionMeta {
+            parent_session_id: None,
             id: id.into(),
             session_id: Some(id.into()),
             agent_name: Some("test-agent".into()),

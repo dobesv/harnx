@@ -3951,6 +3951,7 @@ mod tests {
     fn agent_sessions_json_excludes_other_agents_and_missing_agent_names() {
         let sessions = vec![
             SessionMeta {
+                parent_session_id: None,
                 id: "local-1".into(),
                 session_id: Some("alpha".into()),
                 agent_name: Some("plain".into()),
@@ -3961,6 +3962,7 @@ mod tests {
                 unread: false,
             },
             SessionMeta {
+                parent_session_id: None,
                 id: "local-2".into(),
                 session_id: Some("beta".into()),
                 agent_name: Some("other".into()),
@@ -3971,6 +3973,7 @@ mod tests {
                 unread: false,
             },
             SessionMeta {
+                parent_session_id: None,
                 id: "local-3".into(),
                 session_id: None,
                 agent_name: None,
@@ -4070,6 +4073,7 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         let meta = |id: &str, modified: Option<SystemTime>| SessionMeta {
+            parent_session_id: None,
             id: id.into(),
             session_id: Some(id.into()),
             agent_name: Some("plain".into()),

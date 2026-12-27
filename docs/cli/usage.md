@@ -87,6 +87,8 @@ harnx prompt --timeout-secs 30 --token-budget 100000 -- "Summarize system logs"
 cat prompt.txt | harnx prompt                    # Read the prompt from stdin
 
 harnx prompt -f a.png -f b.png diff images     # Use files
+
+harnx prompt --tui -a agent1 -- Fix the bug    # Open the TUI and send this first
 ```
 
 Free-form command-line text must be introduced by the `prompt` subcommand or
@@ -101,6 +103,13 @@ a CI step or `ssh`, doesn't block. It also means `cat data.txt | harnx prompt
 explain` sends just `explain`; attach data with `-f` instead. When harnx does
 read the prompt from stdin and nothing arrives within five seconds, it says on
 stderr what it is waiting for.
+
+`harnx prompt --tui` opens the TUI, sends the prompt as the first message and
+stays open. Add `--draft` to leave the text in the composer instead. With an
+agent and no `-s`, it starts a new session. If you must pick an agent first, the
+text waits in the composer. It is always sent as a message, even if it starts
+with `.`. `--tui` doesn't read a prompt from stdin and can't be combined with
+`--file`.
 
 For a normal one-shot prompt, Harnx writes the root agent and session heading
 to stderr after creating the session. Delegations also write a start line, a
