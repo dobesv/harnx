@@ -21,6 +21,7 @@ There is no readline-based REPL.
   - Pending attachments appear above the input. Press `↑` from the first input line to select the last attachment, then use `↑` / `↓` to navigate. `↑` past the first attachment enters the transcript; `↓` past the last attachment or `Esc` returns to your draft.
   - Press `Enter` to preview the selected file (text, or metadata for binary files). Press `d` or `Delete` while selected or previewing to remove it, then `y` to confirm. `Enter`, `n`, or `Esc` cancels removal.
   - Sending the message includes the pending files. Pending attachments stay local to this client until sent. `.attach <path>`, `.detach`, and `.detach <name>` remain available.
+  - **Pasted images** are attached when your terminal pastes them as file paths, as Orca does for a clipboard image. The paste must contain only absolute paths of existing PNG, JPEG, WebP or GIF files. Several paths at once also work; shell-quote any that contain spaces. Any other paste is treated as ordinary text.
   - **Large pastes** (more than 8 lines or more than 512 characters) are automatically saved as a text attachment instead of being inserted inline. Smaller multi-line pastes are inserted directly into the input.
 - **Sub-agent monitoring:** Delegated child sessions appear as compact rows with
   running, done, or failed status, elapsed time, input/output/cached tokens, and

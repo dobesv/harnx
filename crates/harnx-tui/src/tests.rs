@@ -111,6 +111,7 @@ mod nats_transcript_ownership_tests;
 mod navigation_failure_policy_tests;
 mod operator_tool_completion;
 mod operator_tool_execution;
+mod pasted_image_tests;
 mod pending_attachment_tests;
 mod persistence_handle_adoption_tests;
 mod picker_info_ownership_tests;
