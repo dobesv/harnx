@@ -10,6 +10,12 @@ import { useAgUiRuntime, registerAgUiSnapshotExtras, unregisterAgUiSnapshotExtra
 import { HttpAgent } from '@ag-ui/client';
 import type { AgentStateMutation, AgentSubscriber, Message } from '@ag-ui/client';
 import { PendingContext, type HydratedPendingApproval } from './PendingContext';
+import {
+  INITIAL_ERROR_BANNER_STATE,
+  isRunOutputStartEvent,
+  reduceErrorBanner,
+  selectVisibleError,
+} from './errorBannerState';
 import { UsageContext, type UsageData } from './UsageContext';
 import { EMPTY_TOOL_COALESCE_KEYS, withHistoryCoalesce, withLiveCoalesceKey, type ToolCoalesceKeys } from './toolCoalescing';
 import { uploadAttachment } from './api';
@@ -187,6 +193,14 @@ export interface HarnxHttpAgentOptions {
   url: string;
   onStatus: (text: string | null) => void;
   onRunFailed: (message: string) => void;
+  /** Called for server-originated run errors (`RUN_ERROR`). Falls back to onRunFailed. */
+  onServerRunError?: (message: string) => void;
+  /** Called for `session_history_warning` events. Falls back to onRunFailed. */
+  onHistoryWarning?: (message: string) => void;
+  /** Called when a stream emits RUN_STARTED. */
+  onRunStarted?: () => void;
+  /** Called when a run starts emitting assistant text, reasoning, or tool-call output. */
+  onRunOutputStart?: () => void;
   onUsage: (usage: UsageData) => void;
   onToolSummary: (id: string, summary: string) => void;
   onHandoff?: (agent: string, sessionId: string) => void;
@@ -292,6 +306,10 @@ export class HarnxHttpAgent extends HttpAgent {
   private readonly agentHeaders: Record<string, string>;
   private readonly onStatus: (text: string | null) => void;
   private readonly onRunFailedCb: (message: string) => void;
+  private readonly onServerRunErrorCb: (message: string) => void;
+  private readonly onHistoryWarningCb: (message: string) => void;
+  private readonly onRunStartedCb?: () => void;
+  private readonly onRunOutputStartCb?: () => void;
   private readonly onUsageCb: (usage: UsageData) => void;
   private readonly onToolSummaryCb: (id: string, summary: string) => void;
   private readonly onHandoff?: (agent: string, sessionId: string) => void;
@@ -340,6 +358,10 @@ export class HarnxHttpAgent extends HttpAgent {
     this.agentHeaders = headers;
     this.onStatus = options.onStatus;
     this.onRunFailedCb = options.onRunFailed;
+    this.onServerRunErrorCb = options.onServerRunError ?? options.onRunFailed;
+    this.onHistoryWarningCb = options.onHistoryWarning ?? options.onRunFailed;
+    this.onRunStartedCb = options.onRunStarted;
+    this.onRunOutputStartCb = options.onRunOutputStart;
     this.onUsageCb = options.onUsage;
     this.onToolSummaryCb = options.onToolSummary;
     this.onHandoff = options.onHandoff;
@@ -398,6 +420,7 @@ export class HarnxHttpAgent extends HttpAgent {
     handleHarnxCustomEvent(name, value, {
       onStatus: this.onStatus,
       onRunFailed: this.onRunFailedCb,
+      onHistoryWarning: this.onHistoryWarningCb,
       onUsage: this.onUsageCb,
       onToolSummary: this.onToolSummaryCb,
       onAttachBoundary: (seq: number) => {
@@ -444,15 +467,19 @@ export class HarnxHttpAgent extends HttpAgent {
   private handleTerminalEvent(event: any) {
     this.onRunTerminalCb?.();
     if (event?.type === 'RUN_ERROR') {
-      // AG-UI delivers server failures as events; onRunFailed only handles
-      // failures of the client stream. Preserve the server's diagnostic text.
-      this.onRunFailedCb(event.message || 'Failed to send message');
+      // Server RUN_ERROR is distinct from client request/stream failures so
+      // idle attaches do not clear it. Preserve the server's diagnostic text.
+      this.onServerRunErrorCb(event.message || 'Failed to send message');
     }
   }
 
   private handleAgentEvent(event: any) {
     this.onSubAgentEvent(event);
-    if (event?.type === 'MESSAGES_SNAPSHOT') {
+    if (event?.type === 'RUN_STARTED') {
+      this.onRunStartedCb?.();
+    } else if (isRunOutputStartEvent(event?.type)) {
+      this.onRunOutputStartCb?.();
+    } else if (event?.type === 'MESSAGES_SNAPSHOT') {
       this.snapshotResultIds = snapshotToolResultIds(event.messages);
     } else if (event?.type === 'CUSTOM') {
       this.handleCustomEvent(event.name, event.value);
@@ -1563,7 +1590,7 @@ export class HarnxHttpAgent extends HttpAgent {
         if (!runErrorOpts?.alreadyHandledByAgentEvent) {
           this.onSubAgentEvent({ type: 'RUN_ERROR', message });
           this.onRunTerminalCb?.();
-          this.onRunFailedCb(message);
+          this.onServerRunErrorCb(message);
         }
       },
     });
@@ -1646,7 +1673,15 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     cancellationRef.current = cancellation;
   });
   const [statusText, setStatusText] = useState<string | null>(null);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [errorState, dispatchError] = useReducer(reduceErrorBanner, INITIAL_ERROR_BANNER_STATE);
+  const errorText = selectVisibleError(errorState);
+  const setErrorText = useCallback((text: string | null) => {
+    if (text === null) {
+      dispatchError({ type: 'CLEAR_ALL' });
+    } else if (text.length > 0) {
+      dispatchError({ type: 'SET', origin: 'action', message: text });
+    }
+  }, []);
   const [notices, setNotices] = useState<SessionNotice[]>([]);
   const clearNotices = useCallback(() => setNotices([]), []);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -1778,7 +1813,23 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
       },
       onRunFailed: (message) => {
         if (!isCurrentAgent()) return;
-        setErrorText(message);
+        dispatchError({ type: 'SET', origin: 'request', message });
+      },
+      onServerRunError: (message) => {
+        if (!isCurrentAgent()) return;
+        dispatchError({ type: 'SET', origin: 'run', message });
+      },
+      onHistoryWarning: (message) => {
+        if (!isCurrentAgent()) return;
+        dispatchError({ type: 'SET', origin: 'history', message });
+      },
+      onRunStarted: () => {
+        if (!isCurrentAgent()) return;
+        dispatchError({ type: 'CLEAR', origin: 'request' });
+      },
+      onRunOutputStart: () => {
+        if (!isCurrentAgent()) return;
+        dispatchError({ type: 'CLEAR', origin: 'run' });
       },
       onNotice: (notice) => {
         if (!isCurrentAgent()) return;
@@ -1841,10 +1892,12 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
       onCompactingStarted: (compactionId) => {
         if (!isCurrentAgent()) return;
         setCompactionPhase({ phase: 'compacting', compactionId });
+        dispatchError({ type: 'CLEAR', origin: 'compaction' });
       },
       onCompactingCompleted: (outcome, _compactionId) => {
         if (!isCurrentAgent()) return;
         setCompactionPhase({ phase: 'idle' });
+        dispatchError({ type: 'CLEAR', origin: 'compaction' });
         if (outcome.status === 'unchanged') {
           setStatusMessage(formatUnchangedReason(outcome.detail));
         }
@@ -1852,7 +1905,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
       onCompactingFailed: (error, _compactionId) => {
         if (!isCurrentAgent()) return;
         setCompactionPhase({ phase: 'failed' });
-        setErrorText(error);
+        dispatchError({ type: 'SET', origin: 'compaction', message: error });
       },
       onSessionCompaction: (metadata) => {
         if (!isCurrentAgent()) return;
@@ -1911,7 +1964,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     clearPendingInteraction();
     setHasHistoryReasoning(false);
     setCoalesceKeys(EMPTY_TOOL_COALESCE_KEYS);
-  }, [agentName, sessionId, clearHydratedApprovals, clearPendingInteraction, clearNotices]);
+  }, [agentName, sessionId, setErrorText, clearHydratedApprovals, clearPendingInteraction, clearNotices]);
 
   const subAgentContext = useMemo(() => ({
     notes: subAgentState.notes,
@@ -1965,7 +2018,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
     pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch
   }), [
-    statusText, errorText, notices, clearNotices, statusMessage,
+    statusText, errorText, setErrorText, notices, clearNotices, statusMessage,
     hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
     pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch,
   ]);

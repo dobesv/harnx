@@ -66,6 +66,8 @@ export interface SessionNotice {
 export interface HarnxCustomEventCallbacks {
   onStatus: (text: string | null) => void;
   onRunFailed: (message: string) => void;
+  /** Called for `session_history_warning` events. Falls back to `onRunFailed`. */
+  onHistoryWarning?: (message: string) => void;
   onUsage: (usage: UsageData) => void;
   onToolSummary: (id: string, summary: string) => void;
   onAttachBoundary?: (seq: number) => void;
@@ -487,7 +489,11 @@ const handlers: Record<string, CustomEventHandler> = {
     const message =
       stringField(value, 'message') || 'Session history could not be loaded completely';
     console.error('session_history_warning:', message);
-    callbacks.onRunFailed(message);
+    if (callbacks.onHistoryWarning) {
+      callbacks.onHistoryWarning(message);
+    } else {
+      callbacks.onRunFailed(message);
+    }
   },
   session_attach_boundary: (callbacks, value) => {
     const raw = eventRecord(value).attached_seq;

@@ -82,6 +82,33 @@ on the child stream (`SubAgentSessionNotes.tsx:81`); foreground interruption use
 local optimistic state cleared by the run terminal. When status appears stale,
 reload re-hydrates from the authoritative log.
 
+Error banner clearing is tracked by origin in `web/src/errorBannerState.ts`
+while `PendingContext` keeps the single `errorText` / `setErrorText` API:
+
+- **Request/stream failure** (`HarnxHttpAgent.handleRunFailure`, e.g. HTTP 503):
+  stream-driven clearing when a later request receives `RUN_STARTED`. While
+  present it displays above unresolved run, history, compaction and UI-action
+  errors; clearing it restores the highest-ranked unresolved error underneath.
+- **Server run error** (`RUN_ERROR`): stream-driven clearing when a later run
+  emits output (`TEXT_MESSAGE_START`, `TOOL_CALL_START`, `REASONING_START`,
+  `REASONING_MESSAGE_START`, `THINKING_START`, or `THINKING_TEXT_MESSAGE_START`),
+  never on an idle attach or snapshot.
+- **History warning** (`session_history_warning`): kept in its own `history`
+  origin so run output and idle attaches do not clear it. It ranks below every
+  other error, because each attach replays all of a session's warnings and they
+  would otherwise hide a `RUN_ERROR`. Only the latest warning is kept.
+  Clears only on full reset (`setErrorText(null)` or session switch).
+- **Compaction failure** (`session_compacting_failed`): stream-driven clearing
+  when a later compaction starts or completes.
+- **User-action error** (non-empty `setErrorText`): drops any active `request`
+  error so the new action error displays immediately. Empty strings are ignored.
+  `setErrorText(null)` and session switch clear every stored origin.
+
+Limit: if a later run finishes before the client attaches, only a snapshot and
+`RUN_FINISHED` arrive, so an earlier `run` error stays visible until another run
+streams output or the user resets the banner. A `compaction` error likewise waits
+for another compaction or a reset.
+
 ### `session/get` state is derived per read, never cached
 
 `state` in `session/get` (`session_state_json` in `ag_ui_rpc.rs`) is a pure
