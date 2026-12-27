@@ -15,4 +15,4 @@ Pasting an image in Orca attaches it to the next TUI message, as Codex and Claud
 
 ## Decisions and learnings
 
-No notes recorded.
+- Delivered PR 1 of 1: branch dobesv/tui-image-paste-support-in-orca-ide, head 08778c0819c5517a6a37cfc6fdad8bb16a278afc, https://github.com/dobesv/harnx/compare/main...dobesv/tui-image-paste-support-in-orca-ide?expand=1. Aristarchus approved. Not tested by hand inside Orca.
