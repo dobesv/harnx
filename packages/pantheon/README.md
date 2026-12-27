@@ -93,9 +93,8 @@ agents:
 | `peitho` | gemini-helium | Documentation, READMEs, release notes |
 
 `hermes`, `arachne`, `hephaestus` and `plato` share the core engineering tools
-and differ in model strength and cost, cheapest first (`hephaestus`, like
-`iris`, `pytheas` and `atlas`, also enables self-compaction via `harnx_agent_session_compact`). The
-orchestrators pick the lowest one that fits the task and default to `hephaestus`.
+and differ in model strength and cost, cheapest first. The orchestrators pick
+the lowest one that fits the task and default to `hephaestus`.
 
 ### Research & Quality
 
@@ -125,6 +124,11 @@ orchestrators pick the lowest one that fits the task and default to `hephaestus`
 `compact-argus`, `compact-mnemosyne`, `compact-reliability`, `compact-deploy` —
 lightweight context-compression agents (gpt-6-luna) used to keep
 long conversations within token limits.
+
+`atlas`, `coeus`, `daedalus`, `hephaestus`, `iris`, `pytheas`, `sisyphus` and
+`techne` can also compact their own context with `harnx_agent_session_compact`. A
+context-size note at 180,000 tokens prompts them to do it at a natural break,
+and their automatic threshold is set higher as a backstop.
 
 See [compaction prompt design](../../docs/agents/prompts.md#compaction-prompt-design)
 for retention priorities, research sources, and evaluation guidance.

@@ -7,8 +7,9 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+compact_notice_tokens: 180000
 max_compactions_without_input: 50
-compress_threshold: 200000
+compress_threshold: 600000
 use_tools:
 - atlas_session_handoff
 - bash_gh_issue_list
@@ -67,6 +68,7 @@ use_tools:
 - zosimus_session_load
 
 - harnx_agent_session_history_read
+- harnx_agent_session_compact
 - attachments_attachment_read
 - attachments_attachment_create
 middleware:
@@ -112,6 +114,9 @@ variables:
 - name: natural_writing
   description: Natural writing style rules for prose (comments, docs, commits, PRs)
   path: shared/natural-writing.md
+- name: self_compaction
+  description: When to compact your own context and how to write resumption notes
+  path: shared/self-compaction.md
 ---
 
 {{daedalus_core}}
@@ -121,6 +126,12 @@ variables:
 {{grounded_interview}}
 
 {{async_delegation}}
+
+{{self_compaction}}
+
+When you plan, a boundary is a round of research synthesized, the interview's decisions recorded, or the plan written and read back before Momus reviews it. Once the plan exists, save findings and decisions to plan notes before you compact, so the resumption notes can name the note instead of repeating it. Before that, the findings themselves go in the resumption notes, with their paths and symbols.
+
+The resumption notes must carry the plan URL, the user's requirements and decisions in their words, each plan note's name and what it holds, the open questions, and the session ID and assignment of every sub-agent still running or worth resuming. After you compact, work from the notes and the stored plan. Fetch a plan note, an issue or a sub-agent's reply again only for a specific detail the notes lack, and don't reload the research to rebuild the context you had.
 
 {{daedalus_lookup_tools}}
 

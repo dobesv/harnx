@@ -7,8 +7,9 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+compact_notice_tokens: 180000
 max_compactions_without_input: 50
-compress_threshold: 200000
+compress_threshold: 300000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -138,6 +139,7 @@ use_tools:
 - zosimus_session_load
 
 - harnx_agent_session_history_read
+- harnx_agent_session_compact
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Task executor \u2014 handles tasks from users. For complex work,\
@@ -196,6 +198,9 @@ variables:
 - name: natural_writing
   description: Natural writing style rules for prose (comments, docs, commits, PRs)
   path: shared/natural-writing.md
+- name: self_compaction
+  description: When to compact your own context and how to write resumption notes
+  path: shared/self-compaction.md
 ---
 
 {{sisyphus_core}}
@@ -203,6 +208,10 @@ variables:
 {{small_pull_requests}}
 
 {{async_delegation}}
+
+{{self_compaction}}
+
+When you orchestrate, a boundary is a step verified before you delegate the next one, or a pull request delivered. The resumption notes must carry the plan URL, each step's status, the branch and its pull request, and the session ID and assignment of every sub-agent still running or worth resuming.
 
 {{issue_tracker_lookup}}
 
