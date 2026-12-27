@@ -10,7 +10,9 @@ export interface HydratedPendingApproval {
 export const PendingContext = createContext<{
   statusText: string | null;
   setStatusText: (t: string | null) => void;
+  /** Visible banner error text selected from origin-scoped error state; see `errorBannerState.ts`. */
   errorText: string | null;
+  /** Non-empty string sets an `action` error (replacing any `request` error); `null` clears all origins. Empty string is ignored. */
   setErrorText: (t: string | null) => void;
   /** Notices from the turn started by the latest prompt. */
   notices?: SessionNotice[];

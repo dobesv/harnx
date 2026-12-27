@@ -861,3 +861,24 @@ describe('history snapshot protocol parsers', () => {
     });
   });
 });
+
+describe('session_history_warning', () => {
+  it('routes to onHistoryWarning when provided and falls back to onRunFailed', () => {
+    const onRunFailed = vi.fn();
+    const onHistoryWarning = vi.fn();
+    handleHarnxCustomEvent(
+      'session_history_warning',
+      { message: 'corrupt log' },
+      { ...callbacks(true), onRunFailed, onHistoryWarning },
+    );
+    expect(onHistoryWarning).toHaveBeenCalledExactlyOnceWith('corrupt log');
+    expect(onRunFailed).not.toHaveBeenCalled();
+
+    handleHarnxCustomEvent(
+      'session_history_warning',
+      { message: 'corrupt log' },
+      { ...callbacks(true), onRunFailed },
+    );
+    expect(onRunFailed).toHaveBeenCalledExactlyOnceWith('corrupt log');
+  });
+});
