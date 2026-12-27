@@ -188,13 +188,83 @@ HTTP `4xx`/`5xx` responses, invalid inputs, budget hits, and transport failures 
 {"error":{"kind":"http_error","message":"upstream returned HTTP 404","status":404}}
 ```
 
-`kind` is `invalid_input`, `http_error`, `limit_exceeded`, `transport_error`, or `patch_error` (a [result patch](#result-patches---tool-result-patch) failed).
+`kind` is `invalid_input`, `http_error`, `limit_exceeded`, `transport_error`, or `patch_error` (a [call patch](#call-patches---tool-call-patch) or [result patch](#result-patches---tool-result-patch) failed).
+
+### Call patches (`--tool-call-patch`)
+
+Pass repeatable `--tool-call-patch <JAQ>` to rewrite a call's arguments before they're validated and encoded. Use it when an API wants something agents get wrong, such as a JSON document inside a query field: the agent sends plain fields and the patch builds the wire format.
+
+The first patch receives this object, and each later one receives the previous one's output. After the last patch, the output must have exactly these two keys and the original `name`:
+
+```json
+{"name":"listDetections","arguments":{"query":{"hostname":"db-1","from":"2026-01-01T00:00:00Z","to":"2026-01-02T00:00:00Z"}}}
+```
+
+`name` is the raw tool name, as `--list-tools` prints it, without the `<server>_` prefix. Every patch runs on every operation, so test `.name` to scope one. `arguments` holds the groups the agent sent (`path`, `query`, `headers`, `body`). A group it left out is missing, and jaq fails when you assign into a missing group, so write `.arguments.query = {q: "x"}` rather than `.arguments.query.q = "x"` unless you know it's there.
+
+A call patch usually needs a `--spec-patch` beside it, because agents read the operation's schema and summary to decide what to send. In this example the spec declares `filter` as a query parameter with JSON `content`, which this server doesn't support. The spec patch replaces it with a string, declares the three plain fields, and tells agents which to use:
+
+```jq
+.paths["/detections"].get |= (
+  .summary = "List detections for one host. Send hostname, from and to (RFC 3339 times) in query. Leave filter out: the server builds it."
+  | .parameters = [.parameters[]? | select(.name != "filter")]
+      + [("hostname", "from", "to", "filter") | {name: ., in: "query", schema: {type: "string"}}]
+)
+```
+
+The call patch turns those fields into `filter` and removes them:
+
+```jq
+if .name != "listDetections" then .
+elif (.arguments.query | [.hostname, .from, .to] | all(type == "string")) then
+  .arguments.query |= (.filter = ({hostname, from, to} | tojson) | del(.hostname, .from, .to))
+else error("hostname, from and to are required") end
+```
+
+In a `tool_servers/` entry:
+
+```yaml
+args:
+  - --spec-patch
+  - |
+    .paths["/detections"].get |= (
+      .summary = "List detections for one host. Send hostname, from and to (RFC 3339 times) in query. Leave filter out: the server builds it."
+      | .parameters = [.parameters[]? | select(.name != "filter")]
+          + [("hostname", "from", "to", "filter") | {name: ., in: "query", schema: {type: "string"}}]
+    )
+  - --tool-call-patch
+  - |
+    if .name != "listDetections" then .
+    elif (.arguments.query | [.hostname, .from, .to] | all(type == "string")) then
+      .arguments.query |= (.filter = ({hostname, from, to} | tojson) | del(.hostname, .from, .to))
+    else error("hostname, from and to are required") end
+```
+
+**The schema checks only the patched arguments.** The agent's own arguments are checked for size, depth and number of values, then patched. The result goes through the same three checks again and is validated against the operation's schema. That has three consequences:
+
+- Fields a patch consumes are never validated, so check them in the patch, as the example does with `all(type == "string")`.
+- One schema is both advertised and used for validation, so declare the plain fields and the wire field in it, and don't mark either as required. Agents still see `filter`. The example overwrites whatever they put there.
+- Path, header, credential and size rules apply to patched arguments with their usual errors, so a patch can't set a protected header or send the call to another host.
+
+If a patch fails or returns the wrong shape, the call returns a `patch_error` and the server sends nothing, not even an OAuth token request:
+
+```json
+{"error":{"kind":"patch_error","message":"no API request was sent: --tool-call-patch patch 1 of 1 failed during evaluation"}}
+```
+
+The text passed to `error(...)` isn't included, because it could quote arguments, so put what the agent needs to know in the summary. The server also logs a warning with its configured name and the same message. Patched arguments that fail a later check return that check's usual error and aren't logged.
+
+Tool-call displays and the NATS journal keep the arguments as the agent sent them. Patches run once per call; a retry after an expired OAuth token sends the same patched request.
+
+An API response that quotes the request can show the agent patched values, so [don't put secrets in a patch](#limits-for-call-and-result-patches).
+
+See [Limits for call and result patches](#limits-for-call-and-result-patches) for the rest.
 
 ### Result patches (`--tool-result-patch`)
 
 Pass repeatable `--tool-result-patch <JAQ>` to rewrite `2xx`/`3xx` responses before anything else sees them. Patches run after secret redaction, and before the inline size check, previews, attachments, the NATS journal and display templates. Use them to drop fields an agent shouldn't get, or to shrink a response so it fits inline. They affect new responses only: the journal still holds the call's arguments, and results recorded before you added a patch keep their fields.
 
-Each patch receives this object and must return the same shape:
+The first patch receives this object, and each later one receives the previous one's output:
 
 ```json
 {"name":"listEvents","status":200,"headers":{"content-type":"application/json"},"body_encoding":"json","body":[]}
@@ -248,7 +318,13 @@ The API request has already completed at that point, so repeating a failed `POST
 
 **HTTP error bodies are withheld.** Patches don't run on `4xx`/`5xx` responses. While any result patch is configured, those errors carry only the status and `upstream detail omitted because --tool-result-patch is configured`, for every operation, including ones your patches ignore. An error with an empty body has no such note, and neither do read, size or content-encoding failures, whose fixed messages never quote the body.
 
-Patches are trusted operator code. They run in order, each on the previous one's output, with at most `32` patches, `4096` UTF-8 bytes per expression, and `8 MiB` / depth `128` per stage. There is no time limit: the call timeout and cancellation can't interrupt a running patch, so one that never finishes ties up a server thread until you restart the server. `now`, `env` and `input` are unavailable. An expression that doesn't compile stops startup, including `--list-tools`. The download limits [below](#inline-limits-and---host-payload-limit) apply before patches, so a patch can't rescue a response that's too large to download.
+### Limits for call and result patches
+
+Patches are trusted operator code. They run in order, each on the previous one's output, with at most `32` patches of each kind, `4096` UTF-8 bytes per expression, and `8 MiB` / depth `128` per stage. There is no time limit: the call timeout and cancellation can't interrupt a running patch, so one that never finishes ties up a server thread until you restart the server. The builtins that `--spec-patch` [disables](#ordered-jaq-source-patches---spec-patch), global variables such as `$ENV`, and `import`/`include` are unavailable here too. An expression that doesn't compile stops startup, including `--list-tools`.
+
+The argument and download limits [below](#inline-limits-and---host-payload-limit) apply before patches, so a patch can't rescue arguments or a response that are already too large.
+
+**Don't put secrets in patches.** Patch text is part of the server's command line, so it shows up in process listings, and `harnx-worker --diagnose --session-scope __local__` prints the whole command of a server that didn't register. An API can also echo a value that a call patch added, and the server redacts only credentials it was configured with, not text from a patch. Use the [authentication options](#transport-oauth-and-destination-policy) instead, and prefer `HARNX_OPENAPI_BEARER_TOKEN` or `--oauth-client-secret-file`, which keep the secret off the command line.
 
 ### Using raw tools in script wrappers
 
@@ -302,7 +378,7 @@ Defaults are sized for a stock `1 MiB` NATS broker (allowing `16 KiB` for invoca
 
 | Limit | Default | Notes |
 |---|---|---|
-| Serialized tool arguments | `384 KiB` | Checked before HTTP dispatch; depth `64`, max `32,768` JSON values |
+| Serialized tool arguments | `384 KiB` | Checked before HTTP dispatch, and again after any call patches; depth `64`, max `32,768` JSON values |
 | Encoded HTTP request body | `256 KiB` | Applies after JSON/form/multipart/base64 encoding |
 | HTTP headers | `16 KiB`, `96` headers | Applies to request and response headers |
 | Request target | `16 KiB` | URL path and query bytes |

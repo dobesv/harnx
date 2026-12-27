@@ -1,9 +1,11 @@
-//! Operator jaq patches on decoded responses (`--tool-result-patch`).
+//! Operator jaq patches on decoded responses (`--tool-result-patch`), and the
+//! compiling and error wording they share with `--tool-call-patch`
+//! (`call_patches.rs`).
 //!
-//! Patches see the operation's raw tool name and the redacted envelope, before
-//! size limits, previews and retention. Only the body can be rewritten and only
-//! headers can be dropped, so the header allowlist and the sanitized `location`
-//! stay in force without a second check.
+//! Result patches see the operation's raw tool name and the redacted envelope,
+//! before size limits, previews and retention. Only the body can be rewritten
+//! and only headers can be dropped, so the header allowlist and the sanitized
+//! `location` stay in force without a second check.
 
 use harnx_http_auth::redact::SecretRedactor;
 use harnx_jaq_patch::{DocumentFailure, PatchError, PatchLimits, PatchPipeline, StageFailure};
@@ -20,11 +22,18 @@ const RESULT_FLAG: &str = "--tool-result-patch";
 /// The compiled result patches of one server.
 pub(super) struct ResultPatches(PatchPipeline);
 
+/// Compile one flag's expressions with the limits every per-call patch shares.
+pub(super) fn compile_pipeline(
+    flag: &'static str,
+    expressions: &[String],
+) -> Result<PatchPipeline, DispatchConfigError> {
+    PatchPipeline::compile(flag, expressions, PatchLimits::default())
+        .map_err(|error| DispatchConfigError::tool_patch(error.to_string()))
+}
+
 impl ResultPatches {
     pub(super) fn compile(expressions: &[String]) -> Result<Self, DispatchConfigError> {
-        PatchPipeline::compile(RESULT_FLAG, expressions, PatchLimits::default())
-            .map(Self)
-            .map_err(|error| DispatchConfigError::tool_patch(error.to_string()))
+        compile_pipeline(RESULT_FLAG, expressions).map(Self)
     }
 
     /// These patches bound to one call's raw tool name.
@@ -82,8 +91,8 @@ enum ResultPatchFailure {
 
 /// A stage failure without the measured size or depth, which the shared
 /// crate's own message includes. Here those numbers describe a response the
-/// caller isn't allowed to see.
-fn describe_stage(error: &PatchError) -> String {
+/// caller isn't allowed to see, or arguments that don't belong in a log.
+pub(super) fn describe_stage(error: &PatchError) -> String {
     let PatchError {
         flag,
         index,

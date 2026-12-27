@@ -43,6 +43,9 @@ pub struct DispatchConfig {
     /// is clamped to [`DispatchLimits::reply_limit`], which is also the
     /// effective default.
     pub output_policies: OutputPolicies,
+    /// Ordered, trusted jaq expressions applied to every call's arguments
+    /// before they're validated and encoded.
+    pub call_patches: Vec<String>,
     /// Ordered, trusted jaq expressions applied to every decoded 2xx/3xx
     /// response before it is sized, previewed or retained. While any is
     /// configured, HTTP error bodies are withheld for every operation.

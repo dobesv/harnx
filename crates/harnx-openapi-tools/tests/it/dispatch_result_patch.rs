@@ -533,12 +533,45 @@ impl log::Log for CaptureLogger {
     fn flush(&self) {}
 }
 
+/// Record this crate's log messages for the rest of the process.
+pub(crate) fn capture_logs() {
+    harnx_core::require_nextest();
+    log::set_logger(&CaptureLogger).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+}
+
+pub(crate) fn take_logged() -> Vec<String> {
+    std::mem::take(&mut *LOGGED.lock().unwrap())
+}
+
+/// A JSON response may nest as deep as `serde_json` parses, which is over the
+/// patch limit once the envelope is added.
+#[tokio::test]
+async fn a_response_too_deep_to_patch_is_withheld() {
+    let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+    let api = Api::new(&["."]).await;
+    let response = PlannedResponse::json("200 OK", vec![], nested(126));
+    let result = api.call("listEvents", response).await.unwrap();
+    assert_eq!(result["body"].to_string(), nested(126));
+
+    let response = PlannedResponse::json("200 OK", vec![], nested(127));
+    assert_eq!(
+        api.call("listEvents", response).await.unwrap_err(),
+        json!({"error": {
+            "kind": "patch_error",
+            "message": "upstream call completed with HTTP 200, but its result was withheld: \
+                        --tool-result-patch patch 1 of 1 input exceeds the per-stage document \
+                        depth limit (128)",
+            "status": 200
+        }})
+    );
+}
+
 /// HTTP errors quote the upstream body, so only patch failures may be logged.
 /// Those give the configured limit, but not the size or depth that broke it.
 #[tokio::test]
 async fn only_patch_failures_are_logged_and_without_measured_sizes() {
-    log::set_logger(&CaptureLogger).unwrap();
-    log::set_max_level(log::LevelFilter::Trace);
+    capture_logs();
 
     let plain = Api::new(&[]).await;
     for status in ["404 Not Found", "503 Service Unavailable"] {

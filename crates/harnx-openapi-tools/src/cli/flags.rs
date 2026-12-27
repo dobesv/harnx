@@ -1,3 +1,7 @@
+use anyhow::Result;
+
+use crate::dispatch::{DispatchConfig, DispatchLimits};
+
 /// Flags the shared runner consumes after this front parser has accepted
 /// them. Each takes one value, spelled `--flag VALUE` or `--flag=VALUE`.
 const SHARED_VALUE_FLAGS: &[&str] = &[
@@ -18,6 +22,7 @@ const OWN_VALUE_FLAGS: &[&str] = &[
     "--spec-tls-key",
     "--base-url",
     "--spec-patch",
+    "--tool-call-patch",
     "--tool-result-patch",
     "--include-operation",
     "--allow-header",
@@ -56,6 +61,26 @@ fn takes_value(flag: &str) -> bool {
     ]
     .iter()
     .any(|flags| flags.contains(&flag))
+}
+
+/// Apply `--allow-destination` permissions and the optional payload cap to a
+/// freshly constructed config. Errors keep this server's diagnostic prefix.
+// qual:allow(iosp) — apply the operator's two optional controls in sequence,
+// like DispatchLimits::with_host_payload_limit: parsing and applying each
+// control in one place names the offending flag in its own diagnostic.
+pub(super) fn apply_operator_controls(
+    config: &mut DispatchConfig,
+    destinations: &[String],
+    host_payload_limit: Option<usize>,
+) -> Result<()> {
+    for (host, port) in parsed_destinations(destinations) {
+        config.allow_destination(&host, port);
+    }
+    if let Some(bytes) = host_payload_limit {
+        config.limits = DispatchLimits::with_host_payload_limit(bytes)
+            .map_err(|error| anyhow::anyhow!("harnx-openapi-tools: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Parse each `--allow-destination HOST[:PORT]` value once.

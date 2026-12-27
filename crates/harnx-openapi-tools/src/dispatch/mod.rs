@@ -3,6 +3,7 @@
 //! resolves a host, creates an HTTP client, or reads a secret file.
 
 mod body;
+mod call_patches;
 mod config;
 mod error;
 mod headers;
@@ -20,10 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harnx_toolset::{ToolInvocation, ToolInvokeError, ToolSpec, Toolset};
 use harnx_toolset_server::result_limits::ResultLimits;
-use reqwest::{
-    header::{HeaderName, HeaderValue, CONTENT_TYPE},
-    Method, Request,
-};
+use reqwest::{header::HeaderName, Method, Request};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
@@ -36,6 +34,7 @@ pub use error::DispatchConfigError;
 pub use limits::DispatchLimits;
 
 use self::{
+    call_patches::CallPatches,
     error::{DispatchError, DispatchResult},
     headers::{canonicalize_headers, check_header_budget, shape_schema, HeaderPolicy},
     identity::{trusted_identity, InvocationIdentity},
@@ -55,6 +54,7 @@ pub struct Dispatcher {
     protected_queries: Vec<String>,
     http: HttpDispatch,
     limits: DispatchLimits,
+    call_patches: CallPatches,
     result_patches: ResultPatches,
     results: ResultLimits,
     invocation_timeout: Duration,
@@ -71,6 +71,7 @@ impl Dispatcher {
     /// Compile configured tool inputs and validate the operator configuration.
     /// No DNS, API/IdP requests, secret file access, or TLS file access.
     pub fn new(mut catalog: Catalog, config: DispatchConfig) -> Result<Self, DispatchConfigError> {
+        let call_patches = CallPatches::compile(&config.call_patches)?;
         let result_patches = ResultPatches::compile(&config.result_patches)?;
         let headers = HeaderPolicy::from_config(
             &config,
@@ -102,6 +103,7 @@ impl Dispatcher {
             headers,
             protected_queries: catalog.credential_query_names,
             limits: config.limits,
+            call_patches,
             result_patches,
             results,
             http: HttpDispatch::lazy(endpoints, config),
@@ -120,8 +122,11 @@ impl Dispatcher {
         self.invocation_timeout = timeout;
     }
 
-    /// Validate model input and construct the actual resource request without
-    /// I/O. The only missing header is the lazy OAuth token, when configured.
+    /// Patch and validate model input, and construct the actual resource
+    /// request without network or file I/O. A failed call patch logs a warning
+    /// naming this server, as it does for a real call.
+    ///
+    /// The only missing header is the lazy OAuth token, when configured.
     /// Contains any configured static headers; treat it as sensitive.
     /// Never carries invocation identity: identity rides only the
     /// context-aware hosting path.
@@ -146,7 +151,11 @@ impl Dispatcher {
                 DispatchError::transport("operator must configure an API base URL")
             })?;
         self.limits.check_args(args)?;
-        let args = operation.validated_args(args)?;
+        let args = self
+            .call_patches
+            .arguments(name, args, self.limits)
+            .inspect_err(|error| error.warn_if_patch_failed(&self.name))?;
+        let args = operation.validated_args(&args)?;
         let op = &operation.operation;
         let method = Method::from_bytes(op.wire_method().as_bytes())
             .map_err(|_| DispatchError::invalid("unsupported HTTP method"))?;
@@ -178,7 +187,7 @@ impl Dispatcher {
             op.body.as_ref().zip(args.get("body")).is_some(),
             self.headers.identity.configured(),
         )?;
-        set_body(&mut request, op, &args)?;
+        body::set_body(&mut request, op, &args)?;
         check_header_budget(request.headers())?;
         Ok(request)
     }
@@ -255,17 +264,6 @@ fn check_trace_policy(
     }
     if method == Method::TRACE && has_body {
         return Err(DispatchError::invalid("TRACE cannot send a request body"));
-    }
-    Ok(())
-}
-
-fn set_body(request: &mut Request, op: &NormalizedOperation, args: &Value) -> DispatchResult<()> {
-    if let (Some(spec), Some(input)) = (&op.body, args.get("body")) {
-        let body = body::encode_body(spec, input)?;
-        let content_type = HeaderValue::from_str(&body.content_type)
-            .map_err(|_| DispatchError::invalid("invalid body content type"))?;
-        request.headers_mut().insert(CONTENT_TYPE, content_type);
-        *request.body_mut() = Some(body.bytes.into());
     }
     Ok(())
 }

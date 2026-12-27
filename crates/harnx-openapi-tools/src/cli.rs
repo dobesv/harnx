@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 
-use crate::dispatch::{DispatchConfig, DispatchLimits, Dispatcher};
+use crate::dispatch::{DispatchConfig, Dispatcher};
 use crate::load::{load_document, LoadLimits, SpecFetchPolicy, SpecSource};
 use crate::spec_patch::SpecPatchLimits;
 use crate::{build_catalog_with_controls, DEFAULT_SERVER_NAME};
@@ -31,7 +31,7 @@ mod flags;
 mod help;
 
 use diagnostics::{emit_catalog_diagnostics, CatalogDiagnostics};
-use flags::{parsed_destinations, split_value_flag};
+use flags::{apply_operator_controls, parsed_destinations, split_value_flag};
 pub use harnx_toolset_server::output_policy::OutputPolicyFlags;
 
 /// Environment variable consulted when `--bearer-token` is not passed.
@@ -50,6 +50,7 @@ pub struct ServerCli {
     pub spec_tls_key: Option<PathBuf>,
     pub base_url: Option<String>,
     pub spec_patches: Vec<String>,
+    pub call_patches: Vec<String>,
     pub result_patches: Vec<String>,
     pub include_operations: Vec<String>,
     pub allow_headers: Vec<String>,
@@ -147,6 +148,7 @@ impl ServerCli {
             | "--spec-url"
             | "--base-url"
             | "--spec-patch"
+            | "--tool-call-patch"
             | "--tool-result-patch"
             | "--include-operation"
             | "--allow-header"
@@ -187,6 +189,7 @@ impl ServerCli {
             "--spec-url" => self.spec_url = Some(value),
             "--base-url" => self.base_url = Some(value),
             "--spec-patch" => self.spec_patches.push(value),
+            "--tool-call-patch" => self.call_patches.push(value),
             "--tool-result-patch" => self.result_patches.push(value),
             "--include-operation" => self.include_operations.push(value),
             "--allow-header" => self.allow_headers.push(value),
@@ -273,6 +276,7 @@ impl ServerCli {
             insecure,
             allow_destinations,
             host_payload_limit,
+            call_patches,
             result_patches,
             ..
         } = self;
@@ -292,6 +296,7 @@ impl ServerCli {
             tls_ca,
             insecure,
             output_policies,
+            call_patches,
             result_patches,
             ..Default::default()
         };
@@ -348,26 +353,6 @@ impl ServerCli {
         emit_catalog_diagnostics(&diagnostics, patched);
         Ok(dispatcher)
     }
-}
-
-/// Apply `--allow-destination` permissions and the optional payload cap to a
-/// freshly constructed config. Errors keep this server's diagnostic prefix.
-// qual:allow(iosp) — apply the operator's two optional controls in sequence,
-// like DispatchLimits::with_host_payload_limit: parsing and applying each
-// control in one place names the offending flag in its own diagnostic.
-fn apply_operator_controls(
-    config: &mut DispatchConfig,
-    destinations: &[String],
-    host_payload_limit: Option<usize>,
-) -> Result<()> {
-    for (host, port) in parsed_destinations(destinations) {
-        config.allow_destination(&host, port);
-    }
-    if let Some(bytes) = host_payload_limit {
-        config.limits = DispatchLimits::with_host_payload_limit(bytes)
-            .map_err(|error| anyhow::anyhow!("harnx-openapi-tools: {error}"))?;
-    }
-    Ok(())
 }
 
 /// Resolve the `--bearer-token` environment fallback. The environment is
@@ -560,6 +545,23 @@ mod tests {
         .unwrap();
         let config = cli.into_dispatch_config().unwrap();
         assert_eq!(config.result_patches, [".body = 1", ".body = 2"]);
+    }
+
+    #[test]
+    fn call_patches_reach_the_dispatch_config_in_order() {
+        let cli = parse(&[
+            "--spec=a.json",
+            "--tool-call-patch",
+            ".arguments.a = 1",
+            "--tool-call-patch=.arguments.b = 2",
+        ])
+        .unwrap();
+        let config = cli.into_dispatch_config().unwrap();
+        assert_eq!(
+            config.call_patches,
+            [".arguments.a = 1", ".arguments.b = 2"]
+        );
+        assert!(config.result_patches.is_empty());
     }
 
     #[test]
