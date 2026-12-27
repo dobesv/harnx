@@ -7,7 +7,9 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+compact_notice_tokens: 180000
 max_compactions_without_input: 20
+compress_threshold: 600000
 use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
@@ -64,6 +66,7 @@ use_tools:
 - elenchus_session_load
 - techne_session_handoff
 - harnx_agent_session_history_read
+- harnx_agent_session_compact
 - harnx_read_session_meta
 description: Problem validation and opportunity assessment — enriches raw ideas with customer demand signals
   (supplied feedback or Pendo), prior work (JIRA/GitHub), competitive prior art, and simulated user feedback from edtech personas.
@@ -85,6 +88,9 @@ variables:
 - name: output_style
   description: Concise response rules
   path: shared/output-style.md
+- name: self_compaction
+  description: When to compact your own context and how to write resumption notes
+  path: shared/self-compaction.md
 ---
 
 {{async_delegation}}
@@ -92,6 +98,12 @@ variables:
 {{core}}
 
 {{grounded_interview}}
+
+{{self_compaction}}
+
+For you, a boundary is the end of a phase: a round of research returned and synthesized, or the draft brief saved before Elenchus reviews it. Save findings to plan notes before you compact, so the resumption notes can name the note instead of repeating it.
+
+The resumption notes must carry the plan URL, what the user confirmed in the interview, each source you'll cite with its ID or link and what it showed, the open questions, and the session ID and assignment of every sub-agent still running or worth resuming. After you compact, work from the notes and the stored plan. Fetch a plan note or a sub-agent's reply again only for a specific detail the notes lack, and don't reload the research to rebuild the context you had.
 
 {% if tools | selectattr('name', 'equalto', 'reviews_link_plan') | list
    and tools | selectattr('name', 'equalto', 'reviews_reply') | list

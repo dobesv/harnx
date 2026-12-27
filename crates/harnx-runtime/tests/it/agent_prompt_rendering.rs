@@ -525,17 +525,22 @@ struct SelfCompactionSetup {
 }
 
 impl SelfCompactionSetup {
-    /// Atlas, Hephaestus, Iris and Pytheas need every piece, each with its own
-    /// hard threshold. Other agents must not have the notice, the compact tool or
-    /// the rubric; their hard threshold and history tool are their own
-    /// business, so those are copied through.
+    /// The opted-in agents need every piece, each with its own hard threshold.
+    /// Other agents must not have the notice, the compact tool or the rubric;
+    /// their hard threshold and history tool are their own business, so those
+    /// are copied through.
     fn expected_for(&self, stem: &str) -> Self {
         let hard_threshold = match stem {
-            "hephaestus" => Some(600_000),
+            // Coeus, Daedalus and Techne synthesize research they have to
+            // hold in view at once, so an automatic compaction in the middle
+            // of that sends them back to fetch the same research again. Their
+            // backstop sits far above the notice so that they compact at a
+            // point they chose.
+            "coeus" | "daedalus" | "hephaestus" | "techne" => Some(600_000),
             // Iris tends to work on past the first notice, so its backstop
-            // sits closer to the notice threshold. Atlas gets the same
-            // backstop because its sessions are the longest.
-            "atlas" | "iris" => Some(300_000),
+            // sits closer to the notice threshold. Atlas and Sisyphus get the
+            // same backstop because orchestrator sessions are the longest.
+            "atlas" | "iris" | "sisyphus" => Some(300_000),
             "pytheas" => Some(800_000),
             _ => None,
         };
@@ -557,9 +562,10 @@ impl SelfCompactionSetup {
     }
 }
 
-/// Atlas, Hephaestus, Iris and Pytheas opt in to agent-driven compaction: the soft
-/// notice threshold, their hard threshold, both tools, and the shared rubric
-/// rendered exactly once. No other Pantheon agent has any of it.
+/// Atlas, Coeus, Daedalus, Hephaestus, Iris, Pytheas, Sisyphus and Techne opt in
+/// to agent-driven compaction: the soft notice threshold, their hard threshold,
+/// both tools, and the shared rubric rendered exactly once. No other Pantheon
+/// agent has any of it.
 #[test]
 fn self_compaction_rollout_covers_only_opted_in_agents() {
     harnx_core::require_nextest();
