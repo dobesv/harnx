@@ -130,7 +130,7 @@ impl FilePlans {
         roots: &PlanRoots,
     ) -> Result<usize, PlanSourceError> {
         let access = Access {
-            root: roots.holding(Path::new(resolved)).map(Path::to_owned),
+            root: roots.holding(Path::new(resolved)).cloned(),
             denied: Denied::Unreadable,
         };
         let file = PlanFile {

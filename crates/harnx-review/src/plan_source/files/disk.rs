@@ -4,7 +4,10 @@
 
 mod open;
 
-use super::super::{ItemContent, PlanItemKind, PlanSourceError};
+use super::{
+    super::{ItemContent, PlanItemKind, PlanSourceError},
+    roots::Root,
+};
 use anyhow::anyhow;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -32,7 +35,7 @@ pub(super) struct PlanFile {
 pub(super) struct Access {
     /// The directory that nothing may lead out of, which holds the file's path. `None` opens the
     /// path wherever it leads.
-    pub root: Option<PathBuf>,
+    pub root: Option<Root>,
     pub denied: Denied,
 }
 
@@ -57,7 +60,7 @@ impl PlanFile {
             );
             return Err(PlanSourceError::NotFound(self.url));
         }
-        let opened = open::open_regular(&self.path, access.root.as_deref());
+        let opened = open::open_regular(&self.path, access.root.as_ref());
         let Some(file) = opened.map_err(read_failed)? else {
             return Err(PlanSourceError::NotFound(self.url));
         };
@@ -235,7 +238,7 @@ mod tests {
                 path: root.join(name),
             };
             let access = Access {
-                root: Some(root.clone()),
+                root: Some(Root::open(root.clone()).unwrap()),
                 denied: Denied::Missing,
             };
             file.read(64, access)

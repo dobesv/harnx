@@ -2,6 +2,7 @@
 
 //! Opening a plan file whose path may change at any time.
 
+use super::Root;
 use std::{
     fs::File,
     io::{self, ErrorKind},
@@ -9,10 +10,11 @@ use std::{
 };
 
 /// Opens the regular file at `path`, or returns `None` when there isn't one. The caller checked the
-/// path, but it may have changed since. With a `root`, no link met on the way can lead out of that
-/// directory, even one put there while this runs. Without one, a directory that became a link is
+/// path, but it may have changed since. With a `root`, the file is the one in the directory that was
+/// opened as the root, whatever is at the root's path by now, and no link met on the way can lead
+/// out of it, even one put there while this runs. Without one, a directory that became a link is
 /// followed. If the final component is a link, that isn't followed.
-pub(super) fn open_regular(path: &Path, root: Option<&Path>) -> io::Result<Option<File>> {
+pub(super) fn open_regular(path: &Path, root: Option<&Root>) -> io::Result<Option<File>> {
     let opened = match root {
         Some(root) => open_beneath(root, path),
         None => open_by_name(path),
@@ -23,12 +25,11 @@ pub(super) fn open_regular(path: &Path, root: Option<&Path>) -> io::Result<Optio
     )
 }
 
-/// Opens `path` relative to a handle of `root`, which it is inside of by its text.
-fn open_beneath(root: &Path, path: &Path) -> io::Result<File> {
-    let inside = path.strip_prefix(root).map_err(io::Error::other)?;
-    let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-    regular(dir.symlink_metadata(inside)?.is_file())?;
-    open_inside(&dir, inside)
+/// Opens `path` relative to the handle of `root`, which it is inside of by its text.
+fn open_beneath(root: &Root, path: &Path) -> io::Result<File> {
+    let inside = path.strip_prefix(&root.path).map_err(io::Error::other)?;
+    regular(root.dir.symlink_metadata(inside)?.is_file())?;
+    open_inside(&root.dir, inside)
 }
 
 /// Opens `inside` in `dir`. The open flags alone don't keep a final link from being followed: where
@@ -95,6 +96,27 @@ fn gone(error: &io::Error) -> bool {
 mod tests {
     #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    /// A directory that holds `dirs`, each with an `a.md` whose text is the directory's name, and
+    /// the one named `root` opened as a root.
+    #[cfg(unix)]
+    fn rooted(dirs: [&str; 2]) -> (tempfile::TempDir, PathBuf, Root) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        for name in dirs {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("a.md"), name).unwrap();
+        }
+        let root = Root::open(base.join("root")).unwrap();
+        (dir, base, root)
+    }
+
+    #[cfg(unix)]
+    fn text(file: Option<File>) -> String {
+        std::io::read_to_string(file.unwrap()).unwrap()
+    }
 
     /// As when a link takes the file's place after its metadata was checked.
     #[cfg(unix)]
@@ -108,11 +130,10 @@ mod tests {
         open_unfollowed(&target).unwrap();
 
         // The same beneath a root, where the link leads to a file that the root holds.
-        let root = cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority());
-        let root = root.unwrap();
-        let opened = open_inside(&root, Path::new("link"));
+        let root = Root::open(dir.path().to_owned()).unwrap();
+        let opened = open_inside(&root.dir, Path::new("link"));
         assert!(gone(&opened.unwrap_err()));
-        open_inside(&root, Path::new("target")).unwrap();
+        open_inside(&root.dir, Path::new("target")).unwrap();
     }
 
     /// As when a directory is swapped for a link after the path was checked.
@@ -120,22 +141,33 @@ mod tests {
     #[test]
     fn a_file_is_opened_only_beneath_its_root() {
         use std::os::unix::fs::symlink;
-        let base = tempfile::tempdir().unwrap();
-        let base = base.path().canonicalize().unwrap();
-        let root = base.join("root");
-        for dir in ["root/inside", "outside"] {
-            std::fs::create_dir_all(base.join(dir)).unwrap();
-            std::fs::write(base.join(dir).join("a.md"), dir).unwrap();
-        }
-        symlink("../outside", root.join("relative")).unwrap();
-        symlink(base.join("outside"), root.join("absolute")).unwrap();
+        let (_dir, base, root) = rooted(["root/inside", "outside"]);
+        let root_path = root.path.clone();
+        symlink("../outside", root_path.join("relative")).unwrap();
+        symlink(base.join("outside"), root_path.join("absolute")).unwrap();
         for dir in ["relative", "absolute"] {
-            let path = root.join(dir).join("a.md");
+            let path = root_path.join(dir).join("a.md");
             assert!(open_regular(&path, None).unwrap().is_some(), "{dir}");
             assert!(open_regular(&path, Some(&root)).unwrap().is_none(), "{dir}");
         }
-        let inside = root.join("inside/a.md");
+        let inside = root_path.join("inside/a.md");
         assert!(open_regular(&inside, Some(&root)).unwrap().is_some());
-        assert!(open_regular(&root, Some(&root)).unwrap().is_none());
+        assert!(open_regular(&root_path, Some(&root)).unwrap().is_none());
+    }
+
+    /// As when the root, or a directory above it, is renamed and a link put at its path between
+    /// the check of a file's path and its open.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_opened_in_the_root_that_was_opened_not_what_took_its_place() {
+        let (_dir, base, root) = rooted(["root", "outside"]);
+        std::fs::rename(base.join("root"), base.join("moved")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("root")).unwrap();
+
+        let path = base.join("root/a.md");
+        assert_eq!(text(open_regular(&path, None).unwrap()), "outside");
+        assert_eq!(text(open_regular(&path, Some(&root)).unwrap()), "root");
+        std::fs::remove_file(base.join("moved/a.md")).unwrap();
+        assert!(open_regular(&path, Some(&root)).unwrap().is_none());
     }
 }

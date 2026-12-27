@@ -7,6 +7,7 @@ use anyhow::Context as _;
 use std::{
     fmt, io,
     path::{absolute, is_separator, Component, Path, PathBuf},
+    sync::Arc,
 };
 
 const OUTSIDE: &str =
@@ -16,10 +17,30 @@ const OUTSIDE: &str =
 /// more than the agent may.
 #[derive(Clone, Debug)]
 pub struct PlanRoots {
-    /// With links resolved.
-    canonical: Vec<PathBuf>,
+    canonical: Vec<Root>,
     /// As they were given, for a path that can't be resolved because its file is missing.
     given: Vec<PathBuf>,
+}
+
+/// One directory plan files may come from.
+#[derive(Clone, Debug)]
+pub(super) struct Root {
+    /// With links resolved.
+    pub path: PathBuf,
+    /// The directory that was at `path` when the server started. Files are opened through this, so
+    /// that whoever can rename the directory or one above it can't put another in its place.
+    pub dir: Arc<cap_std::fs::Dir>,
+}
+
+impl Root {
+    /// Opens the directory at `path`, which has no links.
+    pub(super) fn open(path: PathBuf) -> io::Result<Self> {
+        let dir = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority())?;
+        Ok(Self {
+            path,
+            dir: Arc::new(dir),
+        })
+    }
 }
 
 impl PlanRoots {
@@ -41,11 +62,11 @@ impl PlanRoots {
     }
 
     fn add(&mut self, dir: &Path) -> io::Result<()> {
-        let canonical = dir.canonicalize()?;
-        if !canonical.is_dir() {
+        let path = dir.canonicalize()?;
+        if !path.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        self.canonical.push(canonical);
+        self.canonical.push(Root::open(path)?);
         self.given.push(normalized(dir)?);
         Ok(())
     }
@@ -84,16 +105,17 @@ impl PlanRoots {
 
     /// The root that [`Self::holds`] `canonical`. Of several it is the outermost, since whoever can
     /// write in that one can replace the others.
-    pub(super) fn holding(&self, canonical: &Path) -> Option<&Path> {
-        let roots = self.canonical.iter().map(PathBuf::as_path);
+    pub(super) fn holding(&self, canonical: &Path) -> Option<&Root> {
+        let roots = self.canonical.iter();
         roots
-            .filter(|root| !has_dots(canonical) && canonical.starts_with(root))
-            .min_by_key(|root| root.as_os_str().len())
+            .filter(|root| !has_dots(canonical) && canonical.starts_with(&root.path))
+            .min_by_key(|root| root.path.as_os_str().len())
     }
 
     /// Whether `path` is inside a root by its text alone.
     fn names(&self, path: &Path) -> bool {
-        let mut roots = self.canonical.iter().chain(&self.given);
+        let canonical = self.canonical.iter().map(|root| &root.path);
+        let mut roots = canonical.chain(&self.given);
         roots.any(|root| path.starts_with(root))
     }
 
@@ -119,7 +141,7 @@ impl fmt::Display for PlanRoots {
         let roots: Vec<_> = self
             .canonical
             .iter()
-            .map(|root| root.to_string_lossy())
+            .map(|root| root.path.to_string_lossy())
             .collect();
         f.write_str(&roots.join(", "))
     }
@@ -252,8 +274,8 @@ mod tests {
         let work = base.join("work");
         for (cwd, dir) in [(&work, &base), (&base, &work)] {
             let roots = PlanRoots::open(cwd, std::slice::from_ref(dir)).unwrap();
-            let holding = roots.holding(&work.join("there.md"));
-            assert_eq!(holding, Some(base.as_path()));
+            let holding = roots.holding(&work.join("there.md")).unwrap();
+            assert_eq!(holding.path, base);
         }
     }
 

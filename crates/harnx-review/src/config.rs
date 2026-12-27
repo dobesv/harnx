@@ -131,8 +131,8 @@ pub struct Cli {
     /// --store files. The process exits when stdin closes.
     #[arg(long)]
     pub mcp_stdio: bool,
-    /// Another directory, besides the working directory, that reviews_link_plan may read plan files
-    /// from. Repeat it for more. Needs --mcp-stdio.
+    /// Another directory, besides the working directory, that plan files may be read from. Repeat
+    /// it for more. Needs --store files.
     #[arg(long, value_name = "DIR")]
     pub plan_dir: Vec<PathBuf>,
     /// OAuth mode listen address, default 127.0.0.1:8086. Needs --auth-config: local mode always
