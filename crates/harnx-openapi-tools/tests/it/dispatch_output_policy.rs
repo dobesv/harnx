@@ -128,6 +128,22 @@ async fn read(js: &async_nats::jetstream::Context, args: Value) -> String {
         .to_owned()
 }
 
+/// The complete stored attachment, page by page.
+async fn read_whole(js: &async_nats::jetstream::Context, url: &str) -> String {
+    let mut whole = String::new();
+    loop {
+        let page = read(
+            js,
+            json!({"url": url, "byte_offset": whole.len(), "byte_limit": 32 * 1024}),
+        )
+        .await;
+        if page.is_empty() {
+            return whole;
+        }
+        whole.push_str(&page);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_json_is_outlined_retained_and_selectable_after_one_request() {
     harnx_core::require_nextest();
@@ -162,18 +178,7 @@ async fn oversized_json_is_outlined_retained_and_selectable_after_one_request() 
 
     // The stored original is the pretty serialization of the sanitized
     // envelope: exactly what re-pretty-printing its own value gives back.
-    let mut whole = String::new();
-    loop {
-        let page = read(
-            &js,
-            json!({"url": url, "byte_offset": whole.len(), "byte_limit": 32 * 1024}),
-        )
-        .await;
-        if page.is_empty() {
-            break;
-        }
-        whole.push_str(&page);
-    }
+    let whole = read_whole(&js, &url).await;
     let stored: Value = serde_json::from_str(&whole).unwrap();
     assert_eq!(whole, serde_json::to_string_pretty(&stored).unwrap());
     assert!(!whole.contains(TOKEN));
@@ -301,4 +306,96 @@ async fn results_fitting_every_projection_pass_through_unchanged() {
         result.get("content").is_none(),
         "the native envelope, not a preview"
     );
+}
+
+/// Private response data that isn't a credential, so redaction can't hide it.
+const SENTINEL: &str = "private-cookie-5d21";
+
+/// About 200 KB of items, each holding [`SENTINEL`] in a field to drop.
+fn private_items() -> PlannedResponse {
+    let items: Vec<Value> = (0..1_600)
+        .map(|id| json!({"id": id, "note": "n".repeat(60), "cookie": SENTINEL}))
+        .collect();
+    let raw = serde_json::to_vec(&json!({ "items": items })).unwrap();
+    assert!((150_000..256 * 1024).contains(&raw.len()), "{}", raw.len());
+    PlannedResponse::json("200 OK", vec![], raw)
+}
+
+/// Messages ever written to the attachment store on this broker.
+async fn attachment_writes(js: &async_nats::jetstream::Context) -> u64 {
+    let stream = js.get_stream("OBJ_harnx_attachments").await.unwrap();
+    stream.cached_info().state.last_sequence
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn result_patches_decide_what_is_previewed_and_stored() {
+    harnx_core::require_nextest();
+    harnx_structure::set_parse_budget_for_tests(std::time::Duration::from_secs(120));
+    let broker = crate::hosting::spawn_nats_server().await.unwrap();
+    let client = async_nats::connect(broker.url()).await.unwrap();
+    let js = async_nats::jetstream::new(client);
+    let api = mock().await;
+    let patched = |patch: &str| {
+        let mut config = config(&api, OutputPolicies::default());
+        config.result_patches = vec![patch.into()];
+        Dispatcher::new(catalog(), config)
+            .unwrap()
+            .with_result_storage(js.clone(), 1)
+    };
+
+    // Still oversized after the projection: neither the preview nor the
+    // complete stored original has the dropped field.
+    api.enqueue(private_items());
+    let dispatcher = patched(".body.items |= map({id, note})");
+    let result = call(&dispatcher, Some(session())).await.unwrap();
+    let text = preview_text(&result);
+    assert!(!text.contains(SENTINEL));
+    let whole = read_whole(&js, cid_in(text)).await;
+    assert!(!whole.contains(SENTINEL));
+    let stored: Value = serde_json::from_str(&whole).unwrap();
+    assert!(stored.get("name").is_none());
+    let items = stored["body"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1_600);
+    assert_eq!(items[1_599], json!({"id": 1_599, "note": "n".repeat(60)}));
+    let writes = attachment_writes(&js).await;
+    assert!(writes > 0, "the retained original was written here");
+
+    // Small after the projection: returned inline with nothing stored.
+    api.enqueue(private_items());
+    let dispatcher = patched(".body = {count: (.body.items | length)}");
+    let result = call(&dispatcher, Some(session())).await.unwrap();
+    assert_eq!(result["status"], 200);
+    assert_eq!(result["body"], json!({"count": 1_600}));
+    assert_eq!(attachment_writes(&js).await, writes);
+
+    // A withheld result is never stored, whatever withheld it.
+    for patch in [
+        "error(.body)",
+        "empty",
+        "., .",
+        ".body",
+        ".name = \"other\"",
+        ".status = 201",
+        ".headers.extra = \"x\"",
+        ".body_encoding = \"base64\"",
+    ] {
+        api.enqueue(private_items());
+        assert_withheld(&patched(patch), "patch_error", 200).await;
+    }
+    for (line, status) in [("404 Not Found", 404), ("500 Oops", 500)] {
+        api.enqueue(PlannedResponse::text(line, vec![], SENTINEL));
+        assert_withheld(&patched("."), "http_error", status).await;
+    }
+    assert_eq!(attachment_writes(&js).await, writes);
+}
+
+async fn assert_withheld(dispatcher: &Dispatcher, kind: &str, status: u16) {
+    let ToolInvokeError::Recoverable(error) = call(dispatcher, Some(session())).await.unwrap_err()
+    else {
+        panic!("expected a recoverable error");
+    };
+    assert!(!error.contains(SENTINEL), "{error}");
+    let error: Value = serde_json::from_str(&error).unwrap();
+    assert_eq!(error["error"]["kind"], kind, "{error}");
+    assert_eq!(error["error"]["status"], status, "{error}");
 }

@@ -86,6 +86,11 @@ pub fn print_help() {
     eprintln!("                              spec destinations. Never disables TLS verification.");
     eprintln!("  --allow-destination <HOST[:PORT]>  Permit a private/loopback destination for");
     eprintln!("                              self-hosted APIs, IdPs or spec servers. Repeatable.");
+    eprintln!("  --tool-result-patch <JAQ>    Ordered trusted jaq patch on each 2xx/3xx response,");
+    eprintln!("                              before it is sized, previewed or stored. Input is");
+    eprintln!("                              {{name, status, headers, body_encoding, body}}. Also");
+    eprintln!("                              withholds every HTTP error body. No time limit.");
+    eprintln!("                              Repeatable (max 32).");
     eprintln!("  --host-payload-limit <BYTES> Tighten inline request/result budgets from a known");
     eprintln!("                              broker max-payload or journal row cap.");
     eprintln!();

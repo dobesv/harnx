@@ -351,6 +351,17 @@ async fn nats_matrix_setup() -> Result<(
     ServerProcess,
     async_nats::Client,
 )> {
+    nats_matrix_setup_with(&[]).await
+}
+
+async fn nats_matrix_setup_with(
+    extra: &[&str],
+) -> Result<(
+    MockRecorder,
+    harnx_test_bins::NatsServerHandle,
+    ServerProcess,
+    async_nats::Client,
+)> {
     let recorder = MockRecorder::spawn_http(Arc::new(|request| {
         let body = format!("ack {} bytes", request.body.len());
         PlannedResponse::text("200", vec![], body.into_bytes())
@@ -360,7 +371,7 @@ async fn nats_matrix_setup() -> Result<(
     let spec = common::fixture_path("hosting.json")
         .to_string_lossy()
         .into_owned();
-    let args = vec![
+    let mut args = vec![
         "--spec".to_string(),
         spec,
         "--base-url".to_string(),
@@ -370,6 +381,7 @@ async fn nats_matrix_setup() -> Result<(
         "--allow-destination".to_string(),
         "127.0.0.1".to_string(),
     ];
+    args.extend(extra.iter().map(|arg| arg.to_string()));
     let server = ServerProcess::spawn_nats(broker.url(), &args);
     let client = connect(broker.url()).await;
     wait_for_registration(&client, &server).await?;
@@ -572,6 +584,69 @@ async fn nats_oversized_reply_is_retained_for_the_parent_session() -> Result<()>
     let read = serde_json::to_value(read)?;
     let selected = read["structuredContent"]["text"].as_str().context("text")?;
     assert_eq!(serde_json::from_str::<Value>(selected)?, body["items"][42]);
+    Ok(())
+}
+
+/// Result patches in the real server: the retained preview has only projected
+/// fields, and a failed patch withholds the result and warns the operator.
+#[tokio::test(flavor = "multi_thread")]
+async fn nats_result_patch_projects_retained_replies_and_warns_on_failure() -> Result<()> {
+    const SENTINEL: &str = "private-cookie-5d21";
+    const PATCH_TEXT: &str = "patch-text-marker-83f0";
+    require_nextest();
+    let failing =
+        format!("if .name == \"postEcho\" then error(\"{PATCH_TEXT} \\(.body)\") else . end");
+    let (recorder, _broker, server, client) = nats_matrix_setup_with(&[
+        "--name",
+        "eventsapi",
+        "--tool-result-patch",
+        "if .name == \"getText\" then .headers = {} | .body |= map({status, rule}) else . end",
+        "--tool-result-patch",
+        &failing,
+    ])
+    .await?;
+    // Few long items, so the server's outline fits its wall-clock limit.
+    let events: Vec<Value> = (0..200)
+        .map(|id| json!({"status": id, "rule": "r".repeat(900), "cookie": SENTINEL}))
+        .collect();
+    let response = PlannedResponse::json("200", vec![], json!(events).to_string());
+    recorder.enqueue(response.clone());
+    let mut request = tool_request("getText", json!({}));
+    request.parent_agent = Some("pantheon/tester".into());
+    request.parent_local_session_id = Some("nat123".into());
+    let reply = call_tool_request(&client, &server, request).await?;
+    let text = assert_preview(reply, "patched reply");
+    assert!(!text.contains(SENTINEL));
+    assert!(text.contains("cid:media:"), "{}", &text[..400]);
+
+    recorder.enqueue(response);
+    let reply = call_tool(&client, &server, "postEcho", json!({"body": {}})).await?;
+    let Err(ToolErrorPayload::Recoverable(message)) = reply.result else {
+        anyhow::bail!("expected a recoverable patch failure");
+    };
+    let error: Value = serde_json::from_str(&message)?;
+    assert_eq!(error["error"]["kind"], "patch_error", "{message}");
+    assert_eq!(error["error"]["status"], 200, "{message}");
+    assert!(!message.contains(SENTINEL) && !message.contains(PATCH_TEXT));
+
+    // Absence means something only once the warning has arrived.
+    let warning = "API server 'eventsapi': upstream call completed with HTTP 200";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !server.stderr().contains(warning) {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "no patch warning on stderr: {}",
+            server.stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stderr = server.stderr();
+    let line = stderr.lines().find(|line| line.contains(warning)).unwrap();
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains("--tool-result-patch patch 2 of 2"), "{line}");
+    assert!(!line.contains("postEcho"), "{line}");
+    assert!(!stderr.contains(SENTINEL), "{stderr}");
+    assert!(!stderr.contains(PATCH_TEXT), "{stderr}");
     Ok(())
 }
 

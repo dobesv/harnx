@@ -442,6 +442,7 @@ async fn help_lists_operator_flags() {
         "--spec-tls-key",
         "--base-url",
         "--spec-patch",
+        "--tool-result-patch",
         "--include-operation",
         "--allow-header",
         "--session-id-header",
@@ -839,5 +840,34 @@ async fn patched_malformed_template_reports_count_only() {
             !stderr.contains(leaked),
             "patched diagnostic leaked {leaked}: {stderr}"
         );
+    }
+}
+
+/// A result patch that doesn't compile stops startup in every mode, under its
+/// own flag even next to a valid `--spec-patch`, and without its text.
+#[tokio::test]
+async fn invalid_result_patch_fails_startup_naming_its_flag() {
+    const SENTINEL: &str = "result-patch-text-sentinel";
+    let spec = common::fixture_path("oas3.json")
+        .to_string_lossy()
+        .into_owned();
+    let invalid = format!(".body.\"{SENTINEL}\" |");
+    let serving = ["--base-url", "https://api.example.com", "--mcp-stdio"];
+    let spec_patch = ["--spec-patch", ".info.title = \"patched\""];
+    let modes: [&[&str]; 2] = [&["--list-tools"], &serving];
+    for mode in modes {
+        for extra in [&[][..], &spec_patch] {
+            let patches = ["--tool-result-patch", ".", "--tool-result-patch", &invalid];
+            let args = [&["--spec", &spec][..], mode, extra, &patches].concat();
+            let (status, stdout, stderr) = run(&args).await;
+            assert!(!status.success(), "{mode:?} {extra:?}: {stderr}");
+            assert!(stdout.is_empty(), "failed startup wrote stdout: {stdout}");
+            assert!(
+                stderr.contains("--tool-result-patch patch 2 of 2"),
+                "{mode:?} {extra:?}: {stderr}"
+            );
+            assert!(!stderr.contains("spec patch"), "{stderr}");
+            assert!(!stderr.contains(SENTINEL), "{stderr}");
+        }
     }
 }

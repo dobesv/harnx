@@ -188,7 +188,67 @@ HTTP `4xx`/`5xx` responses, invalid inputs, budget hits, and transport failures 
 {"error":{"kind":"http_error","message":"upstream returned HTTP 404","status":404}}
 ```
 
-`kind` is `invalid_input`, `http_error`, `limit_exceeded`, or `transport_error`.
+`kind` is `invalid_input`, `http_error`, `limit_exceeded`, `transport_error`, or `patch_error` (a [result patch](#result-patches---tool-result-patch) failed).
+
+### Result patches (`--tool-result-patch`)
+
+Pass repeatable `--tool-result-patch <JAQ>` to rewrite `2xx`/`3xx` responses before anything else sees them. Patches run after secret redaction, and before the inline size check, previews, attachments, the NATS journal and display templates. Use them to drop fields an agent shouldn't get, or to shrink a response so it fits inline. They affect new responses only: the journal still holds the call's arguments, and results recorded before you added a patch keep their fields.
+
+Each patch receives this object and must return the same shape:
+
+```json
+{"name":"listEvents","status":200,"headers":{"content-type":"application/json"},"body_encoding":"json","body":[]}
+```
+
+`name` is the raw tool name, as `--list-tools` prints it, without the `<server>_` prefix. Every patch runs on every operation, so test `.name` to scope one. This patch keeps three fields of each event and drops the headers:
+
+```jq
+if .name != "listEvents" then .
+elif (.body | type) == "array" then
+  .headers = {} | .body |= map({timestamp, status, rule})
+else error("unexpected body") end
+```
+
+It checks that the body is an array, but not what the three kept fields contain. Use `error(...)` for shapes you don't expect: a final `else .` returns them to the agent unfiltered. Drop headers as well as body fields when they matter, since `location` can carry private identifiers.
+
+A binary body can't stay `base64` once a patch changes it, but the patch can return `json` or `text` instead. Return `json` with `null` to withhold it:
+
+```jq
+if .name == "getReport" and .body_encoding == "base64" then
+  .body_encoding = "json" | .body = null
+else . end
+```
+
+In a `tool_servers/` entry, block scalars avoid most of the quoting:
+
+```yaml
+args:
+  - --tool-result-patch
+  - |
+    if .name != "listEvents" then .
+    elif (.body | type) == "array" then
+      .headers = {} | .body |= map({timestamp, status, rule})
+    else error("unexpected body") end
+```
+
+After the last patch, the output must follow these rules:
+
+- `status`, `headers`, `body_encoding` and `body` are required. `name` may be left out but not changed, and is removed from the result. Other keys are rejected.
+- `status` can't change.
+- Headers can be dropped, not added or changed.
+- A changed body must be `json`, or `text` with a string. It's redacted again, in case a patch joined fragments into a secret. Redaction matches the known spellings of configured secrets, so it won't catch one that a patch re-encodes some other way. A body the patch leaves alone keeps its encoding, including `base64` and `empty`.
+
+If a patch fails or breaks a rule, the call returns a `patch_error` with the original status and no response data:
+
+```json
+{"error":{"kind":"patch_error","message":"upstream call completed with HTTP 200, but its result was withheld: --tool-result-patch changed the HTTP status","status":200}}
+```
+
+The API request has already completed at that point, so repeating a failed `POST` repeats the write. The server also logs a warning with its configured name and the same message, never response data or patch text.
+
+**HTTP error bodies are withheld.** Patches don't run on `4xx`/`5xx` responses. While any result patch is configured, those errors carry only the status and `upstream detail omitted because --tool-result-patch is configured`, for every operation, including ones your patches ignore. An error with an empty body has no such note, and neither do read, size or content-encoding failures, whose fixed messages never quote the body.
+
+Patches are trusted operator code. They run in order, each on the previous one's output, with at most `32` patches, `4096` UTF-8 bytes per expression, and `8 MiB` / depth `128` per stage. There is no time limit: the call timeout and cancellation can't interrupt a running patch, so one that never finishes ties up a server thread until you restart the server. `now`, `env` and `input` are unavailable. An expression that doesn't compile stops startup, including `--list-tools`. The download limits [below](#inline-limits-and---host-payload-limit) apply before patches, so a patch can't rescue a response that's too large to download.
 
 ### Using raw tools in script wrappers
 
@@ -258,7 +318,7 @@ Because serialized bytes include JSON escaping, base64 expansion, and MCP text +
 
 A successful response that downloads within its limit but whose result is too large to return inline no longer fails. The server checks every shape a caller can receive (pretty JSON text, and compact text plus `structuredContent` for structured MCP callers); if any is over the tool's cap, every caller gets a text-only preview instead, with no `structuredContent`. Results that fit every shape are returned unchanged.
 
-The preview is a structural outline of the result (or a head/tail excerpt) with a notice. When the server is hosted over NATS and the call has a trusted invoking session, the full result is kept as a session attachment and the notice links it as a `cid:media:` URL. The stored original is the pretty-printed JSON of the sanitized result envelope (`status`, `headers`, `body_encoding`, `body`), the same text a caller without structured results would have seen; read parts of it back with `attachment_read` (`view=outline`, `select=/body/...`, `grep`). Over MCP stdio or HTTP, or without a session, the preview says the original was not retained. Either way the call succeeds and runs the API request once.
+The preview is a structural outline of the result (or a head/tail excerpt) with a notice. When the server is hosted over NATS and the call has a trusted invoking session, the full result is kept as a session attachment and the notice links it as a `cid:media:` URL. The stored original is the pretty-printed JSON of the sanitized result envelope (`status`, `headers`, `body_encoding`, `body`) after any [result patches](#result-patches---tool-result-patch), the same text a caller without structured results would have seen; read parts of it back with `attachment_read` (`view=outline`, `select=/body/...`, `grep`). Over MCP stdio or HTTP, or without a session, the preview says the original was not retained. Either way the call succeeds and runs the API request once.
 
 | Flag | Meaning |
 |---|---|
@@ -336,5 +396,5 @@ Omit the spec identity flags when the schema is public, even if API operations r
 - **Operator-trusted specifications**: Specifications come only from static operator configuration (a local `--spec` file or an operator-set `--spec-url`), never from model input, so they are treated as trusted configuration. When using `--spec-url`, that trust extends to the host serving the specification.
 - **Startup materialization budget**: Normalization applies a fixed, non-configurable budget of `256 MiB` of estimated cloned data (`DEFAULT_MATERIALIZATION_BYTE_BUDGET`) and `10,000,000` JSON values (`DEFAULT_MATERIALIZATION_VALUE_BUDGET`). This is a best-effort guard against accidental blowup, not a security boundary. Specs with pathological content (such as extremely long media-type names or large multipart `$defs` projections) can still allocate more memory at startup. Operators who need a hard memory bound should enforce external limits (`cgroups`, `ulimit`, or container memory limits).
 - **Downstream schema inlining**: After registration, the shared core inliner (`RefInliner` in `harnx-core/src/json_schema.rs`) expands every local `$ref`/`$defs` use per reference with no expansion cap, at worker discovery time and for MCP strict-mode conversion. A spec with a deep acyclic definition DAG that fits every upstream budget can still expand excessively there; bounding that expansion is tracked follow-up R9a.
-- **Raw result journaling**: In NATS mode, raw OpenAPI responses (after `SecretRedactor` scrubbing) are written to the invocation journal before any `script_tools` wrapper projects or filters fields, so wrapper filtering does not remove unprojected response fields from NATS journals or transcripts.
+- **Raw result journaling**: In NATS mode, OpenAPI responses (after `SecretRedactor` scrubbing and any `--tool-result-patch`) are written to the invocation journal before any `script_tools` wrapper projects or filters fields, so wrapper filtering does not remove unprojected response fields from NATS journals or transcripts. To keep response fields out of new journal records, drop them with a [result patch](#result-patches---tool-result-patch). Call arguments and older records are unaffected.
 - **Unauthenticated `--mcp-http` listener**: `--mcp-http` serves `/mcp` without inbound authentication and defaults to binding `0.0.0.0:3011` in the shared runner. Pass `--host 127.0.0.1` to restrict it to loopback, or place it behind an authenticating proxy before exposing it on a network; a proxy only protects the endpoint if clients cannot reach the backend port directly.

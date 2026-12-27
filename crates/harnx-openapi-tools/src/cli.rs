@@ -50,6 +50,7 @@ pub struct ServerCli {
     pub spec_tls_key: Option<PathBuf>,
     pub base_url: Option<String>,
     pub spec_patches: Vec<String>,
+    pub result_patches: Vec<String>,
     pub include_operations: Vec<String>,
     pub allow_headers: Vec<String>,
     pub headers: Vec<String>,
@@ -146,6 +147,7 @@ impl ServerCli {
             | "--spec-url"
             | "--base-url"
             | "--spec-patch"
+            | "--tool-result-patch"
             | "--include-operation"
             | "--allow-header"
             | "--header" => {
@@ -185,6 +187,7 @@ impl ServerCli {
             "--spec-url" => self.spec_url = Some(value),
             "--base-url" => self.base_url = Some(value),
             "--spec-patch" => self.spec_patches.push(value),
+            "--tool-result-patch" => self.result_patches.push(value),
             "--include-operation" => self.include_operations.push(value),
             "--allow-header" => self.allow_headers.push(value),
             _ => self.headers.push(value),
@@ -270,6 +273,7 @@ impl ServerCli {
             insecure,
             allow_destinations,
             host_payload_limit,
+            result_patches,
             ..
         } = self;
         let mut config = DispatchConfig {
@@ -288,6 +292,7 @@ impl ServerCli {
             tls_ca,
             insecure,
             output_policies,
+            result_patches,
             ..Default::default()
         };
         apply_operator_controls(&mut config, &allow_destinations, host_payload_limit)?;
@@ -325,10 +330,11 @@ impl ServerCli {
         let diagnostics = CatalogDiagnostics::take(&mut catalog);
         let config = self.into_dispatch_config()?;
         let dispatcher = Dispatcher::new(catalog, config).map_err(|error| {
-            // Identity-header configuration errors keep their own diagnostic —
-            // they name the flag and header an operator must fix, and the
-            // sanitized patch mapping would hide both behind a patch index.
-            let error = if patched && !error.is_identity_header_config() {
+            // Identity-header and per-call patch errors keep their own
+            // diagnostic: they name the flag an operator must fix, and the
+            // sanitized patch mapping would blame --spec-patch instead.
+            let own_diagnostic = error.is_identity_header_config() || error.is_tool_patch_config();
+            let error = if patched && !own_diagnostic {
                 crate::spec_patch::post_patch_failure(
                     &spec_patches,
                     crate::error::SpecError::invalid("dispatcher", "schema compilation failed"),
@@ -541,6 +547,19 @@ mod tests {
         assert_eq!(cli.spec_patches, [".a = 1", ".b = 2"]);
         assert_eq!(cli.oauth_scopes, ["read", "write"]);
         assert_eq!(cli.include_operations, ["id:get*"]);
+    }
+
+    #[test]
+    fn result_patches_reach_the_dispatch_config_in_order() {
+        let cli = parse(&[
+            "--spec=a.json",
+            "--tool-result-patch",
+            ".body = 1",
+            "--tool-result-patch=.body = 2",
+        ])
+        .unwrap();
+        let config = cli.into_dispatch_config().unwrap();
+        assert_eq!(config.result_patches, [".body = 1", ".body = 2"]);
     }
 
     #[test]
