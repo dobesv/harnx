@@ -21,6 +21,7 @@ mod input_modal;
 mod interaction_confirmation;
 pub mod lifecycle;
 pub mod markdown_render;
+mod pasted_images;
 mod pending_attachments;
 pub mod prompt;
 pub mod render;

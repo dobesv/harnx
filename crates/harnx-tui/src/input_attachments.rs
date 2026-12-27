@@ -191,7 +191,8 @@ impl Tui {
                     }
                 }
                 self.app.transcript.push(TranscriptItem::ErrorText(format!(
-                    "Failed to copy attachment: {error}"
+                    "Failed to copy attachment: {}: {error}",
+                    src.display()
                 )));
             }
         }
@@ -274,6 +275,9 @@ impl Tui {
         }
         if !self.app.completions.is_empty() {
             self.app.completions.clear();
+        }
+        if self.attach_pasted_images(&text).await {
+            return;
         }
         if paste_should_attach(&text) {
             // Large paste: write to temp file and attach

@@ -415,7 +415,8 @@ async fn load_documents(
     Ok((files, medias, data_urls))
 }
 
-fn is_image(path: &str) -> bool {
+/// Whether an attached file is sent to the model as an image, judged by extension.
+pub fn is_image(path: &str) -> bool {
     get_patch_extension(path)
         .map(|v| IMAGE_EXTS.contains(&v.as_str()))
         .unwrap_or_default()
