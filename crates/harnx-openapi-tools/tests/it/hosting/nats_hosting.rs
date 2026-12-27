@@ -650,6 +650,63 @@ async fn nats_result_patch_projects_retained_replies_and_warns_on_failure() -> R
     Ok(())
 }
 
+/// A failed call patch in the real server: the agent gets the reason, the
+/// operator gets a warning, neither quotes the arguments or the patch, and
+/// the API is never contacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn nats_call_patch_failure_warns_without_calling_the_api() -> Result<()> {
+    const SENTINEL: &str = "private-host-71c4";
+    const PATCH_TEXT: &str = "patch-text-marker-2e6b";
+    require_nextest();
+    let failing =
+        format!("if .name == \"postEcho\" then error(\"{PATCH_TEXT} \\(.arguments)\") else . end");
+    let (recorder, _broker, server, client) = nats_matrix_setup_with(&[
+        "--name",
+        "callapi",
+        "--tool-call-patch",
+        ".",
+        "--tool-call-patch",
+        &failing,
+    ])
+    .await?;
+    let args = json!({"body": {"host": SENTINEL}});
+    let reply = call_tool(&client, &server, "postEcho", args).await?;
+    let Err(ToolErrorPayload::Recoverable(message)) = reply.result else {
+        anyhow::bail!("expected a recoverable patch failure");
+    };
+    let reason = "no API request was sent: --tool-call-patch patch 2 of 2 failed during evaluation";
+    assert_eq!(
+        serde_json::from_str::<Value>(&message)?,
+        json!({"error": {"kind": "patch_error", "message": reason}})
+    );
+    assert_eq!(recorder.accept_count(), 0, "the API was contacted");
+
+    // Absence means something only once the warning has arrived.
+    let warning = format!("API server 'callapi': {reason}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !server.stderr().contains(&warning) {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "no patch warning on stderr: {}",
+            server.stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stderr = server.stderr();
+    let line = stderr.lines().find(|line| line.contains(&warning)).unwrap();
+    assert!(line.contains("WARN"), "{line}");
+    assert!(!line.contains("postEcho"), "{line}");
+    assert!(!stderr.contains(SENTINEL), "{stderr}");
+    assert!(!stderr.contains(PATCH_TEXT), "{stderr}");
+
+    call_tool(&client, &server, "getText", json!({}))
+        .await?
+        .result
+        .map_err(|error| anyhow::anyhow!("unscoped operation failed: {error:?}"))?;
+    assert_eq!(recorder.request_count(), 1);
+    Ok(())
+}
+
 /// A text body dominated by characters JSON escapes, sized for the
 /// escaped-reply budget cases.
 fn escaped_text_body(plain: usize, quotes: usize) -> String {

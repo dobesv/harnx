@@ -61,8 +61,8 @@ See `crates/harnx-mcp-bridge/README.md#request-timeout-policy`.
 
 ### MCP message patches and hardened jaq
 
-Operator-supplied JSON patches on peer or untrusted data (`--spec-patch` and
-`--tool-result-patch` in `harnx-openapi-tools`, and `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
+Operator-supplied JSON patches on peer or untrusted data (`--spec-patch`,
+`--tool-call-patch` and `--tool-result-patch` in `harnx-openapi-tools`, and `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
 on `harnx-mcp-bridge` and `harnx-mcp-remote`) use `harnx-jaq-patch` (which has
 no `harnx-*` dependencies), not `harnx_core::jaq`. `harnx_core::jaq` uses
 `unwrap_valr` (which calls `std::process::exit` on `halt`), leaves host
@@ -99,6 +99,16 @@ Invariants in `harnx-jaq-patch` and the servers that use it:
   shared mode's `SharedToolset::tool_result` in
   `crates/harnx-mcp-remote/src/shared_nats/toolset.rs` also replaces failed
   OAuth results before patching).
+- **OpenAPI call patches**: `Dispatcher::prepare` calls `CallPatches::arguments`
+  (`crates/harnx-openapi-tools/src/dispatch/call_patches.rs`) after the operation
+  lookup, the base URL check, and the size, depth and value-count limits on raw
+  arguments. It checks the final output's keys and name, then applies those
+  limits again. Header-name canonicalization, schema validation and request
+  encoding follow. Encoding enforces the path, query credential, header, `TRACE`
+  and body rules, so patched arguments face the same ones; keep any new check on
+  arguments after the patch. `prepare` does no I/O, which is why a failed
+  patch can promise that nothing was sent, token requests included. Validation
+  errors take `&'static str`, so they can't quote patched values.
 - **OpenAPI result patches**: `response::finish` in
   `crates/harnx-openapi-tools/src/dispatch/response.rs` redacts the envelope,
   then calls `ResultPatch::apply` (`dispatch/patches.rs`), before the output
@@ -115,7 +125,10 @@ Invariants in `harnx-jaq-patch` and the servers that use it:
 - **Sanitized failure logs**: Patch-failure warnings log only the sanitized
   error and configured server name (`MCP server '<name>'`,
   `API server '<name>'`, or `remote MCP proxy` in proxy mode), never the
-  requested tool name, which is caller-chosen and unchecked (proxy metrics likewise record `"unknown"` for rejected calls). See
+  requested tool name. In the bridge and remote adapters that name is
+  caller-chosen and unchecked (proxy metrics likewise record `"unknown"` for
+  rejected calls). `harnx-openapi-tools` looks the operation up before patching,
+  so its names are known ones, but it leaves them out too. See
   [Patching MCP Messages](../configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch)
   for user-facing limits and semantics.
 

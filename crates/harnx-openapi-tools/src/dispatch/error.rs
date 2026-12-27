@@ -39,8 +39,8 @@ impl DispatchConfigError {
         Self(message.into(), ConfigErrorKind::ToolPatch)
     }
 
-    /// Whether this failure is about a per-call patch such as
-    /// `--tool-result-patch`, so callers don't blame `--spec-patch` for it.
+    /// Whether this failure is about a per-call patch (`--tool-call-patch`
+    /// or `--tool-result-patch`), so callers don't blame `--spec-patch` for it.
     pub fn is_tool_patch_config(&self) -> bool {
         self.1 == ConfigErrorKind::ToolPatch
     }
@@ -92,7 +92,13 @@ impl DispatchError {
         Self::new(PATCH_ERROR, message).with_status(status)
     }
 
-    /// Tell the operator a patch withheld a result. Other errors can quote the
+    /// A call patch failed before any request, token requests included, was
+    /// sent. `reason` must not contain argument data.
+    pub(super) fn call_patch(reason: &str) -> Self {
+        Self::new(PATCH_ERROR, format!("no API request was sent: {reason}"))
+    }
+
+    /// Tell the operator a call or result patch failed. Other errors can quote the
     /// upstream body, so they must not be logged. This uses `log`, whose logger
     /// the server binary installs: a `tracing` event would be dropped inside the
     /// transport's `NoSubscriber`. That scope doesn't stop `log` records.

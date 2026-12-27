@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use reqwest::{
+    header::{HeaderValue, CONTENT_TYPE},
+    Request,
+};
 use serde_json::Value;
 use url::form_urlencoded::Serializer;
 
 use crate::{
     envelope::BodyInput,
     media::{select_media_branch, MediaKind},
-    normalize::{BodySpec, ParamStyle},
+    normalize::{BodySpec, NormalizedOperation, ParamStyle},
 };
 
 use super::{
@@ -17,12 +21,27 @@ use super::{
 
 mod multipart;
 
-pub(super) struct WireBody {
-    pub(super) content_type: String,
-    pub(super) bytes: Vec<u8>,
+pub(super) fn set_body(
+    request: &mut Request,
+    op: &NormalizedOperation,
+    args: &Value,
+) -> DispatchResult<()> {
+    if let (Some(spec), Some(input)) = (&op.body, args.get("body")) {
+        let body = encode_body(spec, input)?;
+        let content_type = HeaderValue::from_str(&body.content_type)
+            .map_err(|_| DispatchError::invalid("invalid body content type"))?;
+        request.headers_mut().insert(CONTENT_TYPE, content_type);
+        *request.body_mut() = Some(body.bytes.into());
+    }
+    Ok(())
 }
 
-pub(super) fn encode_body(spec: &BodySpec, input: &Value) -> DispatchResult<WireBody> {
+struct WireBody {
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+fn encode_body(spec: &BodySpec, input: &Value) -> DispatchResult<WireBody> {
     if matches!(spec.input, BodyInput::Direct(_)) {
         let branch = spec
             .branches

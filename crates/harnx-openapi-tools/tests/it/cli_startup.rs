@@ -11,6 +11,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::common;
+use crate::dispatch_call_patch::{detections_document, README_CALL_PATCH, README_SPEC_PATCH};
 use harnx_openapi_tools::{build_catalog_with_controls, DEFAULT_SERVER_NAME};
 
 /// Environment a listing must not depend on: broker settings, scope, metrics
@@ -442,6 +443,7 @@ async fn help_lists_operator_flags() {
         "--spec-tls-key",
         "--base-url",
         "--spec-patch",
+        "--tool-call-patch",
         "--tool-result-patch",
         "--include-operation",
         "--allow-header",
@@ -865,6 +867,79 @@ async fn invalid_result_patch_fails_startup_naming_its_flag() {
             assert!(
                 stderr.contains("--tool-result-patch patch 2 of 2"),
                 "{mode:?} {extra:?}: {stderr}"
+            );
+            assert!(!stderr.contains("spec patch"), "{stderr}");
+            assert!(!stderr.contains(SENTINEL), "{stderr}");
+        }
+    }
+}
+
+/// The README's `--spec-patch` tells agents which fields to send, and the
+/// schema it publishes accepts a call with only those.
+#[tokio::test]
+async fn documented_call_patch_pair_lists_the_friendly_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let spec = directory.path().join("detections.json");
+    std::fs::write(&spec, detections_document().to_string()).unwrap();
+    let (status, stdout, stderr) = run(&[
+        "--spec",
+        spec.to_str().unwrap(),
+        "--list-tools",
+        "--format",
+        "json",
+        "--spec-patch",
+        README_SPEC_PATCH,
+        "--tool-call-patch",
+        README_CALL_PATCH,
+    ])
+    .await;
+    assert!(status.success(), "status {status}; stderr: {stderr}");
+    let listing = json_listing(&stdout);
+    let tool = listed_tool(&listing, "listDetections");
+    let description = tool["description"].as_str().unwrap();
+    assert!(
+        description.contains("Send hostname, from and to"),
+        "{description}"
+    );
+    let schema = jsonschema::validator_for(&tool["input_schema"]).unwrap();
+    let query = serde_json::json!({
+        "hostname": "db-1",
+        "from": "2026-01-01T00:00:00Z",
+        "to": "2026-01-02T00:00:00Z"
+    });
+    assert!(schema.is_valid(&serde_json::json!({ "query": query })));
+    assert!(!schema.is_valid(&serde_json::json!({"query": {"host": "db-1"}})));
+}
+
+/// A call patch that doesn't compile stops startup under its own flag, alone
+/// and next to the documented `--spec-patch`.
+#[tokio::test]
+async fn invalid_call_patch_fails_startup_naming_its_flag() {
+    const SENTINEL: &str = "call-patch-text-sentinel";
+    let directory = tempfile::tempdir().unwrap();
+    let detections = directory.path().join("detections.json");
+    std::fs::write(&detections, detections_document().to_string()).unwrap();
+    let plain = common::fixture_path("oas3.json");
+    let alone = ["--spec", plain.to_str().unwrap()];
+    let documented = [
+        "--spec",
+        detections.to_str().unwrap(),
+        "--spec-patch",
+        README_SPEC_PATCH,
+    ];
+    let invalid = format!(".arguments.\"{SENTINEL}\" |");
+    let serving = ["--base-url", "https://api.example.com", "--mcp-stdio"];
+    let modes: [&[&str]; 2] = [&["--list-tools"], &serving];
+    for mode in modes {
+        for source in [&alone[..], &documented] {
+            let patches = ["--tool-call-patch", ".", "--tool-call-patch", &invalid];
+            let args = [source, mode, &patches].concat();
+            let (status, stdout, stderr) = run(&args).await;
+            assert!(!status.success(), "{mode:?} {source:?}: {stderr}");
+            assert!(stdout.is_empty(), "failed startup wrote stdout: {stdout}");
+            assert!(
+                stderr.contains("--tool-call-patch patch 2 of 2"),
+                "{mode:?} {source:?}: {stderr}"
             );
             assert!(!stderr.contains("spec patch"), "{stderr}");
             assert!(!stderr.contains(SENTINEL), "{stderr}");
