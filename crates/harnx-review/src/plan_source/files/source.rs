@@ -54,7 +54,7 @@ impl FilePlanSource {
                     return Err(PlanSourceError::NotFound(file.url));
                 };
                 Access {
-                    root: Some(root.to_owned()),
+                    root: Some(root.clone()),
                     denied: Denied::Missing,
                 }
             }

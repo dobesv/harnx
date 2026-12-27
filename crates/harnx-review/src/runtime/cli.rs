@@ -62,8 +62,8 @@ fn check_store_options(cli: &Cli) -> anyhow::Result<()> {
         "--mcp-stdio needs --store files (HARNX_REVIEW_STORE)"
     );
     ensure!(
-        cli.mcp_stdio || cli.plan_dir.is_empty(),
-        "--plan-dir needs --mcp-stdio"
+        files || cli.plan_dir.is_empty(),
+        "--plan-dir needs --store files (HARNX_REVIEW_STORE)"
     );
     ensure!(!files || cli.auth_config.is_none(), SINGLE_USER_STORE);
     ensure!(
@@ -200,13 +200,15 @@ mod tests {
     }
 
     #[test]
-    fn plan_dir_needs_mcp_stdio() {
+    fn plan_dir_needs_the_file_store() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().to_str().unwrap();
-        let args = ["--store", "files", "--plan-dir", dir, "--plan-dir", dir];
+        let args = ["--plan-dir", dir, "--plan-dir", dir];
         let error = settings(&args).err().expect("refused").to_string();
-        assert_eq!(error, "--plan-dir needs --mcp-stdio");
-        settings(&[&args[..], &["--mcp-stdio"]].concat()).unwrap();
+        assert_eq!(error, "--plan-dir needs --store files (HARNX_REVIEW_STORE)");
+        // Also without the tools, to serve the plans that another process linked.
+        settings(&[&args[..], &["--store", "files"]].concat()).unwrap();
+        settings(&[&args[..], &["--store", "files", "--mcp-stdio"]].concat()).unwrap();
     }
 
     #[test]

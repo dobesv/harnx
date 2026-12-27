@@ -33,6 +33,10 @@ const INSTRUCTIONS: &str = "Review tools. After pushing a branch, call reviews_l
 /// How much of stdin may wait for the session to take it. A client that sends more while it leaves
 /// replies unread has its session ended.
 const REQUEST_BACKLOG_BYTES: usize = 8 * 1024 * 1024;
+/// What each read of stdin counts for on top of its bytes while it waits. A read is held as an
+/// allocation and a queue entry of its own, and a client that writes a byte at a time would
+/// otherwise have many times the limit held for it.
+const CHUNK_OVERHEAD_BYTES: usize = 64;
 const BRIDGE_BUFFER_BYTES: usize = 64 * 1024;
 /// How long replies may still be written, and other work may go on, once the session is ending.
 pub(super) const EXIT_GRACE: Duration = Duration::from_secs(3);
@@ -180,7 +184,7 @@ struct ReadAhead {
 }
 
 impl Backlog {
-    /// Holds at most `max` bytes.
+    /// Holds at most `max` bytes, counting [`CHUNK_OVERHEAD_BYTES`] for each read of stdin.
     fn new(max: usize) -> (Self, ReadAhead) {
         let (sender, chunks) = mpsc::unbounded_channel();
         let waiting = Arc::new(AtomicUsize::new(0));
@@ -193,9 +197,15 @@ impl Backlog {
     }
 }
 
+/// What a chunk of `len` bytes counts for in a [`Backlog`].
+const fn held(len: usize) -> usize {
+    len.saturating_add(CHUNK_OVERHEAD_BYTES)
+}
+
 impl Write for Backlog {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let waiting = self.waiting.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len();
+        let held = held(bytes.len());
+        let waiting = self.waiting.fetch_add(held, Ordering::Relaxed) + held;
         if waiting > self.max {
             return Err(io::Error::other(format!(
                 "over {} bytes of requests wait while the client leaves replies unread",
@@ -221,7 +231,7 @@ impl ReadAhead {
             if session.write_all(&chunk).await.is_err() {
                 return;
             }
-            self.waiting.fetch_sub(chunk.len(), Ordering::Relaxed);
+            self.waiting.fetch_sub(held(chunk.len()), Ordering::Relaxed);
         }
     }
 }
@@ -269,12 +279,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_backlog_holds_what_the_session_has_not_taken_up_to_its_limit() {
-        let (mut backlog, read_ahead) = Backlog::new(10);
+        let max = held(8) + held(2);
+        let (mut backlog, read_ahead) = Backlog::new(max);
         backlog.write_all(b"12345678").unwrap();
         let full = backlog.write_all(b"123").unwrap_err();
-        assert!(full.to_string().contains("10 bytes"), "{full}");
+        assert!(full.to_string().contains(&format!("{max} bytes")), "{full}");
 
-        let (mut backlog, read_ahead_taken) = Backlog::new(10);
+        // Every read counts for more than its bytes, so many small ones are held no longer than
+        // a few large ones.
+        let (mut backlog, _read_ahead) = Backlog::new(max);
+        backlog.write_all(b"1").unwrap();
+        backlog.write_all(b"2").unwrap();
+        assert!(backlog.write_all(b"3").is_err());
+
+        let (mut backlog, read_ahead_taken) = Backlog::new(max);
         drop(read_ahead);
         let (mut session, taken) = tokio::io::duplex(4);
         let fed = tokio::spawn(read_ahead_taken.feed(taken));
@@ -296,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_backlog_whose_session_ended_reads_as_a_closed_pipe() {
-        let (mut backlog, read_ahead) = Backlog::new(10);
+        let (mut backlog, read_ahead) = Backlog::new(2 * held(1));
         drop(read_ahead);
         let error = backlog.write_all(b"1").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::BrokenPipe);

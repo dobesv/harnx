@@ -202,7 +202,7 @@ harnx-review --store files
   same `--review-retention-seconds`, and keep the directory on a local filesystem.
 - A plan here is a list of local files that `reviews_link_plan` registered. You can't open a file
   by putting its path in a URL, and only files in the allowed directories are served: the working
-  directory, and with `--mcp-stdio` every `--plan-dir`. See
+  directory and every `--plan-dir`. See
   [Plans in local files](#plans-in-local-files).
 - Let the agent read the store directory (`wait` needs that) but not write it. An agent that can
   write the store can change what reviews and links say.
@@ -244,9 +244,10 @@ The process exits when stdin closes, and on SIGTERM or Ctrl-C. A tool call or pa
 still running then has at most about 3 seconds to finish. The review page stops with it, so it's
 gone when the agent session ends. A new process listens on a new port, so old review URLs don't
 open. Call `reviews_link` or `reviews_link_plan` again for a fresh URL. Comments and session links
-stay in the store until they expire. The process also exits, with an error, when a reply can't be
-written, when stdin can't be read, or when the client leaves replies unread while it sends more
-than 8 MiB of further requests.
+stay in the store until they expire. A client that closes the pipe replies are written to has
+left, which ends the process normally too. The process exits with an error when a reply can't be
+written for another reason, when stdin can't be read, or when the client leaves replies unread
+while it sends about 8 MiB of further requests.
 
 `reviews_feedback`, `reviews_reply` and `reviews_resolve` only work on reviews the session has
 linked. The same client started in the same directory is the same session, so it keeps its links
@@ -326,7 +327,7 @@ same list of files always gives the same plan.
 Plan files must be in the directory the server was started in or in one named with `--plan-dir`, at
 any depth. A link that leads out of those directories is refused. The error for a path outside them
 is the same whether or not a file is there. Repeat `--plan-dir` to allow several directories. Each
-must exist when the server starts, and the flag needs `--mcp-stdio`:
+must exist when the server starts, and the flag needs `--store files`:
 
 ```sh
 harnx-review --mcp-stdio --store files --plan-dir "$HOME/plans"
@@ -345,6 +346,9 @@ What this allows and what it doesn't:
 - A plan file whose path later leads somewhere else, for example because a directory was replaced by
   a link, is no longer served. A link that leads out of the allowed directory is refused even if it
   is put in place while the file is being read.
+- The allowed directories are the ones that were there when the server started. If one is later
+  moved or replaced, what took its place isn't read, and its plans aren't served until the server is
+  restarted.
 - A hard link inside an allowed directory to a file outside is served, since nothing can tell it
   from any other file.
 
