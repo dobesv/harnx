@@ -26,6 +26,7 @@ use crate::{error::Error, reviews::model::PlanQuote};
 mod files;
 mod links;
 mod nats;
+mod version;
 
 pub(crate) use files::MAX_PATHS;
 pub use files::{FilePlanSource, FilePlans, PlanRoots};
@@ -123,10 +124,19 @@ pub struct AttachmentInfo {
     pub unavailable: bool,
 }
 
+/// Which store a plan was loaded from. It decides how [`PlanContent::version`] reads the items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanOrigin {
+    Nats,
+    File,
+}
+
 /// A plan's index, tasks and notes, plus the attachments they link.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanContent {
     pub plan_url: String,
+    pub origin: PlanOrigin,
     /// The index first, then tasks, then notes, each ordered by creation time. A file plan's
     /// notes are in the order they were registered.
     pub items: Vec<ItemContent>,

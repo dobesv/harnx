@@ -89,6 +89,8 @@ async fn a_file_plan_is_read_commented_and_submitted_in_the_browser_api() {
     let fx = Fixture::linked().await;
     let view = fx.view().await;
     assert_eq!(view["plan_url"], fx.plan.to_string());
+    let version = view["plan_version"].as_str().unwrap();
+    assert!(version.starts_with("v1-file-"), "{version}");
     assert_eq!(view["items"].as_array().unwrap().len(), 2);
     assert_eq!(view["attachments"], json!([]));
     let index = item(&view, fx.plan.as_cid());
