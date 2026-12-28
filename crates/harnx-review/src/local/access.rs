@@ -6,6 +6,7 @@
 
 use crate::{
     auth::{AuthorizedRepository, BrowserActor, BrowserGrant, VerifiedBrowser},
+    config::default_github_token_file,
     error::{Error, Result},
     github::{Github, Secret},
     listener::{single_header_is, HostCheck},
@@ -13,7 +14,10 @@ use crate::{
 };
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use chrono::Utc;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::sync::watch;
 
 /// How long a local grant stays valid for event streams before they re-check access.
@@ -92,7 +96,7 @@ impl LocalAccess {
             Identity::Rejected => Err(Error::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "github_identity_failed",
-                "GitHub did not accept the token from HARNX_REVIEW_GITHUB_TOKEN_FILE; replace it and restart harnx-review",
+                "GitHub did not accept the token from HARNX_REVIEW_GITHUB_TOKEN_FILE, or from harnx-review/github-token in the user config directory if that is not set; replace it and restart harnx-review",
             )),
         }
     }
@@ -236,11 +240,24 @@ fn fetched_by_this_origin(headers: &HeaderMap) -> bool {
     }
 }
 
+/// The same for the life of the process, since [`Error`] only takes fixed messages.
+static TOKEN_UNAVAILABLE: LazyLock<String> = LazyLock::new(|| {
+    let default = default_github_token_file()
+        .map(|path| {
+            format!(
+                ", or leave it unset and put the token in {}",
+                path.display()
+            )
+        })
+        .unwrap_or_default();
+    format!("GitHub token unavailable; point HARNX_REVIEW_GITHUB_TOKEN_FILE at a readable personal access token file{default}, then restart harnx-review")
+});
+
 pub(super) fn token_unavailable() -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "github_token_unavailable",
-        "GitHub token unavailable; point HARNX_REVIEW_GITHUB_TOKEN_FILE at a readable personal access token file and restart harnx-review",
+        &TOKEN_UNAVAILABLE,
     )
 }
 

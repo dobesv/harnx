@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{fixture::AuthFixture, token_broker::TokenBroker};
+use crate::local_mode::process::command;
 use axum::http::StatusCode;
 use futures_util::TryStreamExt;
 use harnx_nats_common::leader_reads;
@@ -234,6 +235,42 @@ async fn oauth_process_rejects_legacy_nats_keys_in_the_auth_config() {
         ),
         "{stderr}"
     );
+}
+
+/// The default token file is there, but only local mode uses it. A hosted server must not start and
+/// then fail every GitHub request.
+#[tokio::test]
+async fn oauth_process_without_github_credentials_fails_at_startup() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let root = f.git.root.path();
+    let config = f.config();
+    let path = root.join("auth.json");
+    let auth = serde_json::json!({
+        "keyring_file": config.keyring_file, "provider": "oauth-app",
+        "client_id": "test-client-id", "client_secret_file": config.client_secret_file,
+    });
+    std::fs::write(&path, auth.to_string()).unwrap();
+    // The Linux and the macOS config directory.
+    for config_dir in [".config", "Library/Application Support"] {
+        let dir = root.join(config_dir).join("harnx-review");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("github-token"), "x").unwrap();
+    }
+    let mut command = command(root);
+    command
+        .args(["--addr", "127.0.0.1:0", "--auth-config"])
+        .arg(&path)
+        .env("HARNX_REVIEW_CACHE_ROOT", root.join("process-cache"))
+        .env("HARNX_NATS_URL", f.nats_url())
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .expect("missing credentials must end startup within 15 seconds")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = "configure GitHub token file or complete GitHub App credentials";
+    assert!(stderr.contains(message), "{stderr}");
 }
 
 /// `HARNX_NATS_URL` that isn't valid unicode (here with userinfo) must not be echoed.

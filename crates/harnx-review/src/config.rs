@@ -225,6 +225,18 @@ pub fn default_store_dir() -> anyhow::Result<PathBuf> {
     Ok(data.join("harnx-review").join("store"))
 }
 
+/// Local mode's GitHub token file without `--github-token-file`: `harnx-review/github-token` under
+/// the OS user config directory, or `None` when there is no such directory. It isn't in harnx's own
+/// config directory, because agent sandboxes are often allowed to read that one. The file may not
+/// exist.
+pub fn default_github_token_file() -> Option<PathBuf> {
+    Some(
+        dirs::config_dir()?
+            .join("harnx-review")
+            .join("github-token"),
+    )
+}
+
 /// A temp directory only this user uses. On Unix the temp dir is usually shared `/tmp`, where
 /// another user's private `harnx-review` would block startup, so the name carries the uid.
 /// Windows already gives each user their own temp dir.
@@ -324,6 +336,8 @@ fn default_web_assets_dir() -> Option<PathBuf> {
 
 #[derive(clap::Args, Debug, Default)]
 pub struct GithubArgs {
+    /// File holding a GitHub personal access token, default `harnx-review/github-token` under the
+    /// user config directory in local mode. OAuth mode has no default.
     #[arg(
         long,
         env = "HARNX_REVIEW_GITHUB_TOKEN_FILE",
@@ -352,6 +366,8 @@ pub struct GithubArgs {
 }
 
 impl GithubArgs {
+    /// OAuth mode's credentials. There is no default, so that a hosted server without any fails at
+    /// startup and not at each request.
     pub fn into_backend(mut self) -> anyhow::Result<crate::github::Backend> {
         match (
             self.github_token_file.take(),
@@ -472,6 +488,19 @@ pub(crate) mod tests {
             "/keys/app.pem"
         ])
         .is_err());
+    }
+
+    /// Only Linux takes the config directory from `XDG_CONFIG_HOME`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_token_file_defaults_to_the_config_directory() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set("XDG_CONFIG_HOME", dir.path().to_str().unwrap());
+        assert_eq!(
+            default_github_token_file(),
+            Some(dir.path().join("harnx-review/github-token"))
+        );
     }
 
     #[test]

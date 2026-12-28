@@ -1,0 +1,20 @@
+{
+  "name": "harnx",
+  "owner": {
+    "name": "harnx"
+  },
+  "description": "Claude Code plugins for harnx tools",
+  "metadata": {
+    "pluginRoot": "plugins"
+  },
+  "plugins": [
+    {
+      "name": "harnx-review",
+      "source": "./plugins/harnx-review",
+      "displayName": "Harnx Review",
+      "description": "Review pushed branches and plan files in a browser and bring the comments back to the agent.",
+      "version": "0.1.0",
+      "category": "development"
+    }
+  ]
+}

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     auth::{config::AuthConfig, AuthOptions},
-    config::{default_store_dir, Cli, StoreKind, LOCAL_ADDR},
+    config::{default_github_token_file, default_store_dir, Cli, StoreKind, LOCAL_ADDR},
     listener::Bounds,
     plan_source::PlanRoots,
 };
@@ -146,7 +146,8 @@ fn local_token_file(cli: &mut Cli, public_base: bool) -> anyhow::Result<Option<P
     {
         bail!("local mode (no --auth-config) authenticates with a personal access token (HARNX_REVIEW_GITHUB_TOKEN_FILE), not GitHub App credentials");
     }
-    Ok(cli.github.github_token_file.take())
+    let given = cli.github.github_token_file.take();
+    Ok(given.or_else(default_github_token_file))
 }
 
 #[cfg(test)]
@@ -188,6 +189,21 @@ mod tests {
     }
 
     #[test]
+    fn local_mode_uses_the_default_token_file_unless_one_is_given() {
+        let token_file = |args: &[&str]| match settings(args).unwrap().mode {
+            ModeSettings::Local { token_file, .. } => token_file,
+            ModeSettings::OAuth(_) => panic!("expected local mode"),
+        };
+        let default = token_file(&["--store", "files"]).expect("a default token file");
+        assert!(
+            default.ends_with("harnx-review/github-token"),
+            "{default:?}"
+        );
+        let given = ["--store", "files", "--github-token-file", "/given/token"];
+        assert_eq!(token_file(&given), Some("/given/token".into()));
+    }
+
+    #[test]
     fn mcp_stdio_needs_the_file_store() {
         for args in [&["--mcp-stdio"][..], &["--mcp-stdio", "--store", "nats"]] {
             let error = settings(args).err().expect("refused").to_string();
@@ -197,6 +213,36 @@ mod tests {
             );
         }
         settings(&["--mcp-stdio", "--store", "files"]).unwrap();
+    }
+
+    #[test]
+    fn the_plugin_mcp_entries_start_the_server() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_str().unwrap();
+        // Claude Code expands `${HOME}` in its file. Codex passes arguments as written.
+        let claude = include_str!("../../../../plugins/harnx-review/.mcp.json");
+        let codex = include_str!("../../../../plugins/harnx-review/mcp.json");
+        // Without this entry Codex loads Claude Code's file, `${HOME}` and all.
+        let manifest = include_str!("../../../../plugins/harnx-review/.codex-plugin/plugin.json");
+        let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        assert_eq!(manifest["mcpServers"], "./mcp.json");
+        for (file, text) in [(".mcp.json", claude), ("mcp.json", codex)] {
+            let config: serde_json::Value = serde_json::from_str(text).unwrap();
+            let entry = &config["mcpServers"]["harnx-review"];
+            assert_eq!(entry["command"], "harnx-review", "{file}");
+            assert!(entry.get("env").is_none(), "{file}");
+            let args: Vec<String> = serde_json::from_value(entry["args"].clone()).unwrap();
+            // Expanded after parsing: a Windows path's backslashes are not valid JSON escapes.
+            let args: Vec<String> = args
+                .iter()
+                .map(|arg| arg.replace("${HOME}", home))
+                .collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert!(!args.iter().any(|arg| arg.contains("${")), "{file}");
+            assert!(args.contains(&"--mcp-stdio"), "{file}");
+            let store = settings(&args).unwrap().store;
+            assert!(matches!(store, StoreSettings::Files { .. }), "{file}");
+        }
     }
 
     #[test]

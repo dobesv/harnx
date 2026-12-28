@@ -266,14 +266,14 @@ selects the harnx-review user as a certificate does, with no certificates to iss
 | `--store` | `HARNX_REVIEW_STORE` | `nats` | Where reviews are kept: `nats` or `files`. `files` needs no NATS server, works only in local mode and serves the `reviews` tools only with `--mcp-stdio`. See [File store](../../crates/harnx-review/README.md#file-store). |
 | `--store-dir` | `HARNX_REVIEW_STORE_DIR` | `<local user data dir>/harnx-review/store` | Directory for `--store files`; rejected with `--store nats`. Local filesystem only. |
 | `--mcp-stdio` | None | Off | Serves the `reviews` tools over MCP on stdin and stdout, for one agent session. Requires `--store files`. See [Use from an MCP client](../../crates/harnx-review/README.md#use-from-an-mcp-client-no-harnx). |
-| `--plan-dir` | None | None | Another directory, besides the working directory, that plan files may be read from. Repeatable. Must exist. Requires `--store files`. See [Plans in local files](../../crates/harnx-review/README.md#plans-in-local-files). |
+| `--plan-dir` | None | None | Another directory, besides the working directory, that plan files may be read from. Repeatable. One that doesn't exist at startup is skipped with a warning; one that isn't a directory is an error. Requires `--store files`. See [Plans in local files](../../crates/harnx-review/README.md#plans-in-local-files). |
 | `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for the HTTP listener in OAuth mode. Requires `--auth-config`; without it the command fails at argument parsing. Local mode always binds a random loopback port. |
 | `--attachment-base` | `HARNX_REVIEW_ATTACHMENT_BASE` | None | Public base URL for plan attachments, on a host other than `--public-base`'s (HTTPS unless loopback; may have a path prefix). Without it plans list attachments but don't serve them. OAuth mode only; local mode rejects it. |
 | `--attachment-addr` | `HARNX_REVIEW_ATTACHMENT_ADDR` | `127.0.0.1:8087` | TCP bind address of the attachment listener. Requires `--attachment-base`. Give each replica on one host its own port. |
 | `--public-base` | `HARNX_REVIEW_PUBLIC_BASE` | The bound address (`http://<addr>/`) for a loopback `--addr` | Canonical external base URL (HTTPS or loopback HTTP), including subpath prefix. Required when `--addr` isn't loopback. OAuth mode only. |
 | `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `<user cache dir>/harnx-review` | Git bare cache root, the same in both modes. Falls back to `<temp dir>/harnx-review-<uid>/harnx-review` on Unix when the OS reports no user cache dir. Local filesystem only. |
 | `--web-assets` | `HARNX_REVIEW_WEB_ASSETS` | `<data_dir>/review-web-assets` | Built `review-web` assets directory (used when `index.html` exists). |
-| `--github-token-file` | `HARNX_REVIEW_GITHUB_TOKEN_FILE` | None | GitHub PAT file (mutually exclusive with App flags). |
+| `--github-token-file` | `HARNX_REVIEW_GITHUB_TOKEN_FILE` | Local mode: `<user config dir>/harnx-review/github-token`. OAuth mode: none | GitHub PAT file (mutually exclusive with App flags). |
 | `--github-app-id` | `HARNX_REVIEW_GITHUB_APP_ID` | None | GitHub App ID (requires key file). |
 | `--github-installation-id` | `HARNX_REVIEW_GITHUB_INSTALLATION_ID` | None | Optional GitHub App installation ID. Omit to resolve the installation per repository. |
 | `--github-private-key-file` | `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE` | None | Path to GitHub App PEM private key. |
@@ -1033,13 +1033,14 @@ to it. See [File store](../../crates/harnx-review/README.md#file-store). Add `--
 serve the `reviews` tools to an MCP client such as Claude Code or Codex; the agent then runs
 `harnx-review wait` to get submitted feedback. See
 [Use from an MCP client](../../crates/harnx-review/README.md#use-from-an-mcp-client-no-harnx).
-The rest of this section assumes the default `--store nats`.
+For Claude Code and Codex, the [harnx-review plugin](../../plugins/harnx-review/README.md)
+configures this. The rest of this section assumes the default `--store nats`.
 
 ```sh
 HARNX_NATS_URL=nats://nats.internal:4222 \
 HARNX_NATS_TLS=true \
 HARNX_NATS_TOKEN=... \
-HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token \
+HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx-review/github-token \
 harnx-review
 ```
 
@@ -1227,11 +1228,11 @@ Limits and requirements:
   GitHub user. Repository access plays no part, since a plan has no repository. Plan content
   comes straight from NATS, so reading a plan doesn't touch GitHub.
 - **Local mode identity.** Local mode starts without a token file, but it resolves the
-  reviewer's GitHub identity from `HARNX_REVIEW_GITHUB_TOKEN_FILE` for `reviews_link_plan`,
-  `reviews_feedback`, `reviews_reply`, `reviews_resolve`, `/api/auth/session`,
-  `GET /api/plans/{plan}/feedback` and every plan write route (comment, reply, resolve,
-  submit). Without a readable, valid token those answer 503 `github_token_unavailable` or
-  `github_identity_failed`.
+  reviewer's GitHub identity from the token file (`HARNX_REVIEW_GITHUB_TOKEN_FILE`
+  or its default) for `reviews_link_plan`, `reviews_feedback`, `reviews_reply`,
+  `reviews_resolve`, `/api/auth/session`, `GET /api/plans/{plan}/feedback` and every plan
+  write route (comment, reply, resolve, submit). Without a readable, valid token those
+  answer 503 `github_token_unavailable` or `github_identity_failed`.
 - **Tokens in logs.** The token is in the page URL's query string, and the attachment
   credential derived from it is in every attachment URL's path. Ingress, proxy and CDN access
   logs may record both; treat those logs as holding live review links until the generation

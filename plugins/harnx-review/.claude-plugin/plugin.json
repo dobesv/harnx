@@ -1,0 +1,11 @@
+{
+  "name": "harnx-review",
+  "displayName": "Harnx Review",
+  "description": "Review pushed branches and plan files in a browser and bring the comments back to the agent.",
+  "version": "0.1.0",
+  "author": {
+    "name": "harnx"
+  },
+  "repository": "https://github.com/dobesv/harnx",
+  "license": "MIT OR Apache-2.0"
+}

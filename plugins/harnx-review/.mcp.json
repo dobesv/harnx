@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "harnx-review": {
+      "command": "harnx-review",
+      "args": [
+        "--mcp-stdio",
+        "--store",
+        "files",
+        "--plan-dir",
+        "${HOME}/.claude/plans"
+      ]
+    }
+  }
+}

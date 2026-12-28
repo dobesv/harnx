@@ -1,0 +1,28 @@
+{
+  "name": "harnx-review",
+  "version": "0.1.0",
+  "description": "Review pushed branches and plan files in a browser and bring the comments back to the agent.",
+  "author": {
+    "name": "harnx"
+  },
+  "repository": "https://github.com/dobesv/harnx",
+  "license": "MIT OR Apache-2.0",
+  "skills": "./skills/",
+  "mcpServers": "./mcp.json",
+  "interface": {
+    "displayName": "Harnx Review",
+    "shortDescription": "Review branches and plans in a browser",
+    "longDescription": "Review pushed branches and plan files in a browser and bring the comments back to the agent.",
+    "developerName": "harnx",
+    "category": "Development",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Open this branch for review and address my comments.",
+      "Open this plan for review.",
+      "Set up harnx-review."
+    ]
+  }
+}
