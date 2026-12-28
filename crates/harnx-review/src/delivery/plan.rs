@@ -11,8 +11,9 @@ use super::{
 use crate::{
     plan_source::{ItemContent, PlanSource, PlanSourceError},
     reviews::{
-        model::{AnchorLocation, ReviewComment, ReviewVersion},
-        projection::{submitted_feedback, MACHINE_BYTES},
+        agent_view::{agent_view, AgentThread},
+        model::{AnchorLocation, ReviewVersion},
+        projection::MACHINE_BYTES,
     },
 };
 use futures_util::{stream, StreamExt as _};
@@ -61,8 +62,8 @@ async fn lookup_revisions(
 
 /// Item URLs of the submitted comments that anchor to a revision of a plan item.
 fn revisioned_items(committed: &ReviewVersion) -> BTreeSet<String> {
-    let (_, comments) = submitted_feedback(committed);
-    comments
+    agent_view(&committed.review)
+        .threads
         .iter()
         .filter_map(|comment| match &comment.anchor.location {
             AnchorLocation::Plan { plan } if plan.revision.is_some() => Some(plan.item_url.clone()),
@@ -128,19 +129,20 @@ pub(super) fn plan_prompt(
     plan_url: &str,
     current: &BTreeMap<String, Current>,
 ) -> String {
-    let (reviewers, comments) = submitted_feedback(committed);
+    let view = agent_view(&committed.review);
     let generation = &committed.review.generation;
     let mut head = format!(
         "Plan review submitted for {plan_url}\n{}\n\nplan_url: {plan_url}\ngeneration: {generation}\nrevision: {}\n{}",
         committed.review.url, committed.revision,
         crate::reviews::feedback::retrieval_notice(&committed.review.target, committed)
     );
-    let approvers: Vec<String> = reviewers
+    let approvers: Vec<String> = view
+        .reviewers
         .iter()
         .filter(|ready| ready.selected.is_empty())
         .map(|ready| author(&ready.author))
         .collect();
-    if comments.is_empty() {
+    if view.threads.is_empty() {
         head.push_str("\nReview submitted with no comments (approved)");
         if !approvers.is_empty() {
             let _ = write!(head, " by {}", approvers.join(", "));
@@ -160,23 +162,23 @@ pub(super) fn plan_prompt(
          plan_url {plan_url}, generation {generation}, and the comment's comment_id and version.\n"
     );
     let mut full = head.clone();
-    if comments.iter().any(has_quote) {
+    if view.threads.iter().any(has_quote) {
         let _ = writeln!(full, "\n{QUOTE_NOTICE}");
     }
-    let _ = writeln!(full, "\n{} submitted comment(s):", comments.len());
-    for comment in &comments {
+    let _ = writeln!(full, "\n{} submitted comment(s):", view.threads.len());
+    for comment in &view.threads {
         push_plan_comment(&mut full, comment, current);
     }
     full.push_str(&instructions);
     if full.len() <= MACHINE_BYTES {
         return full;
     }
-    compact::compact_plan_feedback(head, &comments, current, &instructions)
+    compact::compact_plan_feedback(head, &view.threads, current, &instructions)
 }
 
 fn push_plan_comment(
     text: &mut String,
-    comment: &ReviewComment,
+    comment: &AgentThread,
     current: &BTreeMap<String, Current>,
 ) {
     let AnchorLocation::Plan { plan } = &comment.anchor.location else {

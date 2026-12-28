@@ -3,7 +3,7 @@
 //! Submitted-only feedback, shared by native tools and HTTP clients. Pages pin the KV
 //! revision, not a freshly rendered prompt (whose plan-item lookups can change independently).
 
-use super::{model::ReviewVersion, projection::submitted_feedback};
+use super::{agent_view::agent_view, model::ReviewVersion};
 use crate::{
     error::{Error, Result},
     model::ReviewTarget,
@@ -79,13 +79,13 @@ pub(crate) fn read_feedback(
 }
 
 fn submitted_value(target: &ReviewTarget, version: &ReviewVersion) -> Result<Value> {
-    let (reviewers, comments) = submitted_feedback(version);
+    let view = agent_view(&version.review);
     let mut value = json!({
         "review_exists": true,
-        "ready": !reviewers.is_empty(),
+        "ready": !view.reviewers.is_empty(),
         "generation": version.review.generation,
-        "reviewers": reviewers,
-        "comments": comments,
+        "reviewers": view.reviewers,
+        "comments": view.threads,
         "url": version.review.url,
     });
     match target {

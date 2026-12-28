@@ -13,8 +13,8 @@ use crate::{
     model::ReviewTarget,
     plan_source::{FilePlans, PlanRoots, PlanSource, PlanSourceError, PlanUrl},
     reviews::{
-        bucket::files::FileStore, cursor::cursor, model::ReviewVersion,
-        projection::submitted_feedback, registrations::Route, ReviewStore,
+        agent_view::agent_view, bucket::files::FileStore, cursor::cursor, model::ReviewVersion,
+        registrations::Route, ReviewStore,
     },
     wait::{checked_paths, try_command_line, WaitArgs, DEFAULT_TIMEOUT_SECONDS},
     Service,
@@ -153,7 +153,7 @@ impl WaitLinks {
         review: &ReviewVersion,
     ) -> Result<()> {
         let cursor = cursor(&review.review);
-        let submitted = !submitted_feedback(review).0.is_empty();
+        let submitted = !agent_view(&review.review).reviewers.is_empty();
         let args = self.args(target, (!submitted).then(|| cursor.clone()));
         // The paths were checked when the tools were opened.
         let (vector, command) = try_command_line(&self.exe, &args).map_err(|error| {

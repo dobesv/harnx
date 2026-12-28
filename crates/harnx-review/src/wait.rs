@@ -17,7 +17,7 @@ use crate::{
     plan_source::{FilePlanSource, FilePlans, PlanSource},
     policy::RENDER_FILE_BYTES,
     reviews::{
-        bucket::files::FileStore, cursor::cursor, projection::submitted_feedback, ReviewPolicy,
+        agent_view::agent_view, bucket::files::FileStore, cursor::cursor, ReviewPolicy,
         ReviewStore, RETENTION_SECONDS,
     },
 };
@@ -225,7 +225,7 @@ impl Review {
         };
         let cursor = cursor(&version.review);
         let seen = args.since.as_ref() == Some(&cursor);
-        if seen || submitted_feedback(&version).0.is_empty() {
+        if seen || agent_view(&version.review).reviewers.is_empty() {
             return Ok(Polled::Nothing);
         }
         let plans = self.plans.as_ref().map(|plans| plans as &dyn PlanSource);
