@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Aristarchus overlapping review schedule</title>
+<style>
+body{font:15px/1.5 system-ui,sans-serif;color:#1f2933;background:#fff;max-width:1000px;margin:32px auto;padding:0 20px}
+h1{font-size:24px}h2{font-size:18px;margin-top:32px}
+svg{width:100%;height:auto;border:1px solid #d5dbe1;border-radius:6px}
+text{font:13px system-ui,sans-serif;fill:#1f2933}.s{font-size:12px;fill:#52606d}
+.a{fill:#dbeafe;stroke:#2563eb}.b{fill:#fef3c7;stroke:#b45309}.c{fill:#dcfce7;stroke:#15803d}.d{fill:#f3f4f6;stroke:#6b7280}.r{fill:#fee2e2;stroke:#b91c1c}
+.l{stroke:#52606d;stroke-width:1.5;fill:none;marker-end:url(#m)}
+</style></head><body>
+<h1>Aristarchus overlapping review schedule</h1>
+<p>Bars show order only. Widths are not measured durations. At most 8 child calls are live at once, Judges included.</p>
+<h2>Today</h2>
+<svg viewBox="0 0 960 180" role="img" aria-label="Current sequential schedule">
+<text x="10" y="35">Group Muses</text><rect class="a" x="150" y="18" width="240" height="26"/>
+<text x="10" y="70">Urania, Terpsichore</text><rect class="a" x="390" y="53" width="130" height="26"/>
+<text x="10" y="105">Calliope</text><rect class="a" x="520" y="88" width="110" height="26"/>
+<text x="10" y="140">Judges</text><rect class="b" x="630" y="123" width="190" height="26"/><text x="640" y="141">all findings at once</text>
+<rect class="d" x="820" y="123" width="120" height="26"/><text x="830" y="141">Synthesis</text>
+</svg>
+<h2>After PR 4</h2>
+<svg viewBox="0 0 960 200" role="img" aria-label="Overlapping schedule">
+<text x="10" y="35">Group Muses</text><rect class="a" x="150" y="18" width="240" height="26"/>
+<text x="10" y="70">Urania, Terpsichore</text><rect class="d" x="190" y="53" width="150" height="26"/><text x="200" y="71">early read (draft)</text><rect class="a" x="390" y="53" width="80" height="26"/><text x="400" y="71">final</text>
+<text x="10" y="105">Calliope</text><rect class="d" x="210" y="88" width="150" height="26"/><text x="220" y="106">early read (draft)</text><rect class="a" x="470" y="88" width="75" height="26"/><text x="480" y="106">final</text>
+<text x="10" y="140">Judges</text><rect class="b" x="280" y="123" width="105" height="26"/><text x="288" y="141">batch 1</text><rect class="b" x="395" y="123" width="105" height="26"/><text x="403" y="141">batch 2</text><rect class="b" x="550" y="123" width="95" height="26"/><text x="558" y="141">last batch</text>
+<rect class="c" x="650" y="123" width="120" height="26"/><text x="660" y="141">Reconcile</text><rect class="d" x="775" y="123" width="110" height="26"/><text x="785" y="141">Synthesis</text>
+<text class="s" x="10" y="182">Early reads use spare slots only. Drafts are never voted on and never count as coverage. PR 3 adds the Judge batches and Reconcile; PR 4 adds the early reads.</text>
+</svg>
+<h2>How a finding reaches the result</h2>
+<svg viewBox="0 0 960 330" role="img" aria-label="Finding and vote flow">
+<defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#52606d"/></marker></defs>
+<rect class="a" x="20" y="40" width="180" height="56"/><text x="32" y="64">Final finding published</text><text class="s" x="32" y="83">id + rev</text>
+<rect class="b" x="260" y="40" width="190" height="56"/><text x="272" y="64">Batch to each Judge</text><text class="s" x="272" y="83">up to 25 findings</text>
+<rect class="b" x="510" y="40" width="190" height="56"/><text x="522" y="64">Vote page prepended</text><text class="s" x="522" y="83">vote copies the rev judged</text>
+<rect class="c" x="510" y="150" width="190" height="56"/><text x="522" y="174">Three votes on</text><text x="522" y="192">the current rev?</text>
+<rect class="c" x="760" y="150" width="180" height="56"/><text x="772" y="174">Count consensus</text><text class="s" x="772" y="193">rules unchanged</text>
+<rect class="r" x="260" y="150" width="190" height="56"/><text x="272" y="174">Vote missing or stale</text><text class="s" x="272" y="193">ask that Judge again, once</text>
+<rect class="r" x="260" y="255" width="190" height="56"/><text x="272" y="279">Record a gap</text><text class="s" x="272" y="298">partial, never APPROVE</text>
+<rect class="a" x="20" y="150" width="180" height="56"/><text x="32" y="174">Evidence repaired</text><text class="s" x="32" y="193">rev + 1, old votes stale</text>
+<path class="l" d="M200 68H258"/><path class="l" d="M450 68H508"/><path class="l" d="M605 96V148"/>
+<path class="l" d="M700 178H758"/><text class="s" x="715" y="170">yes</text>
+<path class="l" d="M510 178H452"/><text class="s" x="473" y="170">no</text>
+<path class="l" d="M355 150V98"/><path class="l" d="M355 206V253"/><text class="s" x="363" y="235">still missing</text>
+<path class="l" d="M110 150V98"/>
+</svg>
+</body></html>
