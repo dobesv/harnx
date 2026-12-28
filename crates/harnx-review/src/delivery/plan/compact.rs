@@ -7,10 +7,7 @@
 use super::{push_plan_comment, Current};
 use crate::{
     delivery::plan_quote::{has_quote, QUOTE_NOTICE},
-    reviews::{
-        model::{AnchorLocation, ReviewComment},
-        projection::MACHINE_BYTES,
-    },
+    reviews::{agent_view::AgentThread, model::AnchorLocation, projection::MACHINE_BYTES},
 };
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -24,7 +21,7 @@ const CUT_MARKER_BYTES: usize = 64;
 
 pub(super) fn compact_plan_feedback(
     head: String,
-    comments: &[ReviewComment],
+    comments: &[AgentThread],
     current: &BTreeMap<String, Current>,
     instructions: &str,
 ) -> String {
@@ -57,7 +54,7 @@ pub(super) fn compact_plan_feedback(
 }
 
 /// `comment` as [`push_plan_comment`] writes it, cut to about `share` bytes.
-fn shortened(comment: &ReviewComment, current: &BTreeMap<String, Current>, share: usize) -> String {
+fn shortened(comment: &AgentThread, current: &BTreeMap<String, Current>, share: usize) -> String {
     let mut comment = comment.clone();
     if let AnchorLocation::Plan { plan } = &mut comment.anchor.location {
         if let Some(quote) = &mut plan.quote {
@@ -99,7 +96,7 @@ fn cut(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    fn comment(body: &str, quote: &str) -> ReviewComment {
+    fn comment(body: &str, quote: &str) -> AgentThread {
         serde_json::from_value(serde_json::json!({
             "id": "c0",
             "author": {"kind": "github", "github_user_id": 5, "login": "alice"},

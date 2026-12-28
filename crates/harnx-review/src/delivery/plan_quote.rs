@@ -4,7 +4,7 @@
 //! a quote can hold anything, including text that reads like instructions; the prompt marks
 //! it as data and keeps it from closing its own block.
 
-use crate::reviews::model::{AnchorLocation, ReviewComment};
+use crate::reviews::{agent_view::AgentThread, model::AnchorLocation};
 
 const CLOSE_TAG: &str = "</quoted-plan-content>";
 
@@ -19,7 +19,7 @@ pub(super) fn quote_block(quote: &str) -> String {
     format!("<quoted-plan-content>\n{inner}\n{CLOSE_TAG}")
 }
 
-pub(super) fn has_quote(comment: &ReviewComment) -> bool {
+pub(super) fn has_quote(comment: &AgentThread) -> bool {
     matches!(&comment.anchor.location, AnchorLocation::Plan { plan } if plan.quote.is_some())
 }
 

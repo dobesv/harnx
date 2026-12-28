@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
+    agent_view::agent_view,
     conflict,
     idempotency::Idempotency,
     model::{
@@ -150,18 +151,7 @@ fn thread_comment<'a>(
     Ok(comment)
 }
 fn check_submitted(doc: &ReviewDoc, id: &str, required: bool) -> Result<()> {
-    if required
-        && !doc.reviewers.iter().any(|(user, ready)| {
-            ready.selected.iter().any(|item| {
-                item.id == id
-                    && doc.comments.iter().any(|c| {
-                        c.id == id
-                            && c.content_version == item.content_version
-                            && c.author.owns(*user)
-                    })
-            })
-        })
-    {
+    if required && !agent_view(doc).threads.iter().any(|thread| thread.id == id) {
         return Err(Error::new(
             axum::http::StatusCode::NOT_FOUND,
             "comment_not_submitted",

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::model::{ReviewAuthor, ReviewComment, ReviewVersion, ReviewerReady, SubmittedReview};
-use super::ReviewStore;
+use super::{
+    agent_view::agent_view,
+    model::{ReviewVersion, SubmittedReview},
+    ReviewStore,
+};
 use crate::{
     error::Result,
     model::{Repository, ReviewTarget},
@@ -46,60 +49,12 @@ pub(crate) fn submitted_projection(
         generation: None,
     };
     if let Some(version) = version {
-        let (reviewers, comments) = submitted_feedback(&version);
+        let view = agent_view(&version.review);
         result.generation = Some(version.review.generation);
         result.url = version.review.url;
-        result.reviewers = reviewers;
-        result.comments = comments;
+        result.reviewers = view.reviewers;
+        result.comments = view.threads;
         result.ready = !result.reviewers.is_empty();
     }
     result
-}
-
-/// Each reviewer whose whole ready selection resolves, with the comments it selects, in
-/// reviewer order. Shared by pushed-head and plan submit delivery.
-pub(crate) fn submitted_feedback(
-    version: &ReviewVersion,
-) -> (Vec<ReviewerReady>, Vec<ReviewComment>) {
-    let mut reviewers = Vec::new();
-    let mut comments = Vec::new();
-    for ready in version.review.reviewers.values() {
-        // Validate the complete selection before exposing any of an author's ready feedback.
-        let selected: Option<Vec<_>> = ready
-            .selected
-            .iter()
-            .map(|item| {
-                version
-                    .review
-                    .comments
-                    .iter()
-                    .find(|comment| {
-                        comment.id == item.id
-                            && comment.content_version == item.content_version
-                            && same_author(&comment.author, &ready.author)
-                    })
-                    .cloned()
-            })
-            .collect();
-        if let Some(selected) = selected {
-            comments.extend(selected);
-            reviewers.push(ready.clone());
-        }
-    }
-    (reviewers, comments)
-}
-fn same_author(left: &ReviewAuthor, right: &ReviewAuthor) -> bool {
-    match (left, right) {
-        (
-            ReviewAuthor::Github {
-                github_user_id: left,
-                ..
-            },
-            ReviewAuthor::Github {
-                github_user_id: right,
-                ..
-            },
-        ) => left == right,
-        _ => false,
-    }
 }

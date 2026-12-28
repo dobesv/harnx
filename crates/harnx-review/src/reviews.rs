@@ -2,6 +2,7 @@
 
 //! Shared current-state reviews. Storage revisions are concurrency tokens, never delivery cursors.
 
+pub mod agent_view;
 pub mod api;
 pub mod bucket;
 pub mod cursor;

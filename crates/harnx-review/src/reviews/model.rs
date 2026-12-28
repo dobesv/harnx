@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::agent_view::AgentThread;
 use crate::model::{FileEntry, FileRequest, Quote, Repository, ReviewTarget, Side, Snapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -464,7 +465,7 @@ pub struct SubmittedReview {
     pub review_exists: bool,
     pub ready: bool,
     pub reviewers: Vec<ReviewerReady>,
-    pub comments: Vec<ReviewComment>,
+    pub comments: Vec<AgentThread>,
     pub url: String,
     pub generation: Option<String>,
 }

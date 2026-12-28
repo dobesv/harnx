@@ -13,7 +13,8 @@ use crate::{
     model::ReviewTarget,
     plan_source::PlanSource,
     reviews::{
-        model::{AnchorLocation, ReviewAuthor, ReviewComment, ReviewVersion, SubmittedReview},
+        agent_view::AgentThread,
+        model::{AnchorLocation, ReviewAuthor, ReviewVersion, SubmittedReview},
         projection::{submitted_projection, MACHINE_BYTES},
         registrations::{Registration, Registrations, Route},
     },
@@ -391,7 +392,7 @@ fn full_prompt(review: &SubmittedReview, repo_id: u64) -> String {
     text
 }
 
-fn push_comment(text: &mut String, comment: &ReviewComment) {
+fn push_comment(text: &mut String, comment: &AgentThread) {
     let anchor = &comment.anchor;
     let git = anchor.git();
     let path = match &anchor.location {
