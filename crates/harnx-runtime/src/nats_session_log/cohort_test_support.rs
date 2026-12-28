@@ -1,13 +1,13 @@
 //! Broker and metadata helpers shared by the cohort append and read tests.
 
-use super::fenced_tests::user;
+pub(crate) use super::fenced_tests::user;
 use super::location::{resolve, Freshness, LogLocation};
 use super::*;
 use crate::nats_session_metadata::{
     metadata_key, recorded_session_log_location, SessionInitializer, SessionMetadata,
     SessionMetadataStore, SESSION_LOG_NAMESPACE,
 };
-use crate::nats_test_common::{spawn_nats_server, NatsServerHandle};
+use crate::nats_test_common::{spawn_configured_nats_server, spawn_nats_server, NatsServerHandle};
 use crate::session_log_layout::{CohortLocation, SessionLogLayout};
 use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use async_nats::jetstream::Context;
@@ -348,6 +348,53 @@ pub(crate) async fn subscribe_registered(
         .expect("the server echoes within the read timeout")
         .expect("the connection stays open");
     subscription
+}
+
+/// The JetStream domain of a [`broker_without_leader_for`] a stream.
+pub(crate) const LEADERLESS_DOMAIN: &str = "sweep";
+/// Where that broker diverts requests for the stream's info.
+const REDIRECTED: &str = "tests.redirected";
+
+/// `reply` as a replica of a stream with no leader gives it, when it is a
+/// stream's info; a refusal passes unchanged.
+fn as_a_replica_without_leader(reply: &[u8]) -> bytes::Bytes {
+    let mut info: serde_json::Value = serde_json::from_slice(reply).unwrap();
+    if info.get("config").is_some() {
+        info["cluster"] = serde_json::json!({ "name": "lost-leader" });
+        info["state"]["messages"] = 0.into();
+    }
+    serde_json::to_vec(&info).unwrap().into()
+}
+
+/// A broker on which every `STREAM.INFO` request for `stream` is answered as
+/// a replica that lost the stream's messages would while no leader is
+/// elected: from its own store, naming no leader. A `mappings` rule diverts
+/// the requests to a forwarder. The API of [`LEADERLESS_DOMAIN`] is left
+/// alone.
+// qual:test_helper
+pub(crate) async fn broker_without_leader_for(stream: &str) -> Option<(NatsServerHandle, Context)> {
+    let api = format!("STREAM.INFO.{stream}");
+    let config = format!(
+        "jetstream: {{ domain: {LEADERLESS_DOMAIN} }}\nmappings: {{ \"$JS.API.{api}\": \"{REDIRECTED}\" }}"
+    );
+    let server = spawn_configured_nats_server(&config).await.unwrap()?;
+    let client = async_nats::connect(server.url()).await.unwrap();
+    use futures_util::StreamExt;
+    let mut requests = subscribe_registered(&client, REDIRECTED).await;
+    let forwarder = client.clone();
+    tokio::spawn(async move {
+        let target = format!("$JS.{LEADERLESS_DOMAIN}.API.{api}");
+        while let Some(request) = requests.next().await {
+            let Ok(reply) = forwarder.request(target.clone(), request.payload).await else {
+                return;
+            };
+            if let Some(reply_to) = request.reply {
+                let answer = as_a_replica_without_leader(&reply.payload);
+                let _ = forwarder.publish(reply_to, answer).await;
+            }
+        }
+    });
+    Some((server, jetstream::new(client)))
 }
 
 /// Where a broker started with [`refusing_consumers_on`]'s config diverts

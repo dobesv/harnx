@@ -2,7 +2,7 @@ use super::*;
 use crate::nats_test_common::spawn_nats_server;
 use harnx_core::message::{MessageContent, MessageRole};
 
-pub(super) fn user(text: &str) -> SessionLogEntry {
+pub(crate) fn user(text: &str) -> SessionLogEntry {
     SessionLogEntry::Message {
         id: None,
         role: MessageRole::User,

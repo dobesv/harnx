@@ -455,6 +455,25 @@ pub async fn open_lease_bucket(
         .ok()
 }
 
+/// [`open_lease_bucket`], telling a bucket that doesn't exist, which is
+/// `None` and means no worker has ever taken a lease on this cluster, from
+/// one that couldn't be opened, which is an error.
+pub(crate) async fn find_lease_bucket(
+    jetstream: &jetstream::Context,
+    config: &NatsLeaseConfig,
+) -> Result<Option<kv::Store>> {
+    let opened = harnx_metrics::time_nats_operation(
+        "kv_bucket_open",
+        jetstream.get_key_value(&config.bucket),
+    );
+    match opened.await {
+        Ok(bucket) => Ok(Some(bucket)),
+        Err(error) if crate::nats_admin::kv_bucket_missing(&error) => Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to open NATS lease bucket '{}'", config.bucket)),
+    }
+}
+
 /// Read the worker currently holding a session's lease, without acquiring it.
 ///
 /// `Ok(None)` means nobody holds the session: the key expired because its
@@ -471,6 +490,26 @@ pub async fn lease_holder_in(
     })
 }
 
+/// Whether a worker holds a session's lease, as the bucket's leader has it.
+/// [`lease_holder_in`] can be answered by a replica that hasn't applied a
+/// lease taken a moment ago. This waits out a leader election, so its answer
+/// can take as long as [`leader_reads::retry_transient`] retries.
+///
+/// [`leader_reads::retry_transient`]: harnx_nats_common::leader_reads::retry_transient
+pub(crate) async fn leader_says_held(
+    bucket: &kv::Store,
+    config: &NatsLeaseConfig,
+    session_id: &str,
+) -> Result<bool> {
+    use harnx_nats_common::leader_reads;
+    let key = config.key_for_session(session_id);
+    let read = leader_reads::retry_transient(|| leader_reads::entry(bucket, &key));
+    let entry = harnx_metrics::time_nats_operation("lease_get", read)
+        .await
+        .with_context(|| format!("Failed to read NATS lease for session '{session_id}'"))?;
+    Ok(entry.is_some_and(|entry| entry.operation == kv::Operation::Put))
+}
+
 /// Check whether a worker currently holds the session lease without acquiring
 /// or mutating it. A missing lease bucket means no session can currently be
 /// leased on this cluster.
@@ -479,18 +518,8 @@ pub async fn session_has_active_lease(
     session_id: &str,
 ) -> Result<bool> {
     let config = NatsLeaseConfig::default();
-    let bucket = match harnx_metrics::time_nats_operation(
-        "kv_bucket_open",
-        jetstream.get_key_value(&config.bucket),
-    )
-    .await
-    {
-        Ok(bucket) => bucket,
-        Err(error) if crate::nats_admin::kv_bucket_missing(&error) => return Ok(false),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Failed to open NATS lease bucket '{}'", config.bucket));
-        }
+    let Some(bucket) = find_lease_bucket(jetstream, &config).await? else {
+        return Ok(false);
     };
     Ok(lease_holder_in(&bucket, &config, session_id)
         .await?

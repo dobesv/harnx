@@ -53,7 +53,7 @@ pub(super) fn transient_cohort_publish(error: &PublishError) -> bool {
 /// A publish of entry 1 worth repeating unchanged: what `transient_cohort_publish`
 /// accepts, or stream-not-found, which is how a server that has not yet learned of
 /// a stream this handle just looked up or created answers.
-pub(super) fn transient_first_publish(error: &PublishError) -> bool {
+pub(crate) fn transient_first_publish(error: &PublishError) -> bool {
     transient_cohort_publish(error) || error.kind() == PublishErrorKind::StreamNotFound
 }
 

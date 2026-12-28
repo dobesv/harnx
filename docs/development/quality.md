@@ -49,6 +49,12 @@ metric target pins its ceiling (`max_function_lines=80`).
 `// qual:test_helper` mark a function used only from outside its crate or only
 from tests, which rustqual otherwise reports as dead code.
 
+Neither marker works on a public type that only tests use so far, such as a
+library API that lands before its first caller. The `dead_type` findings go
+away, but the marker is reported as stale. Put `#[allow(dead_code)]` on the
+type instead, with a comment that says what will use it. Nothing reports that
+attribute as stale, so remove it when the first caller lands.
+
 rustqual treats only an exact `#[cfg(test)]` as test code. A module gated with
 `#[cfg(all(test, unix))]` is analysed as production code, so its helpers'
 `unwrap`s and test-only calls are reported. Write that gate as two attributes,

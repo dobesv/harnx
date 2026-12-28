@@ -201,6 +201,7 @@ impl SessionMetadata {
             worker_fence_token: 0,
             worker_projection: None,
         };
+        super::session_listeners::store_listeners(&mut metadata, initializer.listeners);
         if log_layout == SessionLogLayout::Cohort {
             super::session_log::record_cohort_location(&mut metadata);
         }

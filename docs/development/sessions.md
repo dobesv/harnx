@@ -560,6 +560,93 @@ constraints (such as sub-agent parent inheritance), `NatsSession::new_with_resol
 a winner recovered after a create error—before repairing activity or opening a
 creation-capable transcript.
 
+### Following a session from another process
+
+A process other than the one that sends the prompts can follow a session and
+pick up where it left off. It registers a listener, gets a notice when a worker
+starts running the session, and reads the session with `SessionFollower`
+(`harnx-runtime/src/session_follower.rs`). A notice is empty and only means
+"look at this session", so a process can also send itself one with
+`session_notices::publish`.
+
+Upgrade the workers before you register listeners, because older ones send no
+notices. Then register:
+
+- For a new session, call `SessionInitializer::with_listener`, so the listener
+  is in the first metadata record. It does nothing if the session already
+  exists.
+- For an existing session, call `add_session_listener` on the metadata store,
+  then send a notice with `publish`. A run may already be going without one for
+  you, and yours brings the session into the loop below, even if you crash
+  next. Both calls are safe to repeat.
+
+Pull the notices from `session_notices::consumer`. Give it and `publish` the
+cluster's configured `replicas`, because whoever creates the stream first
+decides how many copies it has. For each notice:
+
+1. Read the session key with `session_notices::storage_key_of`, and take a lock
+   on that session that expires if you crash, such as a lease. Renew it while you
+   follow. If the session is already being followed, by another process or by
+   yours, nak the notice with a delay and stop here. Don't ack it: if the one
+   following crashes, this may be the only notice left.
+2. Open a follower at the position saved for the session. The default position
+   reads the whole log.
+3. Call `next()` until it returns `FollowItem::Idle`. Save `position()` each
+   time you have dealt with an entry. A `Live` item is a preview: replace it
+   with the entry that follows. Meanwhile, send a progress ack every 10 seconds
+   or so.
+4. Save `position()`, ack the notice and release the lock.
+
+Ack only after `Idle`, or once you know that the session is gone. A worker sends
+one notice for each time it takes the session's lease, not one for each prompt.
+It runs queued prompts under the same lease, and sometimes acts on an approval
+under it too. So don't stop for good at the end of a reply or at a request for
+approval. While nobody approves, the worker lets go and the follower returns
+`Idle`. An approval an hour later starts a run with a notice of its own.
+
+A notice that isn't acked comes back 30 seconds after its delivery or last
+progress ack, for up to 7 days, so when in doubt leave it unacked. A newer
+notice for the same session replaces it, and then only the newer one comes back.
+
+When you can't get to `Idle`, do one of these, then release the lock:
+
+- **You have to stop early**, for a time limit or a shutdown. Save the position,
+  send a fresh notice with `publish`, then ack the old one. A nak isn't enough,
+  because it does nothing once a newer notice has replaced the old one. If
+  `publish` fails, leave the old notice unacked. Before a shutdown, stop pulling
+  notices first, so that another process gets the fresh one.
+- **`open` or `next()` fails with `LogEndedError`.** The session was deleted, or
+  deleted and created again, and the saved position is useless. Look up its
+  record with `SessionMetadataStore::get`. If there is none, ack the notice and
+  forget the session. If there is one, it may not have your listener, so add it
+  again, and start from the default position. If that fails too, the deletion may
+  still be going on: leave the notice unacked.
+- **They fail with another error.** That can be a deleted session too. A session
+  with a stream of its own fails with stream-not-found once deleted, and so can
+  any deleted session opened at the default position. Look up the record. If
+  there is none, ack and forget. If there is one, or the lookup fails, leave the
+  notice unacked. An existing session with no entries may have no log yet and
+  fail like this. That is fine, because its first prompt sends a notice.
+
+Limits to plan for:
+
+- Notices are best effort. One can fail to be sent, and an activation that fails
+  before its run starts sends none. Nor does a `Cancel` written to a session that
+  no worker holds. So send yourself a notice for each of your sessions now and
+  then.
+- A handoff's new session has no listener.
+- `next()` can wait without end, for example on a stuck consumer, so set a time
+  limit. Keep it well under the 7 days after which a notice expires, but long
+  enough for an idle check to finish, as `FollowItem::Idle` describes.
+- A session with a stream of its own (`FollowedLog::Legacy`), deleted and
+  created again with another, counts as the same log, so its entries up to the
+  saved position are skipped. To notice, read the record's `created_at` before
+  you open the follower and save it with the position. When it has changed, start
+  from the default position.
+- A listener can have about 1,000 unacked notices at once, NATS's default. Beyond
+  that it gets no new ones until it acks some. Sessions being followed and
+  notices waiting after a nak both count.
+
 ## Durable vs Advisory Event Contract
 
 `SessionLogEntry` (`harnx-core/src/session.rs`) is durable and persisted to NATS JetStream.

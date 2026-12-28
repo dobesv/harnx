@@ -27,6 +27,7 @@ mod initializer;
 mod model;
 mod read_state;
 pub mod run_limits;
+mod session_listeners;
 mod session_log;
 mod session_properties;
 mod store;
@@ -53,6 +54,9 @@ pub use read_state::SessionReadState;
 pub use run_limits::{
     CallTimeoutOverride, EffectiveDeadline, InvocationEdgeKind, InvocationIdentity,
     ParentInvocationLink, RunIdentity, RunLimitsError, RunLimitsPolicySource, RunLimitsRecord,
+};
+pub use session_listeners::{
+    session_listeners, validate_listener_name, SESSION_LISTENERS_NAMESPACE,
 };
 pub(crate) use session_log::recorded_session_log_location;
 pub(crate) use session_log::{recorded_log_to_close, RecordedLog};

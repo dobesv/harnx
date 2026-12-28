@@ -79,9 +79,11 @@ use cohort::Appended;
 pub(crate) use cohort::{list_cohort_prefixes, prefix_tail};
 #[cfg(test)]
 pub(crate) use cohort::{CohortPrefixes, PrefixTail};
-pub(crate) use conflict::{is_sequence_conflict, TailConflict};
-pub(crate) use ended::{log_ended, LogEnded, LogEndedError};
-pub(crate) use follow::{Followed, FollowedLog};
+pub(crate) use conflict::{is_sequence_conflict, transient_first_publish, TailConflict};
+pub(crate) use ended::log_ended;
+pub use ended::{LogEnded, LogEndedError};
+pub use follow::FollowedLog;
+pub(crate) use follow::{Followed, Follower};
 pub use held_view::{hold_log_view, HeldLogView};
 use location::{resolve, Freshness, LogLocation};
 

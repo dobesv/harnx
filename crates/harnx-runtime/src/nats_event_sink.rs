@@ -28,6 +28,7 @@ use std::time::Duration;
 mod isolation;
 pub use isolation::LiveEventState;
 mod observer;
+pub(crate) use observer::subscribe;
 pub use observer::SessionObserver;
 
 const CONTROL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);

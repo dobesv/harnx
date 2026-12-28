@@ -160,6 +160,29 @@ Harnx automatically manages the following JetStream resources:
   create new sessions. Sessions created earlier for an agent whose name is
   only too long keep working.
 - **A2A event stream**: `HARNX_A2A_TASK_EVENTS` (`a2a.tasks.>`) uses finite 128 MiB Limits/DiscardNew storage, configured replicas, checkpoint cleanup and coordinated session GC. No event TTL or silent eviction. See [A2A replica operations](../a2a-operations.md) for supported versions, budgets, permissions and rollout.
+- **Session notice stream**: `HARNX_SESSION_NOTICES` (Subjects:
+  `harnx.session_notices.<listener>.<storage key>`) tells a listener that a run
+  of a session started. A notice has no content. The stream keeps only the
+  newest notice for each listener and session, for up to 7 days. A session's
+  listeners are named in its metadata record, in the reserved
+  `dev.harnx.session_listeners` extension. Generic extension APIs cannot
+  replace or delete it, and redacted HTTP session metadata omits it. The stream
+  is created when first needed, by a worker or a listening process, with the
+  `replicas` count that process was given. See
+  [Following a session from another process](../development/sessions.md#following-a-session-from-another-process).
+  If your NATS users have restricted permissions:
+  - Workers open or create the stream and publish to it:
+    `$JS.API.STREAM.INFO.HARNX_SESSION_NOTICES`,
+    `$JS.API.STREAM.CREATE.HARNX_SESSION_NOTICES` and
+    `harnx.session_notices.>`.
+  - A listening process opens or creates the stream too, creates the consumer
+    named after its listener, and pulls and acks notices. It publishes to the
+    same two stream subjects,
+    `$JS.API.CONSUMER.CREATE.HARNX_SESSION_NOTICES.<listener>.>`,
+    `$JS.API.CONSUMER.MSG.NEXT.HARNX_SESSION_NOTICES.<listener>`,
+    `$JS.ACK.HARNX_SESSION_NOTICES.<listener>.>` and, for the notices it sends
+    itself, `harnx.session_notices.<listener>.*`. It also subscribes to
+    `_INBOX.>`. Reading the sessions takes further permissions.
 - **Object Store**: `harnx_attachments` stores binary attachment payloads under
   session-scoped object names. Conversation entries contain only `cid:`
   references; workers hydrate the matching blobs into their local
@@ -214,6 +237,7 @@ count (`None` means 1, no HA):
     of their own (`SESSION_<sha256(id)>`)
   - Cluster activation stream (`WORK_NOTIFY_<cluster>`)
   - A2A task events (`HARNX_A2A_TASK_EVENTS`)
+  - Session notices (`HARNX_SESSION_NOTICES`)
 - **Do not honour `replicas` (by design)**:
   - Local activation stream (`LOCAL_WORK_NOTIFY_V2`) — intentionally R1
     (single-node by design; frontend-local)

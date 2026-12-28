@@ -12,6 +12,7 @@ use super::control::{control_subject, SessionControlHandler};
 use super::daemon::{SessionActivate, SessionActivationRoute, WorkerActivationMode};
 use super::daemon_background::BackgroundServices;
 use super::execution_control::{FinishCause, WorkerExecution};
+use super::listener_notices::send_listener_notices;
 use super::server_reconciler::{Claimed, ServerReconciler};
 use crate::config::{ConfigLock, GlobalConfig};
 use crate::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease};
@@ -829,6 +830,8 @@ impl WorkerRuntime {
         let (agent, control) = self
             .prepare_controlled_agent(&activation, &lease, control, &mut delivery)
             .await?;
+        // The lease is held, so whoever gets a notice sees a running session.
+        send_listener_notices(&self.jetstream, self.lease.replicas, &agent.metadata);
         self.wait_activation_pause(
             self.activation_faults
                 .as_deref()

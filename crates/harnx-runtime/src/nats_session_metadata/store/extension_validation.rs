@@ -24,7 +24,8 @@ pub(super) fn validate_mutable_namespace(namespace: &str) -> Result<()> {
         namespace != harnx_core::execution_context::EXECUTION_CONTEXT_NAMESPACE
             && namespace != super::super::TOOL_CONTEXT_NAMESPACE
             && namespace != super::super::SESSION_PROPERTIES_NAMESPACE
-            && namespace != super::super::SESSION_LOG_NAMESPACE,
+            && namespace != super::super::SESSION_LOG_NAMESPACE
+            && namespace != super::super::SESSION_LISTENERS_NAMESPACE,
         "extension namespace '{namespace}' is reserved for Harnx-managed session state"
     );
     Ok(())
