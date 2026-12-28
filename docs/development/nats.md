@@ -116,7 +116,7 @@ too.
 `get_or_create_stream` looks the stream up before creating it, so several
 processes creating the same new cohort stream through different servers hit
 this often (3 of 9 in one measurement on nats-server 2.15). The cohort layer
-(`RequestTimeouts` in `crates/harnx-runtime/src/nats_session_log/cohort.rs`)
+(`RequestTimeouts` in `crates/harnx-runtime/src/stream_request_timeouts.rs`)
 bounds the first lookup and create at 2 seconds and retries, doubling the
 bound after each attempt that timed out, up to 8 seconds, all within the
 15-second recovery window. The retry's lookup is answered because the stream
@@ -127,6 +127,9 @@ bound where it was, so a lookup dropped after it is still cut off at 2
 seconds. Sending the create first would avoid the lookup, but the server
 re-proposes the assignment to the meta group for every equal create, which
 would make every session start a write to the meta log.
+
+The session notice stream (`session_notices::ensure`) opens its stream with
+the same `RequestTimeouts`.
 
 Any other `STREAM.INFO` that races a stream's creation has the same gap and
 waits the client's full timeout. Bound it the same way if it can run while
@@ -143,6 +146,12 @@ inside `leader_reads::retry_transient` so a leader election isn't a failure.
 [Recovery contract and shared implementation](../nats/recovery.md#recovery-contract-and-shared-implementation).
 
 ### Following a session's log
+
+Outside the crate, follow a session through `SessionFollower`
+(`session_follower.rs`). It reopens a lost consumer and reports when the
+session is idle. See
+[Following a session from another process](sessions.md#following-a-session-from-another-process).
+The rest of this section covers what it is built on.
 
 Open a long-lived consumer on one session's log only through
 `NatsSessionLog::follow_after` (`nats_session_log/follow.rs`), never by

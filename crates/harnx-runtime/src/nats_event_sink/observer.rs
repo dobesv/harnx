@@ -21,12 +21,13 @@ pub struct SessionObserver {
     pending: Option<AdvisoryEnvelope>,
 }
 
-/// Subscribe to the session's advisories before its cut is captured.
-async fn subscribe(
+/// Subscribe to the session's advisories. Do it before capturing the session's
+/// cut or opening its log.
+pub(crate) async fn subscribe(
     jetstream: &async_nats::jetstream::Context,
     storage_key: &str,
 ) -> Result<async_nats::Subscriber> {
-    // Use the cut reader's connection: its later STREAM.INFO round trip
+    // Use the log reader's connection: its later round trip to JetStream
     // must follow SUB on the broker, even if callers own other clients.
     // flush alone writes bytes; it is not a server acknowledgment.
     let client = jetstream.client();

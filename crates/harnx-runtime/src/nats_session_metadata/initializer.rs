@@ -6,6 +6,7 @@ use crate::session_log_layout::SessionLogLayout;
 use anyhow::Result;
 use harnx_core::agent_config::AgentVariables;
 use harnx_core::cid_url::SessionRef;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionInitializer {
@@ -18,6 +19,9 @@ pub struct SessionInitializer {
     /// Properties a new session starts with: those a sub-agent session
     /// inherits from the session that started it.
     pub properties: SessionProperties,
+    /// Who is told when a worker runs the new session. Sub-agent sessions do
+    /// not inherit these.
+    pub(super) listeners: BTreeSet<String>,
     /// Set when this session is being created as a sub-agent child, so its
     /// metadata records the parent invocation that created it.
     pub parent: Option<ParentLink>,
@@ -65,6 +69,7 @@ impl SessionInitializer {
             overrides: SessionOverrides::default(),
             tool_context: ToolContext::default(),
             properties: SessionProperties::default(),
+            listeners: BTreeSet::new(),
             parent: None,
             creation_invocation: None,
             metadata_patch: None,
@@ -132,6 +137,17 @@ impl SessionInitializer {
     pub fn with_properties(mut self, properties: SessionProperties) -> Self {
         self.properties = properties;
         self
+    }
+
+    /// Record a listener in the session's first record, so it is there before
+    /// any worker can run the session. This does nothing if the session
+    /// already exists: use
+    /// [`add_session_listener`](super::SessionMetadataStore::add_session_listener)
+    /// for that.
+    pub fn with_listener(mut self, name: &str) -> Result<Self> {
+        super::validate_listener_name(name)?;
+        self.listeners.insert(name.to_string());
+        Ok(self)
     }
 
     /// Supply trusted child state before the first KV create. Public metadata

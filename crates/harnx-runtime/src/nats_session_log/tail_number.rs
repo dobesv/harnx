@@ -6,11 +6,13 @@
 use super::by_layout::off_stack;
 use super::cohort;
 use super::existing::Existing;
+use super::follow::FollowedLog;
 use super::location::{resolve, Freshness, LogLocation};
 use super::NatsSessionLog;
 use crate::session_log_layout::CohortLocation;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use async_nats::jetstream::stream::Stream;
+use harnx_nats_common::leader_reads::answered_by_leader;
 
 impl NatsSessionLog {
     /// The number of the log's newest entry, 0 for a log that holds none.
@@ -54,6 +56,44 @@ impl NatsSessionLog {
             Existing::Cohort(fresh) if fresh == cached => Ok(0),
             Existing::Cohort(fresh) => self.cohort_tail_number(fresh).await,
         }
+    }
+
+    /// The number of the newest entry in `followed`, the log a follower was
+    /// on. Unlike [`Self::tail_number_async`], this doesn't answer for
+    /// another log the session has had since: it finds the log as
+    /// [`Self::follow_after`] does with `same_as`, and fails as that does
+    /// when the session was deleted, or deleted and created again. The one
+    /// exception is a legacy session created again as a legacy one. Nothing
+    /// tells the two logs apart, so this answers for the new one.
+    ///
+    /// The answer always comes from the stream's leader. A legacy stream that
+    /// has none right now is an error.
+    pub(crate) async fn tail_number_of(&self, followed: &FollowedLog) -> Result<u64> {
+        off_stack(|| self.followed_tail_number(followed)).await
+    }
+
+    async fn followed_tail_number(&self, followed: &FollowedLog) -> Result<u64> {
+        let location = match self.existing_same_as(Some(followed)).await? {
+            Existing::Legacy(stream) => {
+                // Without a leader, a replica that may lack the last entries
+                // answers from its own store.
+                ensure!(
+                    answered_by_leader(stream.cached_info().cluster.as_ref()),
+                    "The JetStream log stream '{}' of session '{}' has no leader",
+                    self.stream_name,
+                    self.session_id
+                );
+                return Ok(last_sequence(&stream));
+            }
+            Existing::Cohort(location) => location,
+        };
+        let tail = self.cohort_tail_number(location).await?;
+        if tail == 0 {
+            // Deleting a session purges its entries, and that may have
+            // happened since the record was read. By then the record says so.
+            self.existing_same_as(Some(followed)).await?;
+        }
+        Ok(tail)
     }
 
     /// The tail at an open cohort location.

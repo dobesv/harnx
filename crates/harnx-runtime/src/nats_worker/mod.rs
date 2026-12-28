@@ -41,6 +41,7 @@ mod daemon_runtime;
 mod daemon_session_exec;
 mod daemon_turn_input;
 mod diagnostics;
+mod listener_notices;
 mod operator_tools;
 mod remote_cleanup;
 pub mod server_reconciler;

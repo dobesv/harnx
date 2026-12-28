@@ -38,7 +38,8 @@ pub struct RedactedSessionMetadata {
     pub variables: BTreeMap<String, VariableStatus>,
     pub activity: Option<SessionActivity>,
     /// Namespaced client-visible state. The private execution-context,
-    /// tool-context and session-log namespaces are always removed.
+    /// tool-context, session-log and session-listener namespaces are always
+    /// removed.
     pub extensions: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_contexts: Option<Vec<RedactedRepositoryContext>>,
@@ -92,6 +93,7 @@ impl RedactedSessionMetadata {
         extensions.remove(harnx_core::execution_context::EXECUTION_CONTEXT_NAMESPACE);
         extensions.remove(super::TOOL_CONTEXT_NAMESPACE);
         extensions.remove(super::SESSION_LOG_NAMESPACE);
+        extensions.remove(super::SESSION_LISTENERS_NAMESPACE);
         Self {
             schema_version: record.metadata.schema_version,
             session_id: record.metadata.session_id,

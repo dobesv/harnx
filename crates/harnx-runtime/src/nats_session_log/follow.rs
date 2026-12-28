@@ -24,6 +24,7 @@ use async_nats::jetstream::consumer::{
 use async_nats::jetstream::stream::Stream;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 
 /// One entry of a followed log.
 pub(crate) struct Followed {
@@ -42,9 +43,10 @@ pub(crate) struct Follower {
     ended: bool,
 }
 
-/// The log a follower is on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FollowedLog {
+/// The log a follower is on. Callers save it as JSON next to an entry number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "layout", rename_all = "snake_case")]
+pub enum FollowedLog {
     /// A legacy session's own stream.
     Legacy,
     /// One incarnation of a cohort session's log. The incarnation alone
@@ -120,14 +122,7 @@ impl NatsSessionLog {
         after: u64,
         same_as: Option<&FollowedLog>,
     ) -> Result<Follower> {
-        let existing = self.existing_to_follow(same_as).await?;
-        if same_as.is_some_and(|followed| *followed != existing.log()) {
-            return Err(anyhow::Error::new(LogEndedError {
-                storage_key: self.session_id.clone(),
-                ended: LogEnded::CreatedAgain,
-            }));
-        }
-        match existing {
+        match self.existing_same_as(same_as).await? {
             Existing::Legacy(stream) => {
                 let deliver_policy = DeliverPolicy::ByStartSequence {
                     start_sequence: after + 1,
@@ -145,6 +140,19 @@ impl NatsSessionLog {
                 off_stack(|| self.follow_cohort(client, location, after)).await
             }
         }
+    }
+
+    /// The log the session has now, which fails with
+    /// [`LogEnded::CreatedAgain`] where it isn't the one `same_as` names.
+    pub(super) async fn existing_same_as(&self, same_as: Option<&FollowedLog>) -> Result<Existing> {
+        let existing = self.existing_to_follow(same_as).await?;
+        if same_as.is_some_and(|followed| *followed != existing.log()) {
+            return Err(anyhow::Error::new(LogEndedError {
+                storage_key: self.session_id.clone(),
+                ended: LogEnded::CreatedAgain,
+            }));
+        }
+        Ok(existing)
     }
 
     /// The log to follow, from the layout the cache names. A cached cohort

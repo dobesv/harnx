@@ -5,7 +5,7 @@ use std::fmt;
 
 /// Why a session's log can no longer be read, appended to or followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LogEnded {
+pub enum LogEnded {
     /// The session was deleted.
     Deleted,
     /// The session was deleted and created again, so the log a caller was
@@ -15,7 +15,7 @@ pub(crate) enum LogEnded {
 
 /// An `anyhow` error that downcasts to this.
 #[derive(Debug)]
-pub(crate) struct LogEndedError {
+pub struct LogEndedError {
     pub storage_key: String,
     pub ended: LogEnded,
 }
