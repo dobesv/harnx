@@ -4,6 +4,8 @@
 //! context once, and calls that don't depend on each other run concurrently;
 //! only the reader's walk down each continuation chain has to be sequential.
 //! Done one at a time, the calls took over 240s on macOS CI runners.
+mod votes;
+
 use super::{
     plans_complete::{Fixture, PLAN},
     script_mode_config,
@@ -27,6 +29,9 @@ use tokio::sync::Semaphore;
 /// requests are in flight on the plans server's shared NATS connection. The
 /// streams' `buffered` widths only decide how much work is queued.
 const CONCURRENCY: usize = 16;
+
+/// Every note body stays below this many bytes.
+const PAGE_BUDGET: usize = 8192;
 
 struct Worker {
     ctx: Arc<ToolEvalContext>,
@@ -76,10 +81,21 @@ impl Worker {
 
     async fn write(&self, name: &str, page: Value) -> Result<()> {
         let body = page.to_string();
-        ensure!(body.len() < 8192, "review page exceeds budget");
+        ensure!(body.len() < PAGE_BUDGET, "review page exceeds budget");
         self.call("plans_add_note", json!({"plan":PLAN,"id":name,"body":body}))
             .await
             .with_context(|| format!("write note {name}"))?;
+        Ok(())
+    }
+
+    /// Replace a root note's body, whatever its size.
+    async fn replace(&self, name: &str, page: &Value) -> Result<()> {
+        self.call(
+            "plans_update_note",
+            json!({"plan":PLAN,"note_id":name,"replace_body":page.to_string()}),
+        )
+        .await
+        .with_context(|| format!("replace note {name}"))?;
         Ok(())
     }
 
@@ -155,14 +171,23 @@ impl Worker {
 
     async fn read_pages(&self, root: &str, field: &str) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
+        for page in self.read_chain(root).await? {
+            rows.extend_from_slice(page[field].as_array().context("page entries")?);
+        }
+        Ok(rows)
+    }
+
+    async fn read_chain(&self, root: &str) -> Result<Vec<Value>> {
+        let mut pages = Vec::new();
         let mut id = root.to_owned();
         let mut seen = std::collections::HashSet::new();
         loop {
             ensure!(seen.insert(id.clone()), "pagination cycle at {id}");
             let page = self.read(&id).await?;
-            rows.extend_from_slice(page[field].as_array().context("page entries")?);
-            match &page["next"] {
-                Value::Null => return Ok(rows),
+            let next = page["next"].clone();
+            pages.push(page);
+            match next {
+                Value::Null => return Ok(pages),
                 value => id = value.as_str().context("continuation ID")?.to_owned(),
             }
         }
@@ -260,6 +285,7 @@ async fn publish_judged_result(
         }
     }))
     .await?;
+    votes::check_later_batches(writer, findings, &votes).await?;
     for finding in findings.iter_mut() {
         finding["vote"] = json!("confirm");
         finding["reason"] = json!("All three Judges verified the failure path");
@@ -297,18 +323,13 @@ async fn check_gaps(reader: &Worker, root: &Value, gaps: &[Value]) -> Result<()>
 async fn check_replacement(writer: &Worker, reader: &Worker, root: Value) -> Result<()> {
     let old_next = root["next"].as_str().context("first continuation ID")?;
     let previous_page = reader.read(old_next).await?;
-    let revised = json!({"id":"muse-g1-1-F0","category":"Highlight","path":"src/file-0.rs","evidence":"rechecked the change","impact":"handled correctly","fix":"none","vote":"adjust","reason":"repair verified"});
+    let revised = json!({"id":"muse-g1-1-F0","rev":3,"category":"Highlight","path":"src/file-0.rs","evidence":"rechecked the change","impact":"handled correctly","fix":"none","vote":"adjust","reason":"repair verified"});
     writer
         .write("result-r2-1", json!({"findings":[revised],"next":null}))
         .await?;
     assert_eq!(reader.read("review-result").await?, root);
     let clean = json!({"verdict":"APPROVE","summary":"Repaired","state":"complete","total_findings":1,"gaps":[],"findings":[],"next":"result-r2-1"});
-    writer
-        .call(
-            "plans_update_note",
-            json!({"plan":PLAN,"note_id":"review-result","replace_body":clean.to_string()}),
-        )
-        .await?;
+    writer.replace("review-result", &clean).await?;
     assert_eq!(reader.read("review-result").await?, clean);
     assert_eq!(
         reader.read_pages("review-result", "findings").await?,

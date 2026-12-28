@@ -238,9 +238,10 @@ and follows repository test-selection rules. These are review responsibilities, 
 of findings or a request for a redesign on every change.
 
 When changing ownership, align the role's core, wrapper description, other specialists'
-`NOT Your Concern` lists, and Aristarchus's delegation instructions. Most Muses run concurrently
-in Phase 2a; Calliope reads their completed findings in Phase 2b. A Phase 2a specialist cannot
-depend on Calliope's findings or assume another Phase 2a review has already finished.
+`NOT Your Concern` lists, and Aristarchus's delegation instructions. Group Muses other than
+Calliope run concurrently with Laocoön in Phase 2a. Urania and Terpsichore follow in
+Phase 2b, once the group findings are available, and Calliope reads the completed findings in
+Phase 2c. A specialist cannot depend on findings from its own phase or a later one.
 
 For behavior evaluation, compare base and changed prompts with the same model and inputs
 in a disposable checkout and plan store. Stub publication and execution handoffs; record
