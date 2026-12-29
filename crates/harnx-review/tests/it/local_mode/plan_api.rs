@@ -371,6 +371,45 @@ async fn plan_routes_need_a_link_and_an_existing_plan() {
 }
 
 #[tokio::test]
+async fn a_task_status_change_keeps_the_plan_version() {
+    let fx = Fixture::linked().await;
+    let before = fx.view().await;
+    let version = before["plan_version"].as_str().unwrap();
+    assert!(version.starts_with("v1-nats-"), "{version}");
+
+    plans::update_document(&fx.s.kv, &fx.s.task, |current| {
+        let mut task = plans::parse_task(current)?;
+        task.front.status = "closed".into();
+        plans::serialize_task(&task)
+    })
+    .await
+    .unwrap();
+
+    let after = fx.view().await;
+    let task = &fx.s.task;
+    assert_ne!(
+        item(&after, task)["revision"],
+        item(&before, task)["revision"]
+    );
+    assert_eq!(after["plan_version"], before["plan_version"]);
+}
+
+#[tokio::test]
+async fn a_task_body_edit_changes_the_plan_version() {
+    let fx = Fixture::linked().await;
+    let before = fx.view().await;
+
+    plans::update_document(&fx.s.kv, &fx.s.task, |current| {
+        Ok(current.replace("Line two.", "Line 2."))
+    })
+    .await
+    .unwrap();
+
+    let after = fx.view().await;
+    assert_ne!(after["plan_version"], before["plan_version"]);
+}
+
+#[tokio::test]
 async fn plan_view_lists_items_and_attachment_eligibility() {
     let fx = Fixture::linked().await;
     let s = &fx.s;

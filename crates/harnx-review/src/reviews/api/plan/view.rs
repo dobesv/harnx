@@ -112,6 +112,8 @@ struct StaleComment {
 #[derive(Serialize)]
 struct PlanReviewView<'a> {
     plan_url: &'a str,
+    /// Version of the plan text in `items`; see [`PlanContent::version`].
+    plan_version: String,
     page_url: String,
     max_attachment_bytes: u64,
     /// Whether this server serves attachments at all (OAuth mode needs `--attachment-base`).
@@ -203,6 +205,7 @@ pub(super) async fn read(
     let review = review.rebased(&api.service.cache.config().public_base);
     let view = PlanReviewView {
         plan_url: &content.plan_url,
+        plan_version: content.version(),
         page_url: plan_page_url(&api.service.cache.config().public_base, &plan),
         max_attachment_bytes: PLAN_ATTACHMENT_BYTES,
         attachments_enabled: api.access.attachments_enabled(),
@@ -426,6 +429,7 @@ mod tests {
         let content = "x".repeat(crate::policy::HTTP_RESPONSE_BYTES);
         let view = PlanReviewView {
             plan_url: "cid:plan:a/b/c",
+            plan_version: String::new(),
             page_url: String::new(),
             max_attachment_bytes: PLAN_ATTACHMENT_BYTES,
             attachments_enabled: false,

@@ -11,7 +11,7 @@ use harnx_core::cid_url::{CidUrl, PlanItem};
 
 use super::{
     links::attachment_links, AttachmentBytes, AttachmentInfo, ItemContent, PlanContent,
-    PlanItemKind, PlanSource, PlanSourceError, PlanUrl,
+    PlanItemKind, PlanOrigin, PlanSource, PlanSourceError, PlanUrl,
 };
 
 /// [`PlanSource`] over the broker's plan KV bucket and attachments store.
@@ -92,6 +92,7 @@ impl PlanSource for NatsPlanSource {
         let attachments = self.linked_attachments(attachment_links(&items)).await;
         Ok(PlanContent {
             plan_url: plan.to_string(),
+            origin: PlanOrigin::Nats,
             items,
             attachments,
         })

@@ -411,6 +411,7 @@ Read view:
 {
   "plan_url": "cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling",
   "page_url": "http://127.0.0.1:4317/plans/cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fplan-review-tooling",
+  "plan_version": "v1-nats-<sha256>",
   "max_attachment_bytes": 8388608,
   "attachments_enabled": true,
   "review": {"revision": 4, "review": {"target": {"kind": "plan", "plan_url": "..."}, "generation": "...", "comments": []}},
@@ -424,6 +425,18 @@ Read view:
 }
 ```
 
+- `plan_version` identifies the plan text in this response. Compare it only for equality. It
+  covers the title, summary and body of the plan and its tasks, task dependencies and their
+  order, note summaries and bodies, and which tasks and notes exist. Status, tags, author,
+  assignee, executor, branch, issue links (`github_owner_repo`, `github_issue`,
+  `external_task_url`) and timestamps don't change it, and neither does front matter the
+  server doesn't know, although `content` shows them all. It starts with `v1-nats-` for a
+  NATS plan and `v1-file-` for a [file plan](#file-plans). A file plan's files, and any NATS
+  record that can't be parsed, are covered as a whole, so every edit to them changes it.
+  Attachments are covered only through links in covered text: a link found only in excluded
+  front matter isn't covered. File plan servers that share a store but allow different
+  directories (the working directory and `--plan-dir`) can report different versions of one
+  plan, because notes outside them are skipped.
 - `items` lists the index first, then tasks, then notes. `content` is the stored record (front
   matter plus Markdown body); comment line numbers are 1-based over it. Render the body with
   the front matter stripped.

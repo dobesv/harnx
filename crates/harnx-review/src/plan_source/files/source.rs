@@ -4,8 +4,8 @@
 
 use super::{
     super::{
-        AttachmentBytes, AttachmentInfo, ItemContent, PlanContent, PlanItemKind, PlanSource,
-        PlanSourceError, PlanUrl,
+        AttachmentBytes, AttachmentInfo, ItemContent, PlanContent, PlanItemKind, PlanOrigin,
+        PlanSource, PlanSourceError, PlanUrl,
     },
     disk::{Access, Denied, PlanFile},
     record::json,
@@ -88,6 +88,7 @@ impl PlanSource for FilePlanSource {
         self.plans.renew(plan.as_cid()).await;
         Ok(PlanContent {
             plan_url: plan.to_string(),
+            origin: PlanOrigin::File,
             items,
             attachments: Vec::new(),
         })
