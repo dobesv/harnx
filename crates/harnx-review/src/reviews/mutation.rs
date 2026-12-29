@@ -15,6 +15,9 @@ use crate::{
     model::ReviewTarget,
 };
 use chrono::Utc;
+use std::collections::BTreeMap;
+
+type ReadySelections = BTreeMap<u64, ReviewerReady>;
 
 /// A comment to add to the review at `generation`.
 pub(crate) struct NewComment<'a> {
@@ -49,19 +52,7 @@ impl ReviewStore {
             }
             _ => return Err(Error::invalid("anchor belongs to another review target")),
         }
-        let now = Utc::now();
-        let comment = ReviewComment {
-            id: random_id()?,
-            author: actor.into(),
-            content_version: 1,
-            version: 1,
-            body: body.into(),
-            anchor,
-            replies: Vec::new(),
-            completed: false,
-            created_at: now,
-            updated_at: now,
-        };
+        let comment = unsent_comment(actor, body, anchor)?;
         let committed = self
             .mutate(target, generation, |doc, _| {
                 if let Some(idempotency) = idempotency {
@@ -79,7 +70,10 @@ impl ReviewStore {
                     idempotency.record(doc, &comment.id);
                 }
                 doc.comments.push(comment.clone());
-                doc.reviewers.remove(&actor.github_user_id);
+                // With a ledger, a new comment leaves what was already submitted alone.
+                if let Some(reviewers) = &mut doc.reviewers {
+                    reviewers.remove(&actor.github_user_id);
+                }
                 Ok(true)
             })
             .await?;
@@ -98,6 +92,7 @@ impl ReviewStore {
     ) -> Result<ReviewVersion> {
         validation::body_text(&request.body)?;
         self.mutate(target, &request.generation, |doc, _| {
+            require_reviewers(doc)?;
             let comment = own_comment(doc, id, actor.github_user_id, request.content_version)?;
             if comment.body == request.body {
                 return Ok(false);
@@ -106,7 +101,7 @@ impl ReviewStore {
             comment.content_version += 1;
             comment.version += 1;
             comment.updated_at = Utc::now();
-            clear_selected(doc, actor.github_user_id, id);
+            clear_selected(require_reviewers(doc)?, actor.github_user_id, id);
             Ok(true)
         })
         .await
@@ -119,9 +114,10 @@ impl ReviewStore {
         request: &DeleteComment,
     ) -> Result<ReviewVersion> {
         self.mutate(target, &request.generation, |doc, _| {
+            require_reviewers(doc)?;
             own_comment(doc, id, actor.github_user_id, request.content_version)?;
             doc.comments.retain(|comment| comment.id != id);
-            clear_selected(doc, actor.github_user_id, id);
+            clear_selected(require_reviewers(doc)?, actor.github_user_id, id);
             Ok(true)
         })
         .await
@@ -155,11 +151,12 @@ impl ReviewStore {
         }
         let (committed, changed) = self
             .mutate_changed(target, &request.generation, |doc, revision| {
+                require_reviewers(doc)?;
                 for item in &selected {
                     own_comment(doc, &item.id, actor.github_user_id, item.content_version)?;
                 }
-                if doc
-                    .reviewers
+                let reviewers = require_reviewers(doc)?;
+                if reviewers
                     .get(&actor.github_user_id)
                     .is_some_and(|ready| ready.selected == selected)
                 {
@@ -168,12 +165,12 @@ impl ReviewStore {
                 if revision != request.expected_revision {
                     return Err(conflict());
                 }
-                if !doc.reviewers.contains_key(&actor.github_user_id)
-                    && doc.reviewers.len() >= validation::REVIEWERS
+                if !reviewers.contains_key(&actor.github_user_id)
+                    && reviewers.len() >= validation::REVIEWERS
                 {
                     return Err(Error::limit("review has 300 ready reviewers"));
                 }
-                doc.reviewers.insert(
+                reviewers.insert(
                     actor.github_user_id,
                     ReviewerReady {
                         author: actor.into(),
@@ -189,6 +186,30 @@ impl ReviewStore {
         }
         Ok(committed)
     }
+}
+fn unsent_comment(
+    actor: &BrowserActor,
+    body: &str,
+    anchor: CommentAnchor,
+) -> Result<ReviewComment> {
+    let now = Utc::now();
+    Ok(ReviewComment {
+        id: random_id()?,
+        author: actor.into(),
+        content_version: 1,
+        version: 1,
+        body: body.into(),
+        anchor,
+        replies: Vec::new(),
+        completed: false,
+        created_at: now,
+        updated_at: now,
+        sent: None,
+        reopened_by: None,
+        reopened_in: None,
+        completed_by: None,
+        agent_version: None,
+    })
 }
 fn own_comment<'a>(
     doc: &'a mut ReviewDoc,
@@ -210,11 +231,21 @@ fn own_comment<'a>(
     Ok(comment)
 }
 
-fn clear_selected(doc: &mut ReviewDoc, user: u64, id: &str) {
-    if doc.reviewers.get(&user).is_some_and(|ready| {
+/// The ready selections, for writes that only know the rules of reviews without a ledger. On a
+/// review with one they would lose what was last sent, so they're refused.
+pub(super) fn require_reviewers(doc: &mut ReviewDoc) -> Result<&mut ReadySelections> {
+    doc.reviewers.as_mut().ok_or(Error::new(
+        axum::http::StatusCode::BAD_REQUEST,
+        "page_outdated",
+        "this review uses a newer format; reload the page",
+    ))
+}
+
+fn clear_selected(reviewers: &mut ReadySelections, user: u64, id: &str) {
+    if reviewers.get(&user).is_some_and(|ready| {
         ready.selected.is_empty() || ready.selected.iter().any(|item| item.id == id)
     }) {
         // Readiness is the author's exact selection, not the surviving subset of it.
-        doc.reviewers.remove(&user);
+        reviewers.remove(&user);
     }
 }

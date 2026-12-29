@@ -57,7 +57,7 @@ mod tests {
         let author = json!({"kind": "github", "github_user_id": 5, "login": "five"});
         let ready = json!({"author": author, "selected": [{"id": "c1", "content_version": 1}]});
         let ready = serde_json::from_value(ready).unwrap();
-        after.reviewers.insert(5, ready);
+        after.reviewers.as_mut().unwrap().insert(5, ready);
         assert_eq!(cursor(&before), cursor(&after));
     }
 }

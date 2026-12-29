@@ -266,7 +266,7 @@ fn plan_with_comment(revision: u64) -> ReviewVersion {
         }))
         .unwrap(),
     );
-    version.review.reviewers.insert(
+    version.review.reviewers.as_mut().unwrap().insert(
         5,
         serde_json::from_value(serde_json::json!({
             "author": author,

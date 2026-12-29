@@ -273,7 +273,7 @@ mod tests {
                 chosen.push(serde_json::json!({"id": id, "content_version": 1}));
             }
         }
-        doc.reviewers.insert(
+        doc.reviewers.as_mut().unwrap().insert(
             5,
             serde_json::from_value(serde_json::json!({
                 "author": {"kind": "github", "github_user_id": 5, "login": "alice"},
@@ -448,7 +448,7 @@ mod tests {
             selected.push(serde_json::json!({"id": comment.id, "content_version": 1}));
             version.review.comments.push(comment);
         }
-        version.review.reviewers.insert(
+        version.review.reviewers.as_mut().unwrap().insert(
             5,
             serde_json::from_value(serde_json::json!({
                 "author": {"kind": "github", "github_user_id": 5, "login": "alice"},

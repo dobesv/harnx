@@ -184,7 +184,7 @@ async fn an_approval_wakes_a_waiter_started_with_the_link_cursor() {
     let (text, found) = waiting.await.unwrap();
     assert!(text.contains("approved"), "{text}");
     let review = fx.review(&comparison).await.review;
-    let ready: Vec<_> = review.reviewers.values().collect();
+    let ready: Vec<_> = review.reviewers.as_ref().unwrap().values().collect();
     assert!(matches!(ready[..], [ready] if ready.selected.is_empty()));
     assert_eq!(found, cursor(&review));
 }
@@ -302,7 +302,8 @@ async fn submitting_the_same_selection_again_wakes_it() {
     let args = fx.since_now(&comparison).await;
     let selected = fx.review(&comparison).await.review.comments;
     fx.local.comment("still a draft").await;
-    assert!(fx.review(&comparison).await.review.reviewers.is_empty());
+    let withdrawn = fx.review(&comparison).await.review.reviewers;
+    assert!(withdrawn.unwrap().is_empty());
 
     fx.submit_as(SERVICE_USER_ID, &comparison, &selected).await;
     let (text, found) = feedback(&args).await;
@@ -320,7 +321,7 @@ async fn one_of_two_reviewers_withdrawing_does_not_wake_it() {
     let args = fx.since_now(&comparison).await;
     fx.local.comment("one more").await;
     let review = fx.review(&comparison).await.review;
-    let ready: Vec<_> = review.reviewers.into_keys().collect();
+    let ready: Vec<_> = review.reviewers.unwrap().into_keys().collect();
     assert_eq!(ready, [other]);
     assert_times_out(args).await;
 }
@@ -365,7 +366,7 @@ async fn only_a_submit_changes_the_cursor() {
     };
     let edited = store.edit_comment(&target, &actor, &comment.id, &edit);
     let edited = edited.await.unwrap().review;
-    assert!(edited.reviewers.is_empty());
+    assert!(edited.reviewers.as_ref().unwrap().is_empty());
     assert_eq!(cursor(&edited), since);
 
     let delete = DeleteComment {

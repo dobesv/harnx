@@ -7,6 +7,7 @@ use super::{
     model::{
         AddReply, ReviewAuthor, ReviewComment, ReviewDoc, ReviewReply, ReviewVersion, SetCompleted,
     },
+    mutation::require_reviewers,
     random_id, validation, ReviewStore,
 };
 use crate::{
@@ -72,6 +73,7 @@ impl ReviewStore {
             author: actor.clone(),
             body: request.body.clone(),
             created_at: Utc::now(),
+            sent: None,
         };
         self.mutate(target, &request.generation, |doc, _| {
             if let Some(idempotency) = idempotency {
@@ -83,6 +85,7 @@ impl ReviewStore {
                 }
             }
             check_submitted(doc, id, submitted_only)?;
+            require_reviewers(doc)?;
             let comment = thread_comment(doc, id, request.version)?;
             if comment.replies.len() >= validation::REPLIES {
                 return Err(Error::limit("comment has 100 replies"));
@@ -123,6 +126,7 @@ impl ReviewStore {
     ) -> Result<ReviewVersion> {
         self.mutate(target, &request.generation, |doc, _| {
             check_submitted(doc, id, submitted_only)?;
+            require_reviewers(doc)?;
             let comment = thread_comment(doc, id, request.version)?;
             if comment.completed == request.completed {
                 return Ok(false);
