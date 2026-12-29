@@ -68,7 +68,7 @@ post-rule = "fallthrough"
 
 # Read only by tests; see the test-path entries below.
 [[determinator.path-rule]]
-globs = ["packages/**", "example_config/**", "docs/**", "demos/**"]
+globs = ["packages/**", "example_config/**", "docs/**", "demos/**", "plugins/**"]
 mark-changed = []
 
 # local_orchestrator.rs spawns the worker for every frontend.
@@ -140,6 +140,12 @@ test = ["harnx-tui", "harnx-a2a-server"]
 # harnx-review's permission test checks the guide's NATS permission list against its fixture.
 [[test-path]]
 globs = ["docs/deployment/review.md"]
+test = ["harnx-review"]
+
+# harnx-review's CLI test starts from the arguments in the plugin's MCP server
+# entries and checks which entry the Codex manifest names.
+[[test-path]]
+globs = ["plugins/harnx-review/**"]
 test = ["harnx-review"]
 
 # Middleware tests execute guide examples and load shipped confirmation agents.

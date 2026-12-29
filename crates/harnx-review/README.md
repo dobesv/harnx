@@ -101,6 +101,11 @@ Run `harnx-review --help` for flags. Environment options:
 `HARNX_REVIEW_ATTACHMENT_BASE`, `HARNX_REVIEW_ATTACHMENT_ADDR` and
 `HARNX_REVIEW_SESSION_CLUSTER` (see [Agent tools](#agent-tools)).
 
+Without `--github-token-file`, [local mode](#local-mode) reads the token from
+`harnx-review/github-token` in the user config directory: `$XDG_CONFIG_HOME` or `~/.config` on
+Linux, `~/Library/Application Support` on macOS. Hosted mode has no default: it doesn't start
+without a token file or GitHub App credentials.
+
 `--auth-config` (`HARNX_REVIEW_AUTH_CONFIG`) picks the mode: with it harnx-review runs the
 hosted OAuth service on `--addr` (default `127.0.0.1:8086`), without it [local
 mode](#local-mode). `--addr` requires `--auth-config`, so `harnx-review --addr 0.0.0.0:8086`
@@ -118,14 +123,15 @@ binds the attachment listener on a second random loopback port and rejects both 
 
 Without `--auth-config`, harnx-review runs one user's review service on a random
 loopback port, for example as a harnx tool server, with no OAuth app, auth JSON or
-keyring. The browser acts as the owner of the PAT in `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
+keyring. The browser acts as the owner of the PAT in the token file
+(`HARNX_REVIEW_GITHUB_TOKEN_FILE`, default `~/.config/harnx-review/github-token` on Linux),
 and by default reviews live in shared NATS, so several local instances (and a hosted
 deployment on the same NATS) see the same annotations. To run without NATS, use the
 [file store](#file-store).
 
 ```sh
 export HARNX_NATS_URL=nats://127.0.0.1:4222   # plus HARNX_NATS_TOKEN / HARNX_NATS_TLS_* as needed
-export HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token
+export HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx-review/github-token   # the default on Linux
 harnx-review
 # harnx-review local mode listening on http://127.0.0.1:43117/
 ```
@@ -139,7 +145,7 @@ harnx-review
   the same with their configured public base.
 - The token file is read once at startup. Replacing the token needs a restart. A missing
   or unreadable file doesn't stop startup: HTTP comes up and session/review routes answer
-  `503 github_token_unavailable` naming the variable.
+  `503 github_token_unavailable` naming the variable and the default path.
 - Startup resolves the token owner in the background (bounded at 10 seconds). Until then
   session and review routes answer `503 initializing`; the web app retries with backoff. A
   rejected or stalled probe turns into `503 github_identity_failed` until restart; the
@@ -185,7 +191,7 @@ harnx-review
 registrations in a local directory instead of NATS. The default is `--store nats`.
 
 ```sh
-export HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token
+export HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx-review/github-token   # the default on Linux
 harnx-review --store files
 ```
 
@@ -213,16 +219,35 @@ harnx-review --store files
 
 `--mcp-stdio` serves the review tools over MCP on stdin and stdout, so an agent in a client such
 as Claude Code or Codex can link reviews and answer feedback without harnx or NATS. It needs
-`--store files`. Configure the client to start this command, with
-`HARNX_REVIEW_GITHUB_TOKEN_FILE` set to the path of your token file:
+`--store files`. Put a GitHub token in the [default token file](#run-the-foundation), or set
+`HARNX_REVIEW_GITHUB_TOKEN_FILE` to the path of another one, and configure the client to start this
+command:
 
 ```sh
 harnx-review --mcp-stdio --store files
 ```
 
 The command starts the local mode review service and page as well as the tools. Only MCP messages
-go to stdout; the page's address and all logs go to stderr. This repository has no example skill
-or client configuration yet; those arrive separately.
+go to stdout; the page's address and all logs go to stderr.
+
+For Claude Code and Codex, this repository has a plugin that configures the server and adds a
+`review` skill and a `setup` skill. In Claude Code, run:
+
+```text
+/plugin marketplace add dobesv/harnx
+/plugin install harnx-review@harnx
+```
+
+For Codex, run:
+
+```sh
+codex plugin marketplace add dobesv/harnx
+codex plugin add harnx-review@harnx
+```
+
+Then start a new session and ask the agent to set up harnx-review, which installs the program. See
+the [plugin README](../../plugins/harnx-review/README.md) for what setup does and how to change the
+defaults.
 
 The tools are `reviews_link`, `reviews_link_plan`, `reviews_feedback`, `reviews_reply` and
 `reviews_resolve`. A review goes like this:
@@ -326,8 +351,9 @@ same list of files always gives the same plan.
 
 Plan files must be in the directory the server was started in or in one named with `--plan-dir`, at
 any depth. A link that leads out of those directories is refused. The error for a path outside them
-is the same whether or not a file is there. Repeat `--plan-dir` to allow several directories. Each
-must exist when the server starts, and the flag needs `--store files`:
+is the same whether or not a file is there. Repeat `--plan-dir` to allow several directories. One
+that doesn't exist when the server starts is skipped with a warning on stderr; after creating it,
+restart the server. One that isn't a directory stops startup. The flag needs `--store files`:
 
 ```sh
 harnx-review --mcp-stdio --store files --plan-dir "$HOME/plans"

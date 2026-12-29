@@ -19,7 +19,8 @@ pub(crate) fn command(root: &Path) -> Command {
 }
 
 /// Applies the harness environment to `command`: clears inherited `HARNX_REVIEW_*` and
-/// `HARNX_NATS_*` variables, points `HOME` at `root`, and kills the child on drop.
+/// `HARNX_NATS_*` variables, points `HOME` and the config directory at `root`, and kills the
+/// child on drop.
 pub(crate) fn configure(mut command: Command, root: &Path) -> Command {
     for (key, _) in std::env::vars_os() {
         if key
@@ -31,6 +32,8 @@ pub(crate) fn configure(mut command: Command, root: &Path) -> Command {
     }
     command
         .env("HOME", root)
+        // Else the default token file could be the developer's own.
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .kill_on_drop(true);
@@ -799,7 +802,10 @@ async fn a_tool_call_writes_only_json_rpc_to_stdout() {
     let called = process.request(2, "tools/call", params).await;
     assert_eq!(called["isError"], true, "{called}");
     let text = called["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("github_token_unavailable"), "{text}");
     assert!(text.contains("HARNX_REVIEW_GITHUB_TOKEN_FILE"), "{text}");
+    let default = Path::new("harnx-review").join("github-token");
+    assert!(text.contains(default.to_str().unwrap()), "{text}");
     assert_json_rpc(&process.close().await);
 }
 
@@ -825,22 +831,33 @@ async fn mcp_stdio_without_the_file_store_is_refused() {
 }
 
 #[tokio::test]
-async fn a_missing_plan_dir_fails_startup_and_is_named() {
+async fn a_plan_dir_that_is_a_file_fails_startup_and_is_named() {
     let root = tempfile::tempdir().unwrap();
-    let missing = root.path().join("missing");
+    let file = root.path().join("file");
+    std::fs::write(&file, "x").unwrap();
     let mut command = mcp_command(root.path());
-    command
-        .arg("--plan-dir")
-        .arg(&missing)
-        .stderr(Stdio::piped());
+    command.arg("--plan-dir").arg(&file).stderr(Stdio::piped());
     let output = tokio::time::timeout(Duration::from_secs(60), command.output());
     let output = output.await.expect("the process exits").unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let named = format!("--plan-dir {}", missing.display());
+    let named = format!("--plan-dir {}", file.display());
     assert!(stderr.contains(&named), "{stderr}");
     // Nothing was created before the check.
     assert!(!root.path().join("store").exists());
+}
+
+#[tokio::test]
+async fn a_missing_plan_dir_is_named_and_the_server_starts() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing");
+    let mut command = mcp_command(root.path());
+    command.arg("--plan-dir").arg(&missing);
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    let mut lines = stderr_lines(&mut child);
+    let warning = next_line_after(&mut lines, "harnx-review skipped --plan-dir ").await;
+    assert!(warning.starts_with(missing.to_str().unwrap()), "{warning}");
+    next_line_after(&mut lines, LOCAL_LISTENING).await;
 }
 
 #[tokio::test]

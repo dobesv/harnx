@@ -1,0 +1,23 @@
+{
+  "name": "harnx",
+  "owner": {
+    "name": "harnx"
+  },
+  "description": "Codex plugins for harnx tools",
+  "plugins": [
+    {
+      "name": "harnx-review",
+      "source": {
+        "source": "local",
+        "path": "./plugins/harnx-review"
+      },
+      "description": "Review pushed branches and plan files in a browser and bring the comments back to the agent.",
+      "version": "0.1.0",
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development"
+    }
+  ]
+}

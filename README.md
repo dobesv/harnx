@@ -51,6 +51,9 @@ TUI deps by picking `harnx-serve` — it needs `harnx-worker` too.
 `harnx-mcp-bridge` and `harnx-mcp-remote` are needed only when you connect
 external MCP servers.
 
+To review branches and plans from Claude Code or Codex without running harnx,
+install the [harnx-review plugin](plugins/harnx-review/README.md).
+
 Release archives don't include [`harnx-mcp-server`](crates/harnx-mcp-server/README.md),
 which exports harnx tools and agents to external MCP clients, or
 [`harnx-acp-server`](crates/harnx-acp-server/README.md), which serves agents to

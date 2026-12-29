@@ -44,7 +44,9 @@ impl Root {
 }
 
 impl PlanRoots {
-    /// `cwd` and every one of `plan_dirs`, which must be existing directories.
+    /// `cwd`, which must be an existing directory, and every one of `plan_dirs` that exists. A
+    /// missing one is skipped with a warning, so that a shared client configuration can name a
+    /// directory that not every user has. Anything else wrong with one is an error.
     pub fn open(cwd: &Path, plan_dirs: &[PathBuf]) -> anyhow::Result<Self> {
         let mut roots = Self {
             canonical: Vec::new(),
@@ -54,9 +56,14 @@ impl PlanRoots {
             .add(cwd)
             .with_context(|| format!("working directory {}", cwd.display()))?;
         for dir in plan_dirs {
-            roots
-                .add(dir)
-                .with_context(|| format!("--plan-dir {}", dir.display()))?;
+            match roots.add(dir) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => eprintln!(
+                    "harnx-review skipped --plan-dir {}, which does not exist; create it and \
+                     restart harnx-review to read plans from it",
+                    dir.display()
+                ),
+                added => added.with_context(|| format!("--plan-dir {}", dir.display()))?,
+            }
         }
         Ok(roots)
     }
@@ -329,12 +336,33 @@ mod tests {
     #[test]
     fn a_plan_dir_that_is_not_a_directory_is_named() {
         let fx = Fixture::new();
-        for name in ["missing", "outside/there.md"] {
-            let dir = fx.path(name);
-            let error = PlanRoots::open(&fx.path("work"), std::slice::from_ref(&dir));
-            let error = format!("{:#}", error.unwrap_err());
-            let named = format!("--plan-dir {}: ", dir.display());
-            assert!(error.starts_with(&named), "{error}");
-        }
+        let dir = fx.path("outside/there.md");
+        let error = PlanRoots::open(&fx.path("work"), std::slice::from_ref(&dir));
+        let error = format!("{:#}", error.unwrap_err());
+        let named = format!("--plan-dir {}: ", dir.display());
+        assert!(error.starts_with(&named), "{error}");
+    }
+
+    #[test]
+    fn a_plan_dir_that_does_not_exist_is_skipped() {
+        let fx = Fixture::new();
+        let (cwd, missing) = (fx.path("work"), fx.path("missing"));
+        let dirs = [missing.clone(), fx.path("outside")];
+        let roots = PlanRoots::open(&cwd, &dirs).unwrap();
+        let refused = |path: &Path| roots.resolve(&cwd, path).unwrap_err().to_string();
+        assert!(refused(&missing.join("a.md")).contains(OUTSIDE));
+        // Creating it later doesn't allow it.
+        fs::create_dir(&missing).unwrap();
+        fs::write(missing.join("a.md"), "x").unwrap();
+        assert!(refused(&missing.join("a.md")).contains(OUTSIDE));
+        roots.resolve(&cwd, Path::new("there.md")).unwrap();
+        // The directories after it are still used.
+        roots.resolve(&cwd, &dirs[1].join("there.md")).unwrap();
+    }
+
+    #[test]
+    fn a_missing_working_directory_is_an_error() {
+        let fx = Fixture::new();
+        PlanRoots::open(&fx.path("missing"), &[]).unwrap_err();
     }
 }
