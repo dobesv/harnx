@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>harnx-review submit panel and thread status (issue 3802)</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f8fa;--surface:#fff;--muted-bg:#f3f4f6;--border:#d0d7de;--control:#818b98;--text:#1f2328;--muted:#59636e;--accent:#0969da;--contrast:#fff;--danger:#cf222e;--success:#1a7f37;--warn:#9a6700}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--surface:#161b22;--muted-bg:#21262d;--border:#30363d;--control:#768390;--text:#e6edf3;--muted:#8b949e;--accent:#4493f8;--contrast:#0d1117;--danger:#f85149;--success:#3fb950;--warn:#d29922}}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
+main{max-width:860px;margin:auto}h1{font-size:20px}h2{font-size:15px;margin:32px 0 8px}h3{font-size:15px;margin:0}p{margin:6px 0}
+.panel,.thread{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;margin-bottom:10px}
+.muted{color:var(--muted);font-size:12px}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.head{justify-content:space-between}
+.badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid currentColor;background:var(--surface)}
+.sent{color:var(--success)}.unsent{color:var(--warn)}.done{color:var(--accent)}.plain{color:var(--muted)}.bad{color:var(--danger)}
+label.field{display:block;font-weight:600;margin:12px 0 4px}textarea{width:100%;min-height:64px;padding:8px;border:1px solid var(--control);border-radius:6px;background:var(--surface);color:var(--text);font:inherit}
+fieldset{border:0;padding:0;margin:12px 0}legend{font-weight:600;padding:0}.radios{display:flex;flex-wrap:wrap;gap:6px 16px}
+button,.btn{font:inherit;font-weight:600;padding:6px 12px;border-radius:6px;border:1px solid var(--control);background:var(--surface);color:var(--text);text-decoration:none;display:inline-block}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--contrast)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.note{border-left:4px solid var(--accent);background:var(--muted-bg);padding:8px 12px;margin:10px 0}.note.warn{border-color:var(--warn)}.note.err{border-color:var(--danger)}
+</style></head><body><main>
+<h1>Submit panel and thread status</h1>
+<p class="muted">Static mockup. Each block shows one state of the same panel. Copy follows the approved spec.</p>
+
+<h2>1. Pushed commit, second round</h2>
+<section class="panel" aria-label="Submit review example 1">
+<div class="row head"><h3>Submit review</h3><span class="muted">You: Requested changes. Submitted 3 threads and a message, 14:02</span></div>
+<label class="field" for="m1">Overall message (optional)</label><textarea id="m1">Close. Two things left.</textarea>
+<fieldset><legend>Verdict</legend><div class="radios"><label><input type="radio" name="v1" checked> Comment</label><label><input type="radio" name="v1"> Approve</label><label><input type="radio" name="v1"> Request changes</label></div></fieldset>
+<p class="note warn">You have unsaved text in 1 box. It will not be sent.</p>
+<div class="row"><button class="primary">Submit review (2 threads)</button></div>
+<p class="muted">Other reviewers can see unsent comments. Agents cannot. Sent comments are available to agents; receipt is not confirmed.</p>
+<div class="row"><span class="muted">Reviewers:</span><span class="badge bad">@you: Requested changes</span><span class="badge sent">@alice: Approved</span><span class="badge plain">@bob: Commented</span></div>
+</section>
+
+<h2>2. Thread status</h2>
+<article class="thread"><div class="row"><b>@you</b><span class="badge unsent">Not sent</span></div><p>Name this constant.</p></article>
+<article class="thread"><div class="row"><b>@you</b><span class="badge sent">Sent</span></div><p>Handle the empty list.</p></article>
+<article class="thread"><div class="row"><b>@you</b><span class="badge unsent">Edited since sent</span></div><p>Handle the empty list and the missing key.</p></article>
+<article class="thread"><div class="row"><b>@you</b><span class="badge unsent">Edited, new reply: not sent</span></div><p>This lock is held across an await.</p><p class="muted">1 agent reply, 1 reply by you</p></article>
+<article class="thread"><div class="row"><b>@you</b><span class="badge unsent">Reopened, not sent</span></div><p>Still fails on Windows.</p></article>
+<article class="thread"><div class="row"><b>@you</b><span class="badge done">Completed</span><span class="badge unsent">New reply not sent</span></div><p>Rename this.</p><p class="muted">The agent completed this thread. Submitting your reply reopens it.</p></article>
+<article class="thread"><div class="row"><b>@you</b><span class="badge unsent">New reply by @bob not sent</span></div><p>Is this path reachable?</p></article>
+<article class="thread"><div class="row"><b>@alice</b><span class="badge sent">Sent, @alice's comment not sent</span></div><p>Draft by @alice.</p><p class="muted">Your reply was sent. The agent sees the location and quoted lines, not @alice's text.</p></article>
+
+<h2>3. Approve selected with open comments</h2>
+<section class="panel" aria-label="Submit review example 3"><h3>Submit review</h3>
+<fieldset><legend>Verdict</legend><div class="radios"><label><input type="radio" name="v3"> Comment</label><label><input type="radio" name="v3" checked> Approve</label><label><input type="radio" name="v3"> Request changes</label></div></fieldset>
+<p class="note">4 of your open comments will become optional. They stay open.</p>
+<button class="primary">Submit review (1 thread)</button></section>
+
+<h2>4. Approved, pull request link available</h2>
+<section class="panel" aria-label="Submit review example 4"><div class="row head"><h3>Submit review</h3><span class="badge sent">You approved</span></div>
+<p class="muted">Submitted 1 thread, 14:20</p><div class="row"><button class="primary">Submit review</button><a class="btn" href="#">Open pull request</a></div></section>
+
+<h2>5. Nothing to send</h2>
+<section class="panel" aria-label="Submit review example 5"><h3>Submit review</h3>
+<label class="field" for="m5">Overall message (optional)</label><textarea id="m5" aria-describedby="e5" aria-invalid="true"></textarea>
+<p id="e5" class="bad">Add a comment or a message before you submit.</p><button class="primary">Submit review</button></section>
+
+<h2>6. Changed in another tab</h2>
+<section class="panel" aria-label="Submit review example 6"><h3>Submit review</h3>
+<div class="note warn" role="group" aria-labelledby="c6"><h3 id="c6" tabindex="-1">Your review changed. Nothing was sent.</h3>
+<ul><li>New comment: src/wait.rs, lines 40 to 42</li><li>Edited comment: src/store.rs, line 12</li><li>Your verdict is now Requested changes</li></ul>
+<div class="row"><button class="primary">Confirm and submit (3 threads)</button><button>Cancel</button></div></div></section>
+
+<h2>7. Submit failed</h2>
+<section class="panel" aria-label="Submit review example 7"><h3>Submit review</h3>
+<label class="field" for="m7">Overall message (optional)</label><textarea id="m7">Please fix the retry path.</textarea>
+<p class="note err">Submit failed. Nothing was confirmed as sent. Your message, verdict and comments are kept. Try again.</p>
+<button class="primary">Submit review (2 threads)</button></section>
+
+<h2>8. Plan changed after approval</h2>
+<section class="panel" aria-label="Submit review example 8"><div class="row head"><h3>Submit review</h3><span class="badge unsent">You: Approved an earlier version</span></div>
+<p class="muted">The plan text changed after you approved it. Choose Approve to approve this version.</p><button class="primary">Submit review</button></section>
+
+<h2>9. Browser-only review (worktree or local commit)</h2>
+<section class="panel" aria-label="Submit review example 9"><h3>Submit review</h3>
+<p class="note">Agents cannot see this review.</p><p class="muted">Other reviewers can see comments that are not submitted.</p>
+<div class="row"><button class="primary">Submit review (1 thread)</button></div>
+<div class="row" style="margin-top:10px"><span class="badge unsent">Not submitted</span><span class="badge sent">Submitted</span><span class="badge unsent">Edited since submitted</span><span class="badge unsent">New reply not submitted</span></div></section>
+</main></body></html>
