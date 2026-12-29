@@ -1,6 +1,27 @@
 # Changelog
 
 All notable changes to the `coding` agent package will be documented here.
+## 0.6.5 (2026-12-29)
+
+### Features
+
+- serve the review tools over MCP on stdio and add a wait command (#3727)
+- run harnx in the Orca IDE by standing in for OMP (#3797)
+- extend self-compaction to Daedalus, Sisyphus, Coeus and Techne (#3799)
+- reopen the harnx session when Orca restarts a terminal (#3801)
+- follow a session from another process (#3813)
+- add the harnx-review plugin for Claude Code and Codex (#3811)
+
+### Fixes
+
+- update assistant-ui (#3753)
+- update dependency @ag-ui/client to v1.0.7 (#3755)
+- update dependency @assistant-ui/react-markdown to v0.14.29 (#3759)
+- update rust crate a2a_lf to v0.4.4 (#3760)
+- update rust crate a2a_pb to v0.4.1 (#3763)
+- update rust crate a2a_server_lf to v0.6.1 (#3767)
+- read plan files through directories opened at startup (#3792)
+
 ## 0.6.4 (2026-12-25)
 
 ### Features

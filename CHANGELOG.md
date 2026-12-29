@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.37.6 (2026-12-29)
+
+### Features
+
+- serve the review tools over MCP on stdio and add a wait command (#3727)
+- run harnx in the Orca IDE by standing in for OMP (#3797)
+- extend self-compaction to Daedalus, Sisyphus, Coeus and Techne (#3799)
+- reopen the harnx session when Orca restarts a terminal (#3801)
+- follow a session from another process (#3813)
+- add the harnx-review plugin for Claude Code and Codex (#3811)
+- `harnx list sessions --json` lists sessions as JSON for scripts. Each entry has the agent, session ID, title, last activity, parent session and the folder the session last worked in.
+- Add repeatable `--tool-call-patch <JAQ>` to `harnx-openapi-tools`. Patches rewrite a call's arguments before they're validated and encoded, so agents can send plain fields that become the wire format an API needs. A failed patch returns `patch_error` and sends no request.
+- `harnx-openapi-tools` accepts repeatable `--tool-result-patch <JAQ>` expressions that drop or rewrite fields of new responses before results are sized, previewed, stored as attachments or journaled. Call arguments are still journaled as sent. While any is configured, the server withholds HTTP error bodies for every operation, and a failing patch returns a `patch_error` with the original status instead of the response.
+- `harnx prompt --tui` opens the TUI and sends the prompt as the first message. Add `--draft` to leave it in the composer instead, and `--session-file PATH` to keep the open session's agent and ID in a file for the program that started harnx. A new example script uses these to run harnx in the Orca IDE, with your harnx agents in Orca's model menu, your harnx sessions in its session history, and the same session after Orca restarts a terminal; `docs/orca.md` explains the setup.
+- `harnx-review --mcp-stdio --store files` serves the review tools to MCP clients such as Claude Code and Codex, with no NATS broker. Agents can link reviews of pushed branches and of plans held in local files, and answer the comments. Plan files must be in the directory the server was started in or one named with `--plan-dir`. `harnx-review wait` waits for the user to submit a review and prints the feedback.
+- Frontends built on `harnx-runtime` can register a listener on a session and follow the session from another process. Workers send a small notice to the new `HARNX_SESSION_NOTICES` stream whenever they start running a session that has a listener, and the new `SessionFollower` reads a session from a saved position. Nothing listens or follows by itself, and sessions without a listener are unaffected. Upgrade the workers before registering listeners, because older workers send no notices. If your NATS users have restricted permissions, both the workers and the listening process need access to that stream: `docs/nats/storage.md` lists the subjects.
+- Web links in the TUI are clickable in terminals that support OSC 8 hyperlinks, in rendered Markdown and in the `→` rows below messages, tool results and documents. Harnx adds no hyperlinks in tool approval dialogs, because a link's text could hide where it goes. Your terminal may still detect a URL shown there and make it clickable. Some terminals need a modifier, such as Shift+click in Kitty and WezTerm or Cmd+click in iTerm2. The `→` rows no longer cut off long URLs: they wrap at the edge of the screen without added spaces, so terminals that detect URLs themselves get the whole link too.
+- Pasting an image into the TUI from Orca attaches it to your next message. Orca pastes a clipboard image as the path of a temporary file, which agents often couldn't read. The TUI now attaches the image whenever a paste contains only absolute paths of existing PNG, JPEG, WebP or GIF files.
+
+### Fixes
+
+- update assistant-ui (#3753)
+- update dependency @ag-ui/client to v1.0.7 (#3755)
+- update dependency @assistant-ui/react-markdown to v0.14.29 (#3759)
+- update rust crate a2a_lf to v0.4.4 (#3760)
+- update rust crate a2a_pb to v0.4.1 (#3763)
+- update rust crate a2a_server_lf to v0.6.1 (#3767)
+- read plan files through directories opened at startup (#3792)
+- The web UI error banner now clears request, run and compaction errors once the session recovers. A request or stream error, such as an HTTP 503 while attaching, clears when a later request starts successfully. A run error stays visible across idle refreshes and clears when a later run starts producing output. A compaction error clears when another compaction starts or completes. Session history warnings stay until you act or switch sessions, and no longer hide other errors. If a later run finishes before the web UI attaches, the earlier run error stays visible until new output arrives, you act, or you switch sessions.
+- Orca now shows interrupted and failed turns as interrupted. It ignored the status harnx sent for them before, so the previous status stayed in place.
+- Claude Code and Codex can install a `harnx-review` plugin from this repository, to review pushed branches and plan files in a browser without harnx or NATS. In Claude Code, run `/plugin marketplace add dobesv/harnx` and `/plugin install harnx-review@harnx`; in Codex, run `codex plugin marketplace add dobesv/harnx` and `codex plugin add harnx-review@harnx`. Then ask the agent to set up harnx-review. In local mode, `harnx-review` now reads the GitHub token from `harnx-review/github-token` in your config directory (`~/.config` on Linux) when neither `--github-token-file` nor `HARNX_REVIEW_GITHUB_TOKEN_FILE` is set. A `--plan-dir` that doesn't exist is now skipped with a warning instead of stopping startup.
+- `harnx-review` with `--store files` reads plan files through the allowed directories as they were when the server started, so a directory later put at the same path isn't read; restart the server after moving or recreating one. `--plan-dir` now needs only `--store files`, not `--mcp-stdio`. With `--mcp-stdio`, many small writes to stdin can no longer hold more memory than the request limit allows.
+
 ## 0.37.5 (2026-12-25)
 
 ### Features
