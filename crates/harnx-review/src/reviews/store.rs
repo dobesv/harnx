@@ -4,9 +4,9 @@ use super::{
     bucket::{
         files::FileStore,
         nats::{BucketPolicy, NatsBucket},
-        KvBucket,
+        Entry, KvBucket,
     },
-    conflict, gone,
+    conflict, gone, ledger,
     model::{PlanToken, ReviewDoc, ReviewVersion},
     random_id,
     storage::{ReviewBucket, BUCKET_BYTES, REVIEW_BYTES, VIEWED_BYTES},
@@ -81,6 +81,16 @@ impl ReviewStore {
             .to_std()
             .is_ok_and(|age| age >= self.policy.retention)
     }
+    /// Decodes a stored review, upgraded in memory if its kind uses the submission rules. The
+    /// next write saves the upgrade. Every read of a stored review goes through here.
+    fn decode_doc(&self, entry: &Entry) -> Result<ReviewDoc> {
+        let doc: ReviewDoc = self.docs.decode(entry)?;
+        ledger::check_format(&doc)?;
+        if self.policy.submission_reviews.covers_target(&doc.target) {
+            return Ok(ledger::upgrade::upgrade(doc));
+        }
+        Ok(doc)
+    }
     pub async fn read(&self, target: &ReviewTarget) -> Result<Option<ReviewVersion>> {
         let Some(entry) = self
             .docs
@@ -90,7 +100,7 @@ impl ReviewStore {
         else {
             return Ok(None);
         };
-        let doc: ReviewDoc = self.docs.decode(&entry)?;
+        let doc = self.decode_doc(&entry)?;
         if doc.target != *target {
             return Err(super::unavailable());
         }
@@ -153,7 +163,7 @@ impl ReviewStore {
         for _ in 0..CAS_ATTEMPTS {
             let entry = self.docs.entry(&key).await?;
             if let Some(entry) = entry.as_ref().filter(|e| e.is_live()) {
-                let doc: ReviewDoc = self.docs.decode(entry)?;
+                let doc = self.decode_doc(entry)?;
                 if !self.expired(&doc) {
                     if doc.target != *target {
                         return Err(super::unavailable());
@@ -167,13 +177,14 @@ impl ReviewStore {
                 continue;
             }
             let now = Utc::now();
+            let uses_ledger = self.policy.submission_reviews.covers_target(target);
             let doc = ReviewDoc {
                 repository: repository.cloned(),
                 target: target.clone(),
                 generation: random_id()?,
                 url: url.into(),
                 comments: Vec::new(),
-                reviewers: Default::default(),
+                reviewers: (!uses_ledger).then(Default::default),
                 created_at: now,
                 updated_at: now,
                 submits: 0,
@@ -184,6 +195,7 @@ impl ReviewStore {
                     }
                     _ => None,
                 },
+                ledger: uses_ledger.then(Default::default),
             };
             match self
                 .docs
@@ -268,7 +280,7 @@ impl ReviewStore {
             let Some(entry) = self.docs.entry(&key).await?.filter(|e| e.is_live()) else {
                 continue;
             };
-            match self.docs.decode::<ReviewDoc>(&entry) {
+            match self.decode_doc(&entry) {
                 Ok(doc) if self.expired(&doc) => {
                     self.docs.delete(&key, entry.revision).await?;
                 }

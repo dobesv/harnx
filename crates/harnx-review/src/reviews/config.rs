@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::model::ReviewTarget;
 use std::time::Duration;
 
 pub(crate) const RETENTION_SECONDS: u64 = 30 * 86400;
@@ -33,12 +34,32 @@ impl ReviewOptions {
         }
     }
 }
+/// Which kinds of review use the submission rules, and so store a ledger. It decides how records
+/// are created and whether old ones are upgraded; a record that has a ledger keeps it whatever
+/// this says. Not an operator option.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SubmissionReviews {
+    #[default]
+    None,
+    Plans,
+    All,
+}
+impl SubmissionReviews {
+    pub(super) fn covers_target(self, target: &ReviewTarget) -> bool {
+        match self {
+            Self::None => false,
+            Self::Plans => matches!(target, ReviewTarget::Plan { .. }),
+            Self::All => true,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct ReviewPolicy {
     pub retention: Duration,
     pub reconcile_interval: Duration,
     pub auth_interval: Duration,
     pub max_streams: usize,
+    pub submission_reviews: SubmissionReviews,
 }
 impl Default for ReviewPolicy {
     fn default() -> Self {
@@ -47,6 +68,7 @@ impl Default for ReviewPolicy {
             reconcile_interval: Duration::from_secs(RECONCILE_SECONDS),
             auth_interval: Duration::from_secs(RECHECK_SECONDS),
             max_streams: STREAM_LIMIT,
+            submission_reviews: SubmissionReviews::None,
         }
     }
 }

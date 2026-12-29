@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::agent_view::AgentThread;
+use super::ledger::{CompletedBy, ReviewLedger, SentText};
+use super::public_view::public_review;
 use crate::model::{FileEntry, FileRequest, Quote, Repository, ReviewTarget, Side, Snapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,13 @@ impl From<&crate::auth::BrowserActor> for ReviewAuthor {
 impl ReviewAuthor {
     pub fn owns(&self, user: u64) -> bool {
         matches!(self, Self::Github { github_user_id, .. } if *github_user_id == user)
+    }
+    /// The human reviewer's stable identity; logins can change. `None` for agents.
+    pub(crate) fn reviewer_id(&self) -> Option<u64> {
+        match self {
+            Self::Github { github_user_id, .. } => Some(*github_user_id),
+            Self::Machine { .. } => None,
+        }
     }
 }
 /// Where a comment points, plus the browser URL that shows it.
@@ -103,6 +112,10 @@ pub struct ReviewReply {
     pub author: ReviewAuthor,
     pub body: String,
     pub created_at: DateTime<Utc>,
+    /// Submission that sent this human reply. Agent replies never have one: they're always
+    /// visible. Only set in reviews with a ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewComment {
@@ -114,9 +127,27 @@ pub struct ReviewComment {
     pub body: String,
     pub anchor: CommentAnchor,
     pub replies: Vec<ReviewReply>,
+    /// What agents see. A human reopening not sent yet is in `reopened_by`.
     pub completed: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    // The rest is only set in reviews with a ledger.
+    /// When and in which wording this comment was sent. `None`: agents must not see its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<SentText>,
+    /// Who reopened the thread, until that person submits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_by: Option<ReviewAuthor>,
+    /// The submission that last sent a reopening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_in: Option<u64>,
+    /// Who completed the thread. `None` on a completed thread: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_by: Option<CompletedBy>,
+    /// The version agents are given and checked against, once unsent changes made it differ
+    /// from `version`. `None`: the same as `version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<u64>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,7 +169,10 @@ pub struct ReviewDoc {
     pub generation: String,
     pub url: String,
     pub comments: Vec<ReviewComment>,
-    pub reviewers: BTreeMap<u64, ReviewerReady>,
+    /// Each reviewer's ready selection, in reviews without a ledger. Exactly one of this and
+    /// `ledger` is present; `ReviewStore::decode_doc` refuses other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<BTreeMap<u64, ReviewerReady>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// How many submits this generation has had. A repeat of a reviewer's current submit isn't
@@ -152,6 +186,11 @@ pub struct ReviewDoc {
     /// generation. Stored only: API responses, review URLs and delivery messages omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<PlanToken>,
+    /// What was submitted, in reviews that use the submission rules. Versions that don't know
+    /// this field miss the required `reviewers` and refuse the record, instead of dropping the
+    /// send history on their next write or showing unsent text to agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<ReviewLedger>,
 }
 /// A plan review's capability token. `Debug` hides the value so the token can't reach logs
 /// through a derived `Debug` of the document.
@@ -260,46 +299,6 @@ fn plan_route(path: &str) -> Option<&str> {
 }
 fn is_zero(count: &u64) -> bool {
     *count == 0
-}
-/// The response view of a stored document: everything except the submit count, idempotency
-/// records and the plan access token.
-fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct Public<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        repository: &'a Option<Repository>,
-        target: &'a ReviewTarget,
-        generation: &'a str,
-        url: &'a str,
-        comments: &'a [ReviewComment],
-        reviewers: &'a BTreeMap<u64, ReviewerReady>,
-        created_at: &'a DateTime<Utc>,
-        updated_at: &'a DateTime<Utc>,
-    }
-    let ReviewDoc {
-        repository,
-        target,
-        generation,
-        url,
-        comments,
-        reviewers,
-        created_at,
-        updated_at,
-        submits: _,
-        idempotency: _,
-        access_token: _,
-    } = doc;
-    Public {
-        repository,
-        target,
-        generation,
-        url,
-        comments,
-        reviewers,
-        created_at,
-        updated_at,
-    }
-    .serialize(serializer)
 }
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -707,6 +706,81 @@ mod serde_compat {
         assert_eq!(anchors[0].quote.as_ref().unwrap().text, "five\nsix\n");
         assert!(anchors[1].lines.is_none());
         assert!(anchors[2].revision.is_none());
+    }
+
+    const STORED_BEFORE_THE_LEDGER: &str = concat!(
+        r#"{"repository":{"id":42,"name":{"owner":"o","name":"r"},"default_branch":"main"},"#,
+        r#""target":{"kind":"commit","repo_id":42,"head_sha":"abc"},"generation":"g","#,
+        r#""url":"http://localhost/review","comments":[{"id":"c1","#,
+        r#""author":{"kind":"github","github_user_id":7,"login":"octo"},"content_version":1,"#,
+        r#""version":2,"body":"looks off","anchor":{"plan":{"item_url":"cid:plan:a/b/c","#,
+        r#""revision":3},"url":"u"},"replies":[{"id":"r1","#,
+        r#""author":{"kind":"machine","principal":"agent"},"body":"fixed","#,
+        r#""created_at":"2026-12-11T00:00:00Z"}],"completed":true,"#,
+        r#""created_at":"2026-12-11T00:00:00Z","updated_at":"2026-12-11T00:00:00Z"}],"#,
+        r#""reviewers":{"7":{"author":{"kind":"github","github_user_id":7,"login":"octo"},"#,
+        r#""selected":[{"id":"c1","content_version":1}]}},"created_at":"2026-12-11T00:00:00Z","#,
+        r#""updated_at":"2026-12-11T00:00:00Z","submits":3,"#,
+        r#""idempotency":[{"key":"k","request":"r","created":"c1"}],"access_token":"t"}"#,
+    );
+
+    #[test]
+    fn a_record_without_a_ledger_serializes_byte_for_byte_as_before() {
+        let doc: ReviewDoc = serde_json::from_str(STORED_BEFORE_THE_LEDGER).unwrap();
+        assert_eq!(
+            serde_json::to_string(&doc).unwrap(),
+            STORED_BEFORE_THE_LEDGER
+        );
+    }
+
+    /// `ReviewDoc` as versions before the ledger declare it.
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "only decoding it matters")]
+    struct PreviousReviewDoc {
+        #[serde(default)]
+        repository: Option<Repository>,
+        target: ReviewTarget,
+        generation: String,
+        url: String,
+        comments: Vec<ReviewComment>,
+        reviewers: BTreeMap<u64, ReviewerReady>,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+        #[serde(default)]
+        submits: u64,
+        #[serde(default)]
+        idempotency: Vec<IdempotencyRecord>,
+        #[serde(default)]
+        access_token: Option<PlanToken>,
+    }
+
+    /// Those versions would drop the send history on their next write, so they must not read it.
+    #[test]
+    fn versions_before_the_ledger_cannot_decode_a_record_with_one() {
+        serde_json::from_str::<PreviousReviewDoc>(STORED_BEFORE_THE_LEDGER).unwrap();
+        let mut record: Value = serde_json::from_str(STORED_BEFORE_THE_LEDGER).unwrap();
+        record.as_object_mut().unwrap().remove("reviewers");
+        record["ledger"] = json!({"submissions": [], "deleted": []});
+        let written = serde_json::to_string(&round_trip(record)).unwrap();
+        let error = serde_json::from_str::<PreviousReviewDoc>(&written).unwrap_err();
+        assert!(
+            error.to_string().starts_with("missing field `reviewers`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_review_with_a_ledger_is_served_with_nobody_ready() {
+        let mut doc = test_support::doc();
+        doc.reviewers = None;
+        doc.ledger = Some(ReviewLedger::default());
+        let review = ReviewVersion {
+            revision: 1,
+            review: doc,
+        };
+        let public = serde_json::to_value(review).unwrap();
+        assert_eq!(public["review"]["reviewers"], json!({}));
+        assert!(public["review"].get("ledger").is_none());
     }
 
     #[test]

@@ -42,13 +42,14 @@ pub struct AgentReply {
     pub created_at: DateTime<Utc>,
 }
 
-/// Each reviewer whose whole ready selection resolves, with the threads it selects.
+/// Each reviewer whose whole ready selection resolves, with the threads it selects. Empty for a
+/// review with a ledger, whose send state isn't read here yet.
 pub fn agent_view(doc: &ReviewDoc) -> AgentView {
     let mut view = AgentView {
         reviewers: Vec::new(),
         threads: Vec::new(),
     };
-    for ready in doc.reviewers.values() {
+    for ready in doc.reviewers.iter().flatten().map(|(_, ready)| ready) {
         // Validate the complete selection before exposing any of an author's ready feedback.
         if let Some(selected) = selected_comments(doc, ready) {
             view.threads.extend(selected.into_iter().map(agent_thread));
@@ -58,7 +59,8 @@ pub fn agent_view(doc: &ReviewDoc) -> AgentView {
     view
 }
 
-fn selected_comments<'a>(
+/// The comments of a ready selection, or `None` when any of them changed or is gone.
+pub(super) fn selected_comments<'a>(
     doc: &'a ReviewDoc,
     ready: &ReviewerReady,
 ) -> Option<Vec<&'a ReviewComment>> {
@@ -89,6 +91,12 @@ fn agent_thread(comment: &ReviewComment) -> AgentThread {
         completed,
         created_at,
         updated_at,
+        // Set only in reviews with a ledger, which `agent_view` leaves out.
+        sent: _,
+        reopened_by: _,
+        reopened_in: _,
+        completed_by: _,
+        agent_version: _,
     } = comment.clone();
     AgentThread {
         id,
@@ -110,6 +118,7 @@ fn agent_reply(reply: ReviewReply) -> AgentReply {
         author,
         body,
         created_at,
+        sent: _,
     } = reply;
     AgentReply {
         id,
@@ -169,6 +178,7 @@ mod tests {
             .collect();
         let ready = json!({"author": author(user), "selected": selected});
         doc.reviewers
+            .get_or_insert_default()
             .insert(user, serde_json::from_value(ready).unwrap());
     }
 
