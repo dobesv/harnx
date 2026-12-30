@@ -31,7 +31,9 @@ Before committing, run the full [required verification pipeline](docs/developmen
 quality gate, and changeset check). Do not ignore warnings or worsen rustqual findings.
 Use `cargo xtask test` for routine local verification. It runs nextest for affected
 packages and reuses passing results. Use `cargo nextest run` directly for targeted
-or stress runs, never `cargo test`. An empty selection needs no test run.
+or stress runs, never `cargo test`. Select a crate with
+`--workspace -E 'package(=<name>)'` rather than `-p <name>`, which usually
+[recompiles its dependencies](docs/development/verification.md#verifying-changes). An empty selection needs no test run.
 
 Skip tests that mirror static configuration, hardcode inventory counts without
 a behavioral requirement, or pin human-facing prompt prose. For agent specs,

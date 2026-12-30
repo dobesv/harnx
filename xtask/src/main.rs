@@ -14,9 +14,26 @@ mod git;
 mod quality;
 
 fn main() {
+    clear_package_env();
     if let Err(err) = run() {
         eprintln!("Error: {err:#}");
         std::process::exit(1);
+    }
+}
+
+/// Drop the variables `cargo run` sets to describe the xtask package, which
+/// every command started here would inherit. `ring`'s build script reruns when
+/// they change, so a build started by `cargo xtask` and one started from a
+/// shell each recompiled `ring` and everything above it, most of the workspace
+/// included, after the other had run.
+fn clear_package_env() {
+    for (name, _) in env::vars_os() {
+        let described = name.to_str().is_some_and(|name| {
+            name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_")
+        });
+        if described {
+            env::remove_var(name);
+        }
     }
 }
 
@@ -755,6 +772,21 @@ mod tests {
                 None => env::remove_var(self.key),
             }
         }
+    }
+
+    #[test]
+    fn child_commands_do_not_inherit_the_xtask_package_env() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // Nextest runs each test in its own process, with these variables set.
+        for name in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR"] {
+            assert!(env::var_os(name).is_some(), "{name} should start out set");
+        }
+        let path = env::var_os("PATH");
+        clear_package_env();
+        for name in ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR"] {
+            assert_eq!(env::var_os(name), None, "{name}");
+        }
+        assert_eq!(env::var_os("PATH"), path);
     }
 
     #[test]

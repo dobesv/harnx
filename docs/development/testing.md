@@ -424,9 +424,11 @@ a test broker configured in `nats_servers/local.yaml` (such as `TestEnv` in
   builds only the crates it tests, and `workspace_binary` looks in
   `target/debug` next to the test executable and runs `cargo build -p <pkg>`
   only when the binary is missing. After editing a tool server (such as
-  `harnx-plans-tools`) or a shared library crate, run `cargo build -p <pkg>`
-  (or `cargo build --workspace`) before running targeted `nextest` tests, or they
-  will execute the stale binary in `target/debug`.
+  `harnx-plans-tools`) or a shared library crate, run
+  `cargo build --workspace --bins --examples` before running targeted `nextest`
+  tests, or they will execute the stale binary in `target/debug`. `--examples`
+  keeps the features the same as in a test build (see
+  [verification](verification.md#verifying-changes)).
 - **Populate `input.resolved_tools` in `AgentCallFn` prompt-capture stubs.** In
   production, `prepare_completion_data` (`crates/harnx-runtime/src/config/input.rs`)
   populates `input.resolved_tools` with

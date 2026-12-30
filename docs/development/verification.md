@@ -9,7 +9,7 @@ Run the mandatory pipeline and select affected tests.
 You MUST run the full verification pipeline before committing:
 
 ```sh
-cargo build --workspace                                       # Compile the project, including sibling bins the e2e tests spawn
+cargo build --workspace --all-targets                         # Compile the project and its tests, including sibling bins the e2e tests spawn
 cargo fmt --all                                               # Auto-format code (rustup uses rust-toolchain.toml version — matches CI)
 cargo clippy --workspace --all-targets -- -D warnings         # Lint — treat warnings as errors
 cargo xtask test                                              # Run affected packages without a reusable pass
@@ -26,6 +26,24 @@ If the workspace build fails with `Permission denied (os error 13)` from
 `protoc-bin-vendored-linux-x86_64`, the cargo registry is on a noexec mount, so
 `a2a-pb`'s vendored protoc binary can't run. Prefix cargo commands with
 `PROTOC=/usr/bin/protoc` to use the system protoc instead.
+
+**Build one set of features.** Cargo resolves features for the packages and
+targets a command names, and compiles a separate copy of every crate whose
+features differ. These commands share one copy: `cargo build --workspace
+--all-targets`, `cargo xtask test` and `cargo nextest run --workspace`. Plain
+`cargo build --workspace` leaves out the features that dev-dependencies enable,
+and each `-p <pkg>` selection resolves its own set, so either can recompile a
+hundred or more crates in a tree where everything is already built. Select
+tests with a filter instead:
+
+```sh
+cargo nextest run --workspace -E 'package(=harnx-serve) & test(/session/)'
+```
+
+To refresh only the binaries, use `cargo build --workspace --bins --examples`;
+`--examples` is what enables the dev-dependency features. `-p` can still be
+quicker while you repeat one crate's tests after edits to a crate that most of
+the workspace depends on, because it skips building the dependents' tests.
 
 **Reuse local passes.** Run `cargo xtask test` after the workspace build, even
 when you expect no affected packages. It applies the same selection as
