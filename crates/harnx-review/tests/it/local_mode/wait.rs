@@ -348,7 +348,7 @@ async fn only_a_submit_changes_the_cursor() {
     };
     let author = ReviewAuthor::from(&actor);
     let replied = store.reply(&target, &author, &comment.id, &reply, None);
-    let version = replied.await.unwrap().review.comments[0].version;
+    let version = replied.await.unwrap().version.review.comments[0].version;
     assert_eq!(fx.cursor(&comparison).await, since);
 
     let resolve = SetCompleted {

@@ -53,6 +53,9 @@ pub(crate) const QUOTE_LINE_SPAN: u32 = 200;
 pub(crate) const QUOTE_BYTES: usize = 16 * KIB;
 pub(crate) const HTTP_REQUESTS: usize = 32;
 pub(crate) const HTTP_BODY_BYTES: usize = 128 * KIB;
+/// For `POST .../submissions` only: 300 acknowledged threads take about 51 KiB, and a 16 KiB message
+/// can grow to 96 KiB when escaped.
+pub(crate) const SUBMISSION_BODY_BYTES: usize = 256 * KIB;
 pub(crate) const HTTP_URL_BYTES: usize = 64 * KIB;
 pub(crate) const HTTP_RESPONSE_BYTES: usize = 8 * MIB;
 pub(crate) const HTTP_DEADLINE_SECONDS: u64 = 180;

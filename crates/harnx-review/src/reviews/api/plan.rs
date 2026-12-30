@@ -16,6 +16,7 @@
 pub mod access;
 pub mod attachment;
 mod create;
+mod submissions;
 mod view;
 
 pub use access::{AttachmentOrigin, PlanAccess};
@@ -115,28 +116,17 @@ impl PlanReviewState {
                 put(complete),
             )
             .route("/api/plans/{plan}/submit", post(submit));
-        super::mount(&prefix, routes).with_state(self)
+        let submissions = Router::new().route(
+            "/api/plans/{plan}/submissions",
+            post(submissions::submit_unsent),
+        );
+        super::mount(&prefix, routes, submissions).with_state(self)
     }
     fn respond(&self, review: ReviewVersion) -> Result<Response> {
-        crate::http::bounded_json(&review.rebased(&self.service.cache.config().public_base))
+        crate::http::bounded_json(&review.rebased(self.public_base()))
     }
-
-    /// [`Self::respond`] plus the id of the comment a create added or replayed.
-    fn respond_created(
-        &self,
-        review: ReviewVersion,
-        comment_id: Option<String>,
-    ) -> Result<Response> {
-        #[derive(serde::Serialize)]
-        struct Created {
-            #[serde(flatten)]
-            version: ReviewVersion,
-            comment_id: Option<String>,
-        }
-        crate::http::bounded_json(&Created {
-            version: review.rebased(&self.service.cache.config().public_base),
-            comment_id,
-        })
+    fn public_base(&self) -> &url::Url {
+        &self.service.cache.config().public_base
     }
 }
 
@@ -258,11 +248,11 @@ async fn reply(
     let idempotency = key
         .map(|key| Idempotency::reply(&actor, &comment, key, &request.body))
         .transpose()?;
-    api.respond(
-        api.store
-            .reply(&target, &actor, &comment, &request, idempotency.as_ref())
-            .await?,
-    )
+    let written = api
+        .store
+        .reply(&target, &actor, &comment, &request, idempotency.as_ref())
+        .await?;
+    written.reply_response(api.public_base())
 }
 
 async fn complete(

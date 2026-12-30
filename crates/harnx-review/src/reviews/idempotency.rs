@@ -20,8 +20,8 @@ pub(super) const HEADER: &str = "idempotency-key";
 /// budget for feedback.
 pub(super) const RECORDS: usize = 128;
 const KEY_BYTES: usize = 128;
-/// Room `fit` leaves under the record limit: NATS counts the CAS update's headers against the
-/// message size too, so a document packed to the exact byte limit can still be refused.
+/// Room `fit` leaves under the record limit. It's more than an update needs for its headers, so
+/// that the next small write doesn't have to drop records again.
 const FIT_HEADROOM: usize = 4 * 1024;
 
 /// Client key bound to its actor, operation and request content.

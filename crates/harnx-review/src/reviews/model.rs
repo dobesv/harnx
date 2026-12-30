@@ -187,8 +187,9 @@ pub struct ReviewDoc {
     pub access_token: Option<PlanToken>,
     /// What was submitted, in reviews that use the submission rules. Versions that don't know
     /// this field miss the required `reviewers` and refuse the record, instead of dropping the
-    /// send history on their next write or showing unsent text to agents. Stored only: API
-    /// responses omit it.
+    /// send history on their next write or showing unsent text to agents. Browsers get
+    /// its submissions and standing verdicts through `public_view`, without the idempotency digests
+    /// and the deleted threads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<ReviewLedger>,
 }

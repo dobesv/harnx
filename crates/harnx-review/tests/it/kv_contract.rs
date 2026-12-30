@@ -278,6 +278,33 @@ async fn nats_update_past_its_deadline_is_refused() {
     update_past_its_deadline_is_refused(nats_bucket(&f).await).await;
 }
 
+/// `ReviewBucket` leaves room for this header under the record limit.
+#[tokio::test]
+async fn nats_counts_the_revision_header_towards_the_record_limit() {
+    let f = ReviewFixture::new().await;
+    let kv = f
+        .auth
+        .js
+        .create_key_value(async_nats::jetstream::kv::Config {
+            bucket: "header_size".into(),
+            max_value_size: 4096,
+            ..Default::default()
+        });
+    let kv = kv.await.unwrap();
+    // No header, so all of the limit is for the value.
+    let revision = kv.put("k", vec![b'x'; 4096].into()).await.unwrap();
+    let header = |revision: u64| {
+        format!("NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {revision}\r\n\r\n").len()
+    };
+    let room = 4096 - header(revision);
+    let refused = kv.update("k", vec![b'x'; room + 1].into(), revision);
+    let refused = refused.await.unwrap_err().to_string();
+    assert!(refused.contains("maximum"), "{refused}");
+    let fits = kv.update("k", vec![b'x'; room].into(), revision);
+    fits.await.unwrap();
+    assert_eq!(header(u64::MAX), 71);
+}
+
 #[tokio::test]
 async fn nats_delete_only_at_the_expected_revision() {
     let f = ReviewFixture::new().await;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{selection, ReviewFixture};
+use super::fixture::{selection, version_only, ReviewFixture};
 use axum::http::{HeaderMap, Method, StatusCode};
 use serde_json::{json, Value};
 
@@ -22,6 +22,14 @@ fn create_body(comparison: &Value, text: &str) -> Value {
         "locator": {"snapshot": comparison["snapshot"], "file": file},
         "lines": null,
     })
+}
+
+/// What repeating the request that `first` answered returns while nothing else changes.
+fn repeated(first: &Value) -> Value {
+    let mut repeated = first.clone();
+    assert_eq!(repeated["replayed"], false);
+    repeated["replayed"] = json!(true);
+    repeated
 }
 
 fn comments(review: &Value) -> &Vec<Value> {
@@ -71,8 +79,8 @@ async fn keyed_create_repeats_return_the_original_comment_per_actor_across_repli
             Some(body.clone()),
         )
         .await;
-    assert_eq!(repeat, first);
-    assert_eq!(f.read(&f.a, &f.bob).await, first);
+    assert_eq!(repeat, repeated(&first));
+    assert_eq!(f.read(&f.a, &f.bob).await, version_only(first.clone()));
     // Responses never expose the records, but the stored document keeps them as digests.
     assert!(first["review"].get("idempotency").is_none());
     let doc = stored(&f).await;
@@ -134,7 +142,8 @@ async fn keyed_create_repeat_does_not_clear_readiness_set_after_the_original() {
             Some(body),
         )
         .await;
-    assert_eq!(repeat, ready);
+    assert_eq!(repeat["replayed"], true);
+    assert_eq!(version_only(repeat), ready);
     assert_eq!(f.feedback().await["ready"], true);
 }
 
@@ -168,7 +177,7 @@ async fn keyed_reply_repeats_return_the_original_reply_even_with_a_stale_version
             Some(reply(1, "answer")),
         )
         .await;
-    assert_eq!(stale, first);
+    assert_eq!(stale, repeated(&first));
     // A retry after a refetch carries the new version and would otherwise post twice.
     let refetched = f
         .json(
@@ -179,7 +188,7 @@ async fn keyed_reply_repeats_return_the_original_reply_even_with_a_stale_version
             Some(reply(2, "answer")),
         )
         .await;
-    assert_eq!(refetched, first);
+    assert_eq!(refetched, repeated(&first));
     assert_eq!(stored(&f).await["idempotency"].as_array().unwrap().len(), 1);
 
     let reused = f
@@ -262,7 +271,7 @@ async fn keyed_create_replay_answers_before_fetching_the_pinned_file() {
             Some(body.clone()),
         )
         .await;
-    assert_eq!(replay, first);
+    assert_eq!(replay, repeated(&first));
     // A reused key with other content is still rejected, without fetching the pinned file.
     let mut moved = body.clone();
     moved["lines"] = json!({"side": "new", "start": 1, "end": 1});

@@ -67,7 +67,7 @@ async fn plan_record(f: &AuthFixture) -> (String, Value, Arc<FileBucket>) {
 }
 
 /// The only record in `bucket`: its key, content and bucket.
-pub(super) async fn only_record(bucket: Arc<FileBucket>) -> (String, Value, Arc<FileBucket>) {
+pub(crate) async fn only_record(bucket: Arc<FileBucket>) -> (String, Value, Arc<FileBucket>) {
     let keys = bucket.keys("").await.unwrap();
     let [key] = &keys[..] else {
         panic!("{keys:?}");

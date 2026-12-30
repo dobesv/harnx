@@ -9,7 +9,11 @@ use super::{
     tools::message,
     wait::feedback,
 };
-use crate::nats_auth::fixture::{AuthFixture, SERVICE_USER_ID};
+use crate::{
+    nats_auth::fixture::{AuthFixture, SERVICE_USER_ID},
+    submissions::desk::submit_of_all_unsent,
+};
+use axum::http::{Method, StatusCode};
 use harnx_review::{
     auth::{config::OAuthProvider, BrowserActor},
     model::ReviewTarget,
@@ -190,6 +194,23 @@ impl Reviewed {
         deleted.await.unwrap();
     }
 
+    /// The service user submits everything they have unsent, from their page.
+    async fn submit_from_page(&self) {
+        let ReviewTarget::Commit { repo_id, head_sha } = &self.target else {
+            unreachable!("the linked review is of a commit");
+        };
+        let local = &self.session.local;
+        let path = format!("/api/reviews/{repo_id}/{head_sha}");
+        let (_, loaded) = local.get(&path).await;
+        let mut request = submit_of_all_unsent(&loaded, SERVICE_USER_ID, ("comment", ""));
+        request["generation"] = json!(self.generation());
+        let mut headers = local.write_headers();
+        headers.insert("idempotency-key", "from-page".parse().unwrap());
+        let path = format!("{path}/submissions");
+        let (status, answer) = local.send(Method::POST, &path, &headers, request).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
     /// Arguments that name the linked review and a comment.
     fn about(&self, id: &str, version: u64) -> Value {
         let review = with(review_args(&self.linked), "comment_id", json!(id));
@@ -201,6 +222,14 @@ impl Reviewed {
             .session
             .call("reviews_feedback", review_args(&self.linked));
         read.await.unwrap()
+    }
+
+    /// The feedback, and the ids of its two threads.
+    async fn read_both(&self) -> (Value, [String; 2]) {
+        let read = self.read().await;
+        let id = |index: usize| read["comments"][index]["id"].as_str().unwrap().to_owned();
+        let ids = [id(0), id(1)];
+        (read, ids)
     }
 
     async fn refused(&self, tool: &str, args: Value) -> String {
@@ -277,9 +306,7 @@ async fn a_review_with_only_drafts_is_not_ready_and_a_new_link_still_waits() {
 #[tokio::test]
 async fn tools_and_wait_never_show_unsent_text() {
     let reviewed = Reviewed::new().await;
-    let read = reviewed.read().await;
-    let [first, second] =
-        [0, 1].map(|index| read["comments"][index]["id"].as_str().unwrap().to_owned());
+    let (_, [first, second]) = reviewed.read_both().await;
     for (author, other, id) in [
         (SERVICE_USER_ID, OTHER_USER, &first),
         (OTHER_USER, SERVICE_USER_ID, &second),
@@ -341,4 +368,36 @@ async fn tools_and_wait_never_show_unsent_text() {
             assert!(!refused.contains(UNSENT), "{refused}");
         }
     }
+}
+
+/// Both reviewers have an edit and replies to submit, and only one submits.
+#[tokio::test]
+async fn wait_and_tools_hold_back_the_other_reviewers_text_after_one_submits() {
+    let reviewed = Reviewed::new().await;
+    let (read, [first, second]) = reviewed.read_both().await;
+    reviewed
+        .edit(SERVICE_USER_ID, &first, "NOW SENT edit")
+        .await;
+    reviewed
+        .edit(OTHER_USER, &second, &format!("{UNSENT} edit"))
+        .await;
+    for id in [&first, &second] {
+        reviewed.reply(OTHER_USER, id).await;
+    }
+    let relinked = reviewed.session.link().await;
+    reviewed.submit_from_page().await;
+
+    let (waited, _) = feedback(&wait_args(&relinked)).await;
+    let whole = reviewed.read().await.to_string();
+    for text in [&waited, &whole] {
+        assert!(text.contains("NOW SENT edit"), "{text}");
+        assert!(text.contains("comment by the second"), "{text}");
+        assert!(!text.contains(UNSENT) && !text.contains(DRAFT), "{text}");
+    }
+    // The version read before the submit is refused without saying what else there is.
+    let version = read["comments"][0]["version"].as_u64().unwrap();
+    let refused = reviewed.refused("reviews_resolve", reviewed.about(&first, version));
+    let refused = refused.await;
+    assert!(refused.starts_with("review_conflict"), "{refused}");
+    assert!(!refused.contains(UNSENT), "{refused}");
 }

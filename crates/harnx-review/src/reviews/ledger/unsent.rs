@@ -31,14 +31,6 @@ pub(crate) struct UnsentReplies<'a> {
 }
 
 /// One entry per reviewer in [`unsent_authors`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the submission endpoint, which comes later"
-    )
-)]
-// qual:test_helper — only tests call it so far; drop this with the attribute above.
 pub(crate) fn unsent_changes(comment: &ReviewComment) -> Vec<UnsentChanges<'_>> {
     unsent_authors(comment)
         .into_iter()

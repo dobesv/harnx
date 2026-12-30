@@ -17,6 +17,7 @@ mod public_view;
 pub mod registrations;
 mod storage;
 pub mod store;
+mod submission;
 mod threads;
 mod validation;
 mod viewed;

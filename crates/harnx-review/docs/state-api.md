@@ -60,6 +60,15 @@ A retained review read authorizes by immutable repository id, without fetching c
 quotes remain readable when history removal/cache eviction makes pinned code return
 `410 snapshot_unavailable`. Don't discard annotations or editor text when code is unavailable.
 
+A stored review has one of two formats. Reviews without `submissions` use the selections and
+readiness described under [Comments and readiness](#comments-and-readiness). Reviews that have it
+are ledger reviews and use [Submissions](#submissions) instead. A setting turns the ledger format on
+for plan reviews or for all reviews. It's off, so no deployment has ledger reviews yet. Once it
+covers a review, an existing one is upgraded when it's read, and the next write saves the upgrade.
+Clients must then use `/submissions`, not `/submit`. Turning the setting off again leaves reviews
+with a saved ledger as they are. The types here are for both, except for the fields that
+`Submissions` adds.
+
 ## Comments and readiness
 
 | Method and suffix after `api/reviews/{repo_id}/{head_sha}` | JSON body |
@@ -69,7 +78,8 @@ quotes remain readable when history removal/cache eviction makes pinned code ret
 | DELETE `/comments/{id}` | `{generation, content_version}` |
 | POST `/comments/{id}/replies` | `{generation, version, body}` |
 | PUT `/comments/{id}/completed` | `{generation, version, completed}` |
-| POST `/submit` | `{generation, expected_revision, selected: [{id, content_version}]}` |
+| POST `/submit` | `{generation, expected_revision, selected: [{id, content_version}]}`. Not for ledger reviews |
+| POST `/submissions` | Only for ledger reviews, see [Submissions](#submissions) |
 
 POST `/comments` and POST `/comments/{id}/replies` accept an optional `Idempotency-Key`
 header (1-128 characters from `A-Za-z0-9._:-`). The review stores the key, scoped to the
@@ -87,7 +97,11 @@ non-idempotent behavior. Keys aren't returned in any response. Replicas running 
 build drop the records when they rewrite a review, so deduplication holds once every replica
 runs a version that stores them.
 
-Browser mutations return a full `ReviewVersion`. Only an author can edit/delete their text
+Browser mutations return a full `ReviewVersion`. POST `/comments` adds `comment_id` and
+`replayed`, and POST `/comments/{id}/replies` adds `reply_id` and `replayed`. `replayed` is `true`
+when an earlier request with the same key did the work; the id is then the one that request
+created, even if other comments or replies were added since. The id is `null` only when replaying
+a request recorded before ids were stored. Only an author can edit/delete their text
 or select it for Submit. Any repo-authorized browser user can reply or complete/reopen a
 comment. Identity comes from GitHub's immutable user id, not the device or request body.
 
@@ -123,6 +137,8 @@ text or force text conflicts. Replies/completion use the thread version and conf
 that thread changed. Unrelated document edits may retry CAS internally; stale same-comment
 versions return 409. Preserve local editor text and refetch instead of silently overwriting.
 
+The next two paragraphs hold only for reviews without a ledger.
+
 Submit is an explicit current selection, not an immutable copied batch. Selection order
 is irrelevant; duplicate ids are rejected. An empty selection is explicit approval. If
 selection and content versions exactly match the author's already-ready state, Submit is
@@ -143,6 +159,133 @@ comment keeps its own base, merge base, paths, blob ids and permalink. Group/mar
 from another comparison context; never relocate them silently. Whole-file outdated checks
 compare both blob ids; line annotations compare the selected side's blob id. Keep quotes
 visible even for outdated or unavailable code.
+
+## Submissions
+
+This section holds only for ledger reviews. There, comments, edits, replies and reopenings are
+visible to other reviewers when saved, and to agents once their author submits them. Completing a
+thread is visible to agents at once. `reviewers` is always empty and POST `/submit` answers
+`400 page_outdated`.
+
+`POST api/reviews/{repo_id}/{head_sha}/submissions` and `POST api/plans/{plan}/submissions` send
+everything the reviewer hasn't submitted yet, with a verdict and an optional message:
+
+```typescript
+// Idempotency-Key header is required, 1-128 characters from A-Za-z0-9._:-
+type SubmitRequest = {
+  generation: string;
+  verdict: 'comment' | 'approve' | 'request_changes';
+  message: string;                    // blank means none
+  expected: {
+    last_submission: number | null;   // my highest-numbered submission on the page
+    plan_version?: string | null;     // needed to approve a plan, otherwise ignored
+    threads: {                        // threads with something of mine in `unsent`
+      id: string;
+      own: boolean;                   // I wrote the original comment
+      content_version: number | null;
+      replies: { count: number; last: string } | null;
+      reopened: boolean;
+    }[];
+  };
+};
+type SubmitResponse = ReviewVersion & {
+  outcome: 'submitted' | 'already_approved';
+  replayed: boolean;
+  submission: Submission;   // just made, the original of a replay, or the approval that stands
+};
+```
+
+`expected` says what the reviewer has seen, so a submit never sends more than that. For each thread
+copy the reviewer's own entry in `unsent`.
+
+Authentication and route path/query checks run before the body is parsed. After those, some
+requests are refused before the review is looked at: a body over 256 KiB (`413 resource_limit`),
+one that isn't JSON of the right shape (400, 415 or 422 in plain text), a malformed
+`Idempotency-Key` (`400 invalid_request`), and then a missing right to write to the review or an
+expired `generation`. On plan routes, a token paired with a stale generation returns 404
+`not_found`. After that the checks run in this order, and a refused submit writes nothing:
+
+1. The review must be a ledger review, otherwise `404 not_found`. This comes before the next step,
+   so a missing key or an oversized message also gets the 404.
+2. The key must be there, and the message and `expected.threads` must be within their limits:
+   `400 invalid_request` without a key, with more than 300 threads or with one listed twice, and
+   `413 resource_limit` for a message over 16 KiB.
+3. A key this reviewer already submitted with returns the original submission with
+   `replayed: true` and sends nothing, whatever was saved since. `expected` isn't compared. With
+   another verdict or message it's `422 idempotency_key_reused`. Keys belong to the GitHub user id,
+   so a changed login doesn't matter, and unlike those of comments and replies they are never
+   evicted.
+4. Approving a plan without `expected.plan_version` is `400 invalid_request`. With it, the server
+   loads the plan. `409 plan_changed` if its version isn't `expected.plan_version`;
+   `404 plan_not_found`, `503 plan_store_unavailable` or `503 plan_store_error` if it can't be
+   read. Before returning any of these, the server checks the key again in case the first
+   request saved meanwhile. If the review expires or rotates during the load, the reread returns
+   `410 review_expired`.
+5. `409 submission_changed` if the reviewer's latest submission isn't `last_submission`, or if their
+   unsent changes aren't the expected ones. Show the changes and ask again. Two differences are
+   accepted, because someone else caused them: an expected reopening that is gone from a thread that
+   still exists, and an expected thread with `own: false` that was deleted. A missing thread with
+   `own: true` is always a change, even if only a reopening was expected in it.
+6. With nothing unsent and no message, `comment` and `request_changes` get `422 nothing_to_submit`.
+   `approve` is recorded, unless the reviewer's approval of the same head or plan version still
+   stands: then the outcome is `already_approved`, `submission` is that approval, which can be older
+   than their latest submission, and the key stays unused.
+
+After a lost response, `503 review_unavailable` or `409 review_conflict`, send the same key, verdict
+and message again. The submission may have been saved, and then the retry finds it and answers with
+`replayed: true`. With a new key, the retry could get `submission_changed` or submit the message
+twice.
+
+Limits: the request 256 KiB, the message 16 KiB, and the whole stored review 512 KiB. Updates
+leave 128 bytes free under the record limit; see [Limits and retention](#limits-and-retention).
+Going over any of these gives `413 resource_limit` with a message that names the limit. A review can fill up with
+unsent comments; deleting some makes room for the submit. Saving a comment, reply or edit that
+doesn't fit gets the same error.
+
+A submit opens a thread it reopens. It also opens one it adds text to, unless a human completed that
+thread. Opening a thread settles another reviewer's pending reopening of it; otherwise that stays
+pending. Submitting doesn't notify linked agents yet.
+
+Ledger reviews add these fields. All of them are in every response that contains the review:
+
+```typescript
+type LedgerReviewDoc = Omit<ReviewDoc, 'comments'> & {
+  comments: LedgerComment[];
+  submissions: Submission[];          // oldest first
+  standing: {                         // one per reviewer who has submitted
+    author: GithubAuthor;
+    verdict: 'comment' | 'approve' | 'request_changes';
+    submission: number;
+    plan_version: string | null;      // the plan text an approval was for
+  }[];
+};
+type Submission = {
+  number: number;
+  author: GithubAuthor;
+  verdict: 'comment' | 'approve' | 'request_changes';
+  message: string | null;
+  threads: number;                    // how many threads it sent something in
+  submitted_at: string | null;        // null for submits made before the review had a ledger
+};
+type LedgerComment = Comment & {
+  sent: boolean;                      // agents can see the thread
+  original_sent: boolean;             // some version of the original text was submitted
+  unsent: {                           // one per reviewer with something to submit here
+    author: GithubAuthor;
+    content_version: number | null;   // the original text is new or edited
+    edited: boolean;                  // an earlier version was submitted
+    replies: { count: number; last: string } | null;
+    reopened: boolean;
+    will_reopen: boolean;             // submitting opens the thread for agents
+  }[];
+};
+```
+
+A reviewer's standing verdict is their latest approval or request for changes, or their latest
+comment if they made neither. It belongs to one review, so an approval of one commit doesn't appear
+on the next. `completed` is `false` while a reopening is waiting to be submitted, although agents
+still see the thread as completed. Submissions made before the review had a ledger can share a
+number, including 0; author and number together identify one.
 
 ## Viewed/collapse state
 
@@ -397,15 +540,14 @@ anything else is 400.
 | DELETE | `/api/plans/{plan}/comments/{comment_id}` | `{generation, content_version}` | |
 | POST | `/api/plans/{plan}/comments/{comment_id}/replies` | `{generation, version, body}` | Optional `Idempotency-Key` |
 | PUT | `/api/plans/{plan}/comments/{comment_id}/completed` | `{generation, version, completed}` | |
-| POST | `/api/plans/{plan}/submit` | `{generation, expected_revision, selected: [{id, content_version}]}` | |
+| POST | `/api/plans/{plan}/submit` | `{generation, expected_revision, selected: [{id, content_version}]}` | Not for ledger reviews |
+| POST | `/api/plans/{plan}/submissions` | `SubmitRequest` | Only for [ledger reviews](#submissions); required `Idempotency-Key` |
 
 Writes pass the mode's write checks and the token check above. Every
 mutation answers with the review version (`{revision, review}`), the same shape as
 `/api/reviews/...`; the stored `generation`, `revision` and `content_version`/`version` rules
-are unchanged. POST `/comments` also returns `comment_id`, the id of the comment it created,
-so the client can select it without diffing the comment list. A replay with the same
-`Idempotency-Key` returns the same id; it is `null` only when replaying a create recorded
-before the field existed. A comment on the index, a task or a note of a plan whose index can
+are unchanged. As for commit reviews, POST `/comments` also returns `comment_id`, POST
+`/comments/{comment_id}/replies` returns `reply_id`, and both return `replayed`. A comment on the index, a task or a note of a plan whose index can
 no longer be read is refused with 404 `plan_not_found`. Submitted feedback reads
 (`GET /api/plans/{plan}/feedback` and `reviews_feedback`) read only the retained review
 document without consulting `harnx_plans`, so submitted feedback and stored quotes stay
@@ -555,10 +697,12 @@ Defaults: 512 KiB serialized review, 300 comments, 100 replies per comment, 300 
 reviewers, 16 KiB comment/reply text and 16 KiB derived quote. On ledger reviews, an agent's
 reply counts only replies agents can see, while a person's counts all replies, so a thread can
 hold at most 200. Reaching the reply limit returns 413 `resource_limit` (`comment already has 100
-or more replies`). Viewed records are capped at 128 KiB/2,000 file entries. Each history-one
+or more replies`). A request body can be 128 KiB, and 256 KiB for `/submissions`. Updates leave 128
+bytes of a record's limit free, because NATS counts message headers towards it. Viewed records are capped at 128 KiB/2,000 file entries. Each history-one
 bucket has a 128 MiB capacity. Record/count limits reject the mutation without applying it; remove
 feedback or clear viewed entries before retrying. Shared NATS failures return 503
-`review_unavailable`; write outcome may be unknown, so refetch before retrying.
+`review_unavailable`; write outcome may be unknown, so refetch before retrying. Retry `/submissions`
+with the same `Idempotency-Key` to recover a submission that may have been saved.
 
 ### Preparing
 

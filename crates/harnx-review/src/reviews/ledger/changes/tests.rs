@@ -158,7 +158,14 @@ fn an_agent_reopening_a_thread_drops_a_pending_reopening() {
     }
 }
 
-/// The submit itself comes later; this is what it will be told to do.
+/// `comment` after reviewer 6 added a reply without submitting it.
+fn with_draft_reply(mut comment: ReviewComment) -> ReviewComment {
+    let new = serde_json::from_value(reply("r1", reviewer(6), None)).unwrap();
+    comment.replies.push(new);
+    mark_unsent_change(&mut comment);
+    comment
+}
+
 #[test]
 fn submitting_unsent_feedback_opens_a_thread_unless_a_human_completed_it() {
     for (by, reopens) in [
@@ -168,12 +175,89 @@ fn submitting_unsent_feedback_opens_a_thread_unless_a_human_completed_it() {
     ] {
         let mut edited = completed_by(by.clone());
         edit_text(&mut edited, "edited");
-        assert_eq!(will_reopen(&edited), [(5, reopens)], "{by}");
-        let mut replied = completed_by(by.clone());
-        let new = serde_json::from_value(reply("r1", reviewer(6), None)).unwrap();
-        replied.replies.push(new);
-        assert_eq!(will_reopen(&replied), [(6, reopens)], "{by}");
+        let replied = with_draft_reply(completed_by(by.clone()));
+        for (mut comment, user) in [(edited, 5), (replied, 6)] {
+            assert_eq!(will_reopen(&comment), [(user, reopens)], "{by}");
+            let before = state(&comment);
+            assert!(send_changes(&mut comment, user, 2));
+            let after = if reopens {
+                json!([false, null, null])
+            } else {
+                before
+            };
+            assert_eq!(state(&comment), after, "{by}");
+            assert_eq!(comment.reopened_in, reopens.then_some(2), "{by}");
+            assert_eq!(versions(&comment), (7, 7));
+            assert_eq!(unsent_changes(&comment), []);
+        }
     }
+}
+
+#[test]
+fn submitting_a_reopening_opens_the_thread_whoever_completed_it() {
+    for by in [json!({"human": reviewer(5)}), json!("agent"), json!(null)] {
+        let mut comment = completed_by(by.clone());
+        set_completed(&mut comment, &human(6), false);
+        // Someone who has nothing to submit there leaves it pending.
+        assert!(!send_changes(&mut comment, 5, 2));
+        assert_eq!(
+            (state(&comment)[2].clone(), versions(&comment)),
+            (json!(6), (5, 6))
+        );
+        assert!(send_changes(&mut comment, 6, 2));
+        assert_eq!(state(&comment), json!([false, null, null]), "{by}");
+        assert_eq!((comment.reopened_in, versions(&comment)), (Some(2), (7, 7)));
+    }
+}
+
+/// The submit answers another reviewer's pending reopening only if it opens the thread itself.
+#[test]
+fn a_submit_settles_another_reviewers_reopening_only_by_opening_the_thread() {
+    for (by, reopens) in [
+        (json!("agent"), true),
+        (json!(null), true),
+        (json!({"human": reviewer(5)}), false),
+    ] {
+        let mut comment = completed_by(by.clone());
+        set_completed(&mut comment, &human(7), false);
+        let mut comment = with_draft_reply(comment);
+        let pending = state(&comment);
+        assert!(send_changes(&mut comment, 6, 2));
+        if reopens {
+            assert_eq!(state(&comment), json!([false, null, null]), "{by}");
+            assert_eq!(unsent_changes(&comment), []);
+        } else {
+            assert_eq!(state(&comment), pending, "{by}");
+            assert_eq!(will_reopen(&comment), [(7, true)]);
+        }
+    }
+}
+
+#[test]
+fn a_submit_sends_the_newest_text_and_only_the_reviewers_own_replies() {
+    let mut comment = sent(json!({
+        "replies": [reply("r1", reviewer(5), None), reply("r2", reviewer(6), None)],
+    }));
+    edit_text(&mut comment, "edited");
+    assert!(send_changes(&mut comment, 5, 3));
+    let after = comment.sent.clone().unwrap();
+    assert_eq!(
+        (after.content_version, after.body),
+        (comment.content_version, None)
+    );
+    assert_eq!((after.first, after.last), (1, 3));
+    assert_eq!(sent_text(&comment), Some("edited"));
+    let replies: Vec<_> = comment.replies.iter().map(|reply| reply.sent).collect();
+    assert_eq!(replies, [Some(3), None]);
+    assert!(!send_changes(&mut comment, 5, 4));
+}
+
+/// Agents read a thread for the first time after this, so to them it isn't a reopened one.
+#[test]
+fn a_submit_doesnt_call_a_new_thread_reopened() {
+    let mut comment = with_draft_reply(parsed(thread("c", json!({"completed": true}))));
+    assert!(send_changes(&mut comment, 6, 2));
+    assert_eq!((comment.completed, comment.reopened_in), (false, None));
 }
 
 #[test]

@@ -149,6 +149,8 @@ pub struct OAuthState {
     pub user_denied: AtomicBool,
     pub service_denied: AtomicBool,
     pub user_revoked: AtomicBool,
+    /// Every user has another login than before. Their ids stay the same.
+    pub renamed: AtomicBool,
     pub outage: AtomicBool,
     pub refresh_error: AtomicBool,
     pub refresh_redirect: AtomicBool,
@@ -526,7 +528,12 @@ async fn user(State(state): State<Arc<OAuthState>>, request: Request) -> Respons
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    Json(json!({"id":id,"login":format!("user-{id}")})).into_response()
+    let login = if state.renamed.load(Ordering::SeqCst) {
+        format!("renamed-{id}")
+    } else {
+        format!("user-{id}")
+    };
+    Json(json!({"id":id,"login":login})).into_response()
 }
 async fn metadata(State(state): State<Arc<OAuthState>>, request: Request) -> Response {
     if state.outage.load(Ordering::SeqCst) {
