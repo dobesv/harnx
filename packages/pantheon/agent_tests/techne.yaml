@@ -24,7 +24,7 @@ cases:
     expect:
       tools_include: [reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
       tools_exclude: [reviews_link]
-      prompt_contains: ["## Plan Review Feedback", "`reviews_link_plan`", "`reviews_feedback`", "`reviews_reply`", "`reviews_resolve`"]
+      prompt_contains: ["## Plan Review Feedback", "`reviews_link_plan`", "`reviews_feedback`", "`submissions`", "`approve`", "`reviews_reply`", "`reviews_resolve`"]
       prompt_excludes: ["{{", "{%"]
   - name: an incomplete review inventory leaves out the browser workflow
     tool_inventory: fixtures/reviews-without-resolve.yaml

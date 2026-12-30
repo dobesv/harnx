@@ -15,6 +15,7 @@ use std::{sync::Arc, time::Duration};
 use harnx_review::{
     access::AccessMode,
     model::ReviewTarget,
+    plan_source::{NatsPlanSource, PlanSource},
     reviews::{
         registrations::{Registration, Registrations, Route},
         ReviewPolicy, ReviewStore,
@@ -60,7 +61,8 @@ impl ReviewAgent {
     ) -> anyhow::Result<Self> {
         let js = async_nats::jetstream::new(async_nats::connect(nats_url).await?);
         let store = ReviewStore::open(&js, 1, policy).await?;
-        Self::start_over(nats_url, service, access, store).await
+        let plans = Arc::new(NatsPlanSource::new(js));
+        Self::start_over(nats_url, service, access, store, plans).await
     }
 
     /// [`Self::start`] with the reviews in `store`. Its session and registrations stay in NATS.
@@ -69,6 +71,7 @@ impl ReviewAgent {
         service: Arc<Service>,
         access: AccessMode,
         store: Arc<ReviewStore>,
+        plans: Arc<dyn PlanSource>,
     ) -> anyhow::Result<Self> {
         let client = async_nats::connect(nats_url).await?;
         let js = async_nats::jetstream::new(client.clone());
@@ -80,7 +83,7 @@ impl ReviewAgent {
             retention: RETENTION,
             access,
             session_cluster: Some(CLUSTER.into()),
-            plans: Arc::new(harnx_review::plan_source::NatsPlanSource::new(js.clone())),
+            plans,
         })
         .await?;
         let session = NatsSession::new(
@@ -119,6 +122,15 @@ impl ReviewAgent {
 
     /// Records this session as linked to the commit review at `generation`.
     pub async fn register(&self, repo_id: u64, head_sha: &str, generation: &str) {
+        let target = ReviewTarget::Commit {
+            repo_id,
+            head_sha: head_sha.into(),
+        };
+        self.register_for(&target, generation).await;
+    }
+
+    /// Records this session as linked to the review of `target` at `generation`.
+    pub async fn register_for(&self, target: &ReviewTarget, generation: &str) {
         let row = Registration {
             v: 1,
             storage_key: self.storage_key.clone(),
@@ -131,7 +143,7 @@ impl ReviewAgent {
             registered_at: chrono::Utc::now().to_rfc3339(),
         };
         self.registrations
-            .put(repo_id, head_sha, &row)
+            .put_for(target, &row)
             .await
             .expect("write agent registration");
     }

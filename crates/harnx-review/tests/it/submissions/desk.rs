@@ -182,6 +182,7 @@ impl Desk {
             Arc::clone(&self.service),
             AccessMode::OAuth(Arc::clone(&self.auth)),
             Arc::clone(&self.store),
+            self.plan.clone(),
         )
         .await
         .unwrap()

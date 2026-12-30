@@ -67,10 +67,30 @@ The output lists each comment with its `comment_id` and `version`, and the
 values that name the review. If it says that the feedback is too large, or cuts
 it short, read the rest with `reviews_feedback` and the arguments it prints.
 
-A submit with no comments is an approval. Tell the user, and don't wait again
-unless they ask.
+Check for a verdict first. In `reviews_feedback` results with `submissions`,
+each reviewer's standing `verdict` is in `reviewers`:
 
-For each comment:
+- `approve` is an approval. The approver's open comments are optional. For a
+  plan, `approval_note` says how to tell whether the current text was approved.
+  In paged results it and `current_plan_version` are beside `text` on each
+  page, not in the joined JSON.
+- `request_changes` means the changes are needed.
+- `comment` is neither, even if there are no comments. A `comment` submitted
+  after one of the others leaves that one standing.
+
+Read the `message` of each submission too.
+
+Results without `submissions` have no verdicts. There, a reviewer with
+`selected: []` approved. The printed "Review submitted with no comments
+(approved)" and "Approved with no comments by ..." say the same. An empty
+comment list or a partial page alone never means approval.
+
+Tell the user about an approval. Don't wait again after it unless the user asks,
+another reviewer's `request_changes` stands, or results have an `approval_note` and
+the approval isn't known to be for the current version. Approval of a plan isn't
+permission to carry it out.
+
+For each comment, except optional ones you don't act on:
 
 1. Make the change, or work out the answer. If you disagree or the comment is
    unclear, say so in the reply instead of guessing.
@@ -94,4 +114,5 @@ pass the reviewed commit id, `head_sha`, as `head`.
 - Otherwise, run the command printed after the feedback, as in step 3. An
   edited plan file keeps its review: tell the user to reload the page.
 
-Stop when the user approves or says they are finished.
+Stop when an approval ends the waiting, as step 5 says, or the user says they
+are finished.

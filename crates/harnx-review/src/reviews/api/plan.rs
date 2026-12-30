@@ -179,7 +179,8 @@ async fn feedback(
     Query(query): Query<crate::reviews::feedback::FeedbackQuery>,
 ) -> Result<Response> {
     let (_, target, stored) = linked(&api, &plan, &headers).await?;
-    let result = crate::reviews::feedback::read_feedback(&target, &stored, &query)?;
+    let plans = api.plans.as_ref();
+    let result = crate::reviews::feedback::read_feedback(plans, &target, &stored, &query).await?;
     crate::http::bounded_json(&result)
 }
 

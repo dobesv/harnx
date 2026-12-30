@@ -301,3 +301,45 @@ fn a_visible_change_gives_agents_a_new_version_after_unsent_ones() {
     assert_eq!(versions(&comment), (8, 8));
     assert_eq!(comment.agent_version, None);
 }
+
+/// Agents are told who still held something back at a submit, not who starts writing after it.
+#[test]
+fn a_submit_records_who_else_has_unsent_changes() {
+    let mut comment = with_draft_reply(sent(json!({})));
+    edit_text(&mut comment, "edited");
+    assert_eq!(comment.unsubmitted_by, [""; 0]);
+    assert!(send_changes(&mut comment, 5, 2));
+    assert_eq!(comment.unsubmitted_by, ["user6"]);
+    edit_text(&mut comment, "edited again");
+    assert_eq!(comment.unsubmitted_by, ["user6"]);
+    assert!(send_changes(&mut comment, 6, 3));
+    assert_eq!(comment.unsubmitted_by, ["user5"]);
+    assert!(send_changes(&mut comment, 5, 4));
+    assert_eq!(comment.unsubmitted_by, [""; 0]);
+}
+
+/// Nothing a reviewer wrote is missing from a thread that they only reopened.
+#[test]
+fn a_pending_reopening_alone_names_nobody() {
+    let mut comment = completed_by(json!({"human": reviewer(5)}));
+    assert!(set_completed(&mut comment, &human(6), false));
+    edit_text(&mut comment, "edited");
+    assert!(send_changes(&mut comment, 5, 2));
+    assert_eq!(state(&comment), json!([true, 5, 6]));
+    assert_eq!(unsent_changes(&comment).len(), 1);
+    assert_eq!(comment.unsubmitted_by, [""; 0]);
+    // Cancelled, and submitted in again.
+    assert!(set_completed(&mut comment, &human(6), true));
+    assert_eq!(comment.unsubmitted_by, [""; 0]);
+    edit_text(&mut comment, "edited again");
+    assert!(send_changes(&mut comment, 5, 3));
+    assert_eq!(comment.unsubmitted_by, [""; 0]);
+}
+
+#[test]
+fn a_reply_to_another_reviewers_draft_names_that_reviewer() {
+    let mut comment = with_draft_reply(parsed(thread("c", json!({}))));
+    assert!(send_changes(&mut comment, 6, 2));
+    assert_eq!(comment.unsubmitted_by, ["user5"]);
+    assert_eq!(sent_text(&comment), None);
+}

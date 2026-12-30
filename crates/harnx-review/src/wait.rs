@@ -225,7 +225,7 @@ impl Review {
         };
         let cursor = cursor(&version.review);
         let seen = args.since.as_ref() == Some(&cursor);
-        if seen || !agent_view(&version.review).has_feedback() {
+        if seen || !agent_view(&version.review).has_prompt_feedback() {
             return Ok(Polled::Nothing);
         }
         let plans = self.plans.as_ref().map(|plans| plans as &dyn PlanSource);

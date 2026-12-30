@@ -153,7 +153,7 @@ impl WaitLinks {
         review: &ReviewVersion,
     ) -> Result<()> {
         let cursor = cursor(&review.review);
-        let submitted = agent_view(&review.review).has_feedback();
+        let submitted = agent_view(&review.review).has_prompt_feedback();
         let args = self.args(target, (!submitted).then(|| cursor.clone()));
         // The paths were checked when the tools were opened.
         let (vector, command) = try_command_line(&self.exe, &args).map_err(|error| {

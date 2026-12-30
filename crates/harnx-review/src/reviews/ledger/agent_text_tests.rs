@@ -12,7 +12,7 @@ use crate::{
     model::ReviewTarget,
     reviews::{
         agent_view::agent_view,
-        feedback::{read_feedback, FeedbackQuery},
+        feedback::{feedback_revision, read_feedback, test_plans::TestPlans, FeedbackQuery},
         model::ReviewVersion,
         projection::submitted_projection,
     },
@@ -32,8 +32,13 @@ const SENT: [&str; 7] = [
     "agent answer to 6",
     "reply sent to a draft",
 ];
+/// A submission's message. It comes before the threads.
+const MESSAGE: &str = "message sent by 6";
+const PLANS: TestPlans = TestPlans::Holding("the plan");
 const DRAFT_WITH_REPLY: &str = "draft-with-reply";
 const UNSEEN_DRAFT: &str = "unseen-draft";
+/// Counts unsent changes too, so agents mustn't get it.
+const STORED_REVISION: u64 = 909_090_909;
 
 fn message(id: &str, author: Value, sent: Option<u64>, body: &str) -> Value {
     let mut message = reply(id, author, sent);
@@ -66,6 +71,8 @@ fn edited_thread(by: u64, other: u64) -> Value {
         "version": 9, "agent_version": 6,
         "completed": true, "completed_by": "agent", "reopened_by": reviewer(other),
         "replies": replies,
+        // From the last submit here. Reviewer `by` changed something only after it.
+        "unsubmitted_by": [format!("user{other}")],
     });
     thread(&id, fields)
 }
@@ -77,10 +84,13 @@ fn draft(id: &str, by: u64, replies: Value) -> Value {
 }
 
 fn history() -> ReviewLedger {
+    let mut approval = submission(2, 6, "approve");
+    approval["message"] = json!(MESSAGE);
+    approval["plan_version"] = json!("v1-nats-earlier");
     let submissions = json!([
         submission(1, 5, "comment"),
         submission(1, 6, "comment"),
-        submission(2, 6, "comment"),
+        approval,
     ]);
     ledger(submissions, json!([]))
 }
@@ -88,67 +98,74 @@ fn history() -> ReviewLedger {
 /// A review in which two reviewers each have an unsent comment, edit and reply.
 fn review_with_unsent_text(target: ReviewTarget) -> ReviewVersion {
     let answered = json!([message("r5", reviewer(5), Some(2), "reply sent to a draft")]);
-    let threads = vec![
+    let mut threads = vec![
         edited_thread(5, 6),
         draft(UNSEEN_DRAFT, 5, json!([])),
         edited_thread(6, 5),
         draft(DRAFT_WITH_REPLY, 6, answered),
     ];
+    threads[3]["unsubmitted_by"] = json!(["user6"]);
     let mut review = review(threads, history());
     review.target = target;
     ReviewVersion {
-        revision: 9,
+        revision: STORED_REVISION,
         review,
     }
 }
 
 fn targets() -> [ReviewTarget; 2] {
     let commit = json!({"kind": "commit", "repo_id": 42, "head_sha": "a".repeat(40)});
-    let plan = json!({"kind": "plan", "plan_url": "cid:plan:a/b/c"});
+    let plan = json!({"kind": "plan", "plan_url": "cid:plan:pantheon%2Fatlas/abcDEF/plan"});
     [commit, plan].map(|target| serde_json::from_value(target).unwrap())
 }
 
 /// Every page of the feedback, joined as agents are told to.
-fn paged(version: &ReviewVersion) -> String {
+async fn paged(version: &ReviewVersion) -> String {
     let mut query = FeedbackQuery {
         generation: Some(version.review.generation.clone()),
-        revision: Some(version.revision),
+        revision: Some(feedback_revision(version).unwrap()),
         byte_offset: Some(0),
         ..Default::default()
     };
     let mut joined = String::new();
     while query.byte_offset.is_some() {
-        let page = read_feedback(&version.review.target, version, &query).unwrap();
+        let page = read_feedback(&PLANS, &version.review.target, version, &query)
+            .await
+            .unwrap();
         joined.push_str(page["text"].as_str().unwrap());
         query.byte_offset = page["next_byte_offset"].as_u64().map(|next| next as usize);
     }
     joined
 }
 
-fn one_comment(version: &ReviewVersion, id: &str) -> Result<Value, crate::error::Error> {
+async fn one_comment(version: &ReviewVersion, id: &str) -> Result<Value, crate::error::Error> {
     let query = FeedbackQuery {
         comment_id: Some(id.into()),
         ..Default::default()
     };
-    read_feedback(&version.review.target, version, &query)
+    read_feedback(&PLANS, &version.review.target, version, &query).await
+}
+
+fn with_message(sent: &[&'static str]) -> Vec<&'static str> {
+    [&[MESSAGE], sent].concat()
 }
 
 /// Every text agents get for `version`: its name, itself, and what it must show, in order.
-async fn agent_texts(
-    version: &ReviewVersion,
-) -> Vec<(&'static str, String, &'static [&'static str])> {
+async fn agent_texts(version: &ReviewVersion) -> Vec<(&'static str, String, Vec<&'static str>)> {
     let target = &version.review.target;
-    let whole = read_feedback(target, version, &FeedbackQuery::default()).unwrap();
+    let whole = read_feedback(&PLANS, target, version, &FeedbackQuery::default())
+        .await
+        .unwrap();
     let mut texts = vec![
-        ("feedback", whole.to_string(), &SENT[..]),
-        ("feedback pages", paged(version), &SENT[..]),
+        ("feedback", whole.to_string(), with_message(&SENT)),
+        ("feedback pages", paged(version).await, with_message(&SENT)),
         // Also what `wait` prints.
         (
             "prompt",
             feedback_text(version, &"http://localhost/".parse().unwrap(), None)
                 .await
                 .unwrap(),
-            &SENT_BODIES[..],
+            SENT_BODIES.to_vec(),
         ),
     ];
     for (id, expected) in [
@@ -156,8 +173,12 @@ async fn agent_texts(
         ("sent-by-6", &SENT[3..6]),
         (DRAFT_WITH_REPLY, &SENT[6..]),
     ] {
-        let one = one_comment(version, id).unwrap();
-        texts.push(("feedback for one comment", one.to_string(), expected));
+        let one = one_comment(version, id).await.unwrap();
+        texts.push((
+            "feedback for one comment",
+            one.to_string(),
+            with_message(expected),
+        ));
     }
     texts
 }
@@ -167,7 +188,7 @@ async fn nothing_agents_get_contains_unsent_text() {
     for target in targets() {
         let version = review_with_unsent_text(target);
         for (name, text, expected) in agent_texts(&version).await {
-            for hidden in [UNSENT, UNSEEN_DRAFT] {
+            for hidden in [UNSENT, UNSEEN_DRAFT, &STORED_REVISION.to_string()] {
                 assert!(!text.contains(hidden), "{name}: {text}");
             }
             let mut rest = text.as_str();
@@ -177,27 +198,29 @@ async fn nothing_agents_get_contains_unsent_text() {
                 rest = &rest[at + sent.len()..];
             }
         }
-        let error = one_comment(&version, UNSEEN_DRAFT).unwrap_err();
+        let error = one_comment(&version, UNSEEN_DRAFT).await.unwrap_err();
         assert_eq!(error.code, "comment_not_submitted");
         assert!(!error.message.contains(UNSENT));
     }
 }
 
 #[test]
-fn agents_see_who_has_unsent_changes_and_the_state_that_was_sent() {
+fn agents_see_the_state_that_was_sent_and_who_held_something_back_then() {
     let [_, plan] = targets();
     let view = agent_view(&review_with_unsent_text(plan).review);
     let rows: Vec<_> = view
         .threads
         .iter()
         .map(|thread| {
+            let state = thread.send_state.as_ref().unwrap();
             json!([
                 thread.id,
                 thread.body,
                 thread.version,
                 thread.completed,
                 thread.replies.len(),
-                thread.unsubmitted_by,
+                state.body_sent,
+                state.unsubmitted_by,
             ])
         })
         .collect();
@@ -210,7 +233,8 @@ fn agents_see_who_has_unsent_changes_and_the_state_that_was_sent() {
                 6,
                 true,
                 2,
-                ["user5", "user6"]
+                {"first": 1, "last": 1},
+                ["user6"]
             ],
             [
                 "sent-by-6",
@@ -218,9 +242,10 @@ fn agents_see_who_has_unsent_changes_and_the_state_that_was_sent() {
                 6,
                 true,
                 2,
-                ["user6", "user5"]
+                {"first": 1, "last": 1},
+                ["user5"]
             ],
-            [DRAFT_WITH_REPLY, null, 5, false, 1, ["user6"]],
+            [DRAFT_WITH_REPLY, null, 5, false, 1, null, ["user6"]],
         ])
     );
 }
@@ -243,29 +268,37 @@ async fn prompts_say_that_a_draft_with_submitted_replies_is_not_submitted() {
 }
 
 /// No reviewer has a ready selection in a review with a ledger, so `ready` can't come from those.
-#[test]
-fn a_review_with_a_ledger_is_ready_once_something_was_submitted() {
+/// The prompt text would call a review without comments an approval, so it stays unsent for one.
+#[tokio::test]
+async fn a_review_with_a_ledger_is_ready_once_something_was_submitted() {
     let [commit, plan] = targets();
-    let drafts = vec![draft(UNSEEN_DRAFT, 5, json!([]))];
-    let mut only_drafts = review_with_unsent_text(commit.clone());
-    only_drafts.review = review(drafts, ReviewLedger::default());
-    for (mut version, ready) in [
-        (review_with_unsent_text(commit.clone()), true),
-        (only_drafts, false),
+    let drafts = || vec![draft(UNSEEN_DRAFT, 5, json!([]))];
+    let version = |target: &ReviewTarget, review| {
+        let mut version = review_with_unsent_text(target.clone());
+        version.review = review;
+        version.review.target = target.clone();
+        version
+    };
+    let everything = review_with_unsent_text(commit.clone()).review;
+    for (review, ready, prompted) in [
+        (everything, true, true),
+        (review(drafts(), ReviewLedger::default()), false, false),
+        (review(drafts(), history()), true, false),
     ] {
-        let review = &version.review;
+        assert_eq!(agent_view(&review).has_prompt_feedback(), prompted);
         let repository = review.repository.clone().unwrap();
-        let projected = submitted_projection(Some(version.clone()), repository, "", String::new());
+        let stored = version(&commit, review.clone());
+        let projected = submitted_projection(Some(stored), repository, "", String::new());
         assert_eq!(projected.ready, ready);
         for target in [&commit, &plan] {
-            version.review.target = target.clone();
+            let version = version(target, review.clone());
             for byte_offset in [None, Some(0)] {
                 let query = FeedbackQuery {
                     byte_offset,
                     ..Default::default()
                 };
-                let read = read_feedback(target, &version, &query).unwrap();
-                assert_eq!(read["ready"], ready, "{target:?} {byte_offset:?}");
+                let read = read_feedback(&PLANS, target, &version, &query).await;
+                assert_eq!(read.unwrap()["ready"], ready, "{target:?} {byte_offset:?}");
             }
         }
     }

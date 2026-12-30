@@ -124,15 +124,28 @@ feedback only, never drafts. Small results contain `comments` and `reviewers`. F
 `format: submitted_review_json`, concatenate `text`, passing `next_byte_offset` as
 `byte_offset` with the same target, generation, revision and optional comment_id until
 null, then parse the combined JSON. On `feedback_changed`, discard collected pages and
-restart without revision or byte_offset. Never treat an incomplete page as an empty
-approval. Review URLs are for sharing with the user, not for agent feedback retrieval.
+restart without revision or byte_offset.
+Review URLs are for sharing with the user, not for agent feedback retrieval.
+
+If the feedback has `submissions`, each reviewer's standing `verdict` is in `reviewers`. Only
+`approve` is an approval. A later `comment` submission leaves an earlier `approve` or
+`request_changes` standing. Address `request_changes` first; open comments from an approver are
+optional, so you may leave them unanswered. Read each submission's `message` too, since a review
+may have no comments. `body: null` means the original comment is still a reviewer's draft; you can
+reply and resolve as usual. `unsubmitted_by` names reviewers who had unsent text in the thread
+at its last submit. If there are no `submissions`, a reviewer whose `selected` list is empty
+approved. An empty comment list or an incomplete page alone is never an approval.
+For a brief approval, follow `approval_note` to see whether it's for the current brief; without that
+field, the approved version is unknown. In paged results it and `current_plan_version` are
+beside `text` on each page, not in the joined JSON.
 
 For submitted comments, check any older quote against the current brief before
 acting; pages contain stored quotes, not a fresh brief revision check.
 Record explicit decisions from submitted comments as interview answers. Ask a follow-up
-when a comment raises a consequential choice without resolving it. A submission alone
-does not authorize a handoff. Revise the saved brief for accepted feedback and ask
-Elenchus to review material changes. Use `reviews_reply` with the submitted `plan_url`, `generation`,
+when a comment raises a consequential choice without resolving it. A submission, even
+an approval, does not authorize a handoff. Revise the saved brief for accepted feedback and ask
+Elenchus to review material changes. Answer every comment that isn't optional, and any optional
+one you act on. Use `reviews_reply` with the submitted `plan_url`, `generation`,
 `comment_id`, and `version`. Pass the version returned by the reply to
 `reviews_resolve` once the comment is handled.
 {% endif %}

@@ -30,6 +30,8 @@ cases:
         - "`plan_url`, `generation`, `revision` and `byte_offset: 0`"
         - "`comment_id`"
         - "`format: submitted_review_json`"
+        - "`submissions`"
+        - "`approve`"
         - "`next_byte_offset`"
         - "`byte_offset` with the same target, generation, revision"
         - "`feedback_changed`"

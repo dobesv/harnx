@@ -64,6 +64,11 @@ async fn an_agent_answers_what_it_read_until_the_other_reviewer_submits() {
         assert!(!read.to_string().contains(HELD), "{read}");
         let comment = &read["comments"][0];
         assert_eq!(comment["replies"], json!([]));
+        let unsent = &alice.thread(&id).await["unsent"][0];
+        assert_eq!(
+            comment["unsubmitted_by"],
+            json!([unsent["author"]["login"]])
+        );
         let mut args = about(comment);
         args["body"] = json!("the agent answers");
         let answered = linked.call("reply", args.clone()).await.unwrap();

@@ -417,6 +417,55 @@ unsubmitted text to anyone they admit, but the plan feedback route returns only 
 Stored documents hold drafts too, so an agent that can read the local store files or use the local
 browser session can still read drafts.
 
+#### Reviews with a ledger
+
+For a review with submissions the shape is:
+
+```typescript
+type LedgerFeedback = {
+  review_exists: true;
+  ready: boolean;                    // something was submitted, if only a verdict or a message
+  generation: string;
+  submissions: {                     // oldest first
+    number: number; author: GithubAuthor;
+    verdict: 'comment' | 'approve' | 'request_changes';
+    message: string | null; threads: number; submitted_at: string | null;
+  }[];
+  reviewers: {                       // standing verdicts, in user id order
+    author: GithubAuthor; verdict: Submission['verdict']; submission: number;
+    open_threads: number;            // open threads whose original comment they wrote and sent
+    plan_version?: string;           // the plan text an approval was for, if known
+  }[];
+  comments: {                        // in saved order
+    id: string; author: Author; version: number;
+    body: string | null;             // null: someone replied to a draft
+    anchor: Anchor;
+    replies: {id: string; author: Author; body: string; created_at: string; submission?: number}[];
+    completed: boolean; created_at: string;
+    body_sent: {first: number; last: number} | null;
+    reopened_in: number | null;
+    unsubmitted_by: string[];
+  }[];
+  url: string;
+  repo?: Repository; head_sha?: string; plan_url?: string;
+  revision: number;
+  current_plan_version?: string | null; approval_note?: string;
+};
+```
+
+`submissions` being present is what tells the two shapes apart. Agents' replies have no `submission`.
+Only the `approve` verdict is an approval; an empty `comments` list isn't.
+
+`unsubmitted_by` has the logins of reviewers who still had unsent text in the thread at its last
+submit. A pending reopening alone doesn't count. It isn't updated when someone starts, finishes or
+discards a change after that, because agents must not be told about unsent writes, so a name can
+outlast the change it stood for.
+
+If a plan review has a standing approval, the server reads the plan's text, without its
+attachments, and adds `current_plan_version` and `approval_note`. The note says how to compare that
+version with each approval's `plan_version`. The version is null if the plan can't be read within
+10 seconds; the read still succeeds.
+
 ### Standalone sessions
 
 With `--mcp-stdio --store files` the same tools serve one MCP client over stdio, on the file store
@@ -442,16 +491,18 @@ browser checks (local host/origin and token owner, or an OAuth session) plus the
 review token.
 Native tools require a current linked session, generation and session incarnation.
 Feedback reads use stored review state without preparing a Git cache, resolving moving refs
-or loading current plan items. A cold replica can serve pinned pages while its clone is still
+or loading current plan items, except for the version of a plan with a standing approval on a
+ledger review. A cold replica can serve pinned pages while its clone is still
 running; preparation failures don't become empty feedback or invalidate otherwise current pins.
 Native `reviews_link` registers the session before starting background preparation, so
 `reviews_feedback` is usable immediately, even before the review's code can be displayed.
 
-Query fields: `generation?`, `revision?` (positive KV revision), `comment_id?`,
+Query fields: `generation?`, `revision?` (positive, from an earlier result), `comment_id?`,
 `byte_offset?` (nonnegative). An omitted offset returns the existing small diff shape above
 plus `revision`; a small plan result substitutes `plan_url` for `repo`/`head_sha`.
 `comment_id` restricts comments to one currently submitted thread; draft/unknown ids return
-404 `comment_not_submitted`. Reviewer selections remain in the result. Reads don't consume.
+404 `comment_not_submitted`, and a submitted thread that its reviewer deleted from a ledger review
+returns 404 `comment_deleted`. Reviewer selections remain in the result. Reads don't consume.
 
 Native tools and local plan HTTP reads page automatically above 32 KiB. Explicit
 `byte_offset=0` requests this bounded envelope on every feedback route:
@@ -465,6 +516,7 @@ type FeedbackPage = {
   comment_id: string | null;
   byte_offset: number; next_byte_offset: number | null; total_bytes: number;
   text: string;
+  current_plan_version?: string | null; approval_note?: string;  // as above, never inside text
 };
 ```
 
@@ -482,7 +534,9 @@ Continue with the **same target, generation, revision and comment_id**, passing 
 with no feedback text: discard collected pages and restart without revision or byte_offset.
 Native tools and plan HTTP reads can also reject an expired or replaced link before reading feedback. Re-link
 an expired review and use its new generation; never combine pages across these errors.
-No history is retained, and `revision` is the review document's raw KV revision rather than
+No history is retained. For a ledger review, `revision` is a digest of what agents can read, without
+the plan version fields: unsent writes and plan edits leave it alone, and pages read around them still
+fit together. Prompts print the same number. For other reviews, `revision` is the document's raw KV revision rather than
 a submitted-only version: any KV write to the document—including another reviewer's private
 draft create/edit/delete, idempotency-key updates, replies, completion and submissions—
 advances `revision` and triggers `feedback_changed`, even when submitted feedback did not
@@ -549,9 +603,10 @@ mutation answers with the review version (`{revision, review}`), the same shape 
 are unchanged. As for commit reviews, POST `/comments` also returns `comment_id`, POST
 `/comments/{comment_id}/replies` returns `reply_id`, and both return `replayed`. A comment on the index, a task or a note of a plan whose index can
 no longer be read is refused with 404 `plan_not_found`. Submitted feedback reads
-(`GET /api/plans/{plan}/feedback` and `reviews_feedback`) read only the retained review
-document without consulting `harnx_plans`, so submitted feedback and stored quotes stay
-readable during the review's retention window even if the plan is deleted.
+(`GET /api/plans/{plan}/feedback` and `reviews_feedback`) need only the retained review
+document, so submitted feedback and stored quotes stay readable during the review's retention
+window even if the plan is deleted. Only a standing approval on a ledger review makes them load the
+plan, for its version.
 
 Read view:
 

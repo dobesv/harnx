@@ -41,18 +41,38 @@ pub(crate) fn unsent_changes(comment: &ReviewComment) -> Vec<UnsentChanges<'_>> 
 /// Each reviewer with unsent changes and their user id: the comment's author first if its text
 /// is unsent, then others in the order of their unsent replies, then whoever reopened the thread.
 pub(crate) fn unsent_authors(comment: &ReviewComment) -> Vec<(u64, &ReviewAuthor)> {
+    distinct_reviewers(text_authors(comment).chain(&comment.reopened_by))
+}
+
+/// The logins of the reviewers with unsent text, in the order of [`unsent_authors`]. Agents get
+/// these, so a reviewer who only reopened the thread isn't one of them: nothing they wrote is
+/// missing from what the agent reads.
+pub(crate) fn unsent_text_logins(comment: &ReviewComment) -> Vec<String> {
+    distinct_reviewers(text_authors(comment))
+        .into_iter()
+        .filter_map(|(_, author)| match author {
+            ReviewAuthor::Github { login, .. } => Some(login.clone()),
+            ReviewAuthor::Machine { .. } => None,
+        })
+        .collect()
+}
+
+/// Who wrote each unsent message of the thread.
+fn text_authors(comment: &ReviewComment) -> impl Iterator<Item = &ReviewAuthor> {
     let original = original_unsent(comment).then_some(&comment.author);
     let repliers = comment
         .replies
         .iter()
         .filter(|reply| reply.sent.is_none())
         .map(|reply| &reply.author);
+    original.into_iter().chain(repliers)
+}
+
+fn distinct_reviewers<'a>(
+    all: impl Iterator<Item = &'a ReviewAuthor>,
+) -> Vec<(u64, &'a ReviewAuthor)> {
     let mut authors: Vec<(u64, &ReviewAuthor)> = Vec::new();
-    for author in original
-        .into_iter()
-        .chain(repliers)
-        .chain(&comment.reopened_by)
-    {
+    for author in all {
         // Agent replies need no sending, so agents have no id here.
         match author.reviewer_id() {
             Some(id) if authors.iter().all(|(seen, _)| *seen != id) => authors.push((id, author)),

@@ -7,7 +7,7 @@ use axum::http::Method;
 use serde_json::{json, Value};
 
 /// Stored in a review, a comment, a reply or a submission, and never sent to browsers.
-const STORED_ONLY: [&str; 13] = [
+const STORED_ONLY: [&str; 14] = [
     "access_token",
     "agent_version",
     "completed_by",
@@ -20,6 +20,7 @@ const STORED_ONLY: [&str; 13] = [
     "reopened_in",
     "request",
     "submits",
+    "unsubmitted_by",
     "v",
 ];
 
@@ -89,10 +90,12 @@ async fn busy_thread(desk: &Desk, subject: &Subject) -> String {
     alice.complete(&id, true).await;
     bob.complete(&id, false).await;
     bob.submit("b1", "request_changes", "").await;
+    bob.reply(&id, "unsent reply").await;
+    alice.reply(&id, "sent reply").await;
+    alice.submit("a2", "comment", "").await;
     alice.complete(&id, true).await;
     bob.complete(&id, false).await;
     alice.edit(&id, "edited").await;
-    bob.reply(&id, "unsent reply").await;
     let stored = alice.stored().await;
     let [record, comment] = [&stored[1], &stored[1]["comments"][0]];
     for (value, fields) in [
@@ -105,6 +108,7 @@ async fn busy_thread(desk: &Desk, subject: &Subject) -> String {
                 "reopened_by",
                 "reopened_in",
                 "sent",
+                "unsubmitted_by",
             ],
         ),
         (&record["ledger"], &["deleted", "submissions"]),

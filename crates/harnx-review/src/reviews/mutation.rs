@@ -244,6 +244,7 @@ fn unsent_comment(
         reopened_in: None,
         completed_by: None,
         agent_version: None,
+        unsubmitted_by: Vec::new(),
     })
 }
 fn own_comment<'a>(

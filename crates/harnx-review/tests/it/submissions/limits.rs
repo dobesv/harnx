@@ -120,7 +120,7 @@ async fn a_write_that_ends_just_under_the_limit_is_too_large() {
         let id = alice.comment("text").await;
         desk.copy_comment(2).await;
         // Set `agent_version` before padding so later edits don't add its bytes.
-        alice.edit(&id, "prepared").await;
+        alice.edit(&id, "edit").await;
         // Both ends are tested, with room for timestamps that are a few digits longer or shorter.
         let limit = 512 * 1024;
         desk.pad_review(limit - 1000).await;

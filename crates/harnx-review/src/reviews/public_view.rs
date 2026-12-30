@@ -95,8 +95,8 @@ impl<'a> From<&'a ReviewLedger> for PublicHistory<'a> {
     }
 }
 
-/// A submission without its idempotency digests.
-#[derive(Debug, Serialize)]
+/// A submission without its idempotency digests. Agents get the same.
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct PublicSubmission {
     number: u64,
     author: ReviewAuthor,
@@ -197,6 +197,7 @@ fn public_comment(comment: &ReviewComment, has_ledger: bool) -> PublicComment<'_
         reopened_in: _,
         completed_by: _,
         agent_version: _,
+        unsubmitted_by: _,
     } = comment;
     PublicComment {
         id,

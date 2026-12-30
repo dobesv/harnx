@@ -90,12 +90,12 @@ impl PlanSource for NatsPlanSource {
     async fn load(&self, plan: &PlanUrl) -> Result<PlanContent, PlanSourceError> {
         let items = plan_items(&self.plans().await?, plan).await?;
         let attachments = self.linked_attachments(attachment_links(&items)).await;
-        Ok(PlanContent {
-            plan_url: plan.to_string(),
-            origin: PlanOrigin::Nats,
-            items,
-            attachments,
-        })
+        Ok(nats_content(plan, items, attachments))
+    }
+
+    async fn text_version(&self, plan: &PlanUrl) -> Result<String, PlanSourceError> {
+        let items = plan_items(&self.plans().await?, plan).await?;
+        Ok(nats_content(plan, items, Vec::new()).version())
     }
 
     async fn linked_attachment(
@@ -144,6 +144,19 @@ impl PlanSource for NatsPlanSource {
                 None => Err(PlanSourceError::Read(error)),
             },
         }
+    }
+}
+
+fn nats_content(
+    plan: &PlanUrl,
+    items: Vec<ItemContent>,
+    attachments: Vec<AttachmentInfo>,
+) -> PlanContent {
+    PlanContent {
+        plan_url: plan.to_string(),
+        origin: PlanOrigin::Nats,
+        items,
+        attachments,
     }
 }
 

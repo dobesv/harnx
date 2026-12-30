@@ -7,7 +7,11 @@
 //! requests against it. Agents get `agent_view::version_for_agents`, which stays put while a
 //! reviewer's change is unsent, so their next request isn't refused for something they can't see.
 
-use super::{last_sent, unsent::unsent_changes, CompletedBy, SentText};
+use super::{
+    last_sent,
+    unsent::{unsent_changes, unsent_text_logins},
+    CompletedBy, SentText,
+};
 use crate::reviews::model::ReviewComment;
 use chrono::Utc;
 
@@ -131,6 +135,7 @@ pub(crate) fn send_changes(comment: &mut ReviewComment, user: u64, number: u64) 
             comment.reopened_in = Some(number);
         }
     }
+    comment.unsubmitted_by = unsent_text_logins(comment);
     mark_visible_change(comment);
     true
 }

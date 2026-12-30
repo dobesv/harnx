@@ -12,6 +12,7 @@ use crate::{
     error::Result,
     reviews::{
         agent_view::{agent_view, AgentThread},
+        feedback::{read_feedback, test_plans::TestPlans, FeedbackQuery},
         model::{
             AddReply, DeleteComment, EditComment, ReviewAuthor, ReviewVersion, SetCompleted,
             SubmitReview,
@@ -118,6 +119,15 @@ fn agent_thread(version: &ReviewVersion) -> AgentThread {
     threads.remove(0)
 }
 
+/// What the agent reads of the fixture's review now.
+async fn feedback(fx: &Fixture) -> Value {
+    let version = fx.store.read(&plan()).await.unwrap().unwrap();
+    let query = FeedbackQuery::default();
+    let target = &version.review.target;
+    let read = read_feedback(&TestPlans::Forbidden, target, &version, &query);
+    read.await.unwrap()
+}
+
 #[tokio::test]
 async fn a_review_with_a_ledger_refuses_the_old_submit_and_keeps_its_record() {
     let fx = started().await;
@@ -140,7 +150,8 @@ async fn unsent_changes_leave_what_agents_read_and_check_alone() {
     let fx = started().await;
     let requests = Requests { fx: &fx };
     let before = agent_thread(&fx.store.read(&plan()).await.unwrap().unwrap());
-    assert_eq!((before.version, before.unsubmitted_by.len()), (5, 0));
+    assert_eq!(before.version, 5);
+    let read = feedback(&fx).await;
 
     fx.add_comment(GENERATION).await.unwrap();
     requests.edit("sent", 2, "edited").await.unwrap();
@@ -148,15 +159,8 @@ async fn unsent_changes_leave_what_agents_read_and_check_alone() {
     let written = requests.human_reply("sent", 6).await.unwrap();
 
     assert_eq!(written.review.comments[0].version, 7);
-    let mut after = agent_thread(&written);
-    assert_eq!(
-        std::mem::take(&mut after.unsubmitted_by),
-        ["user5", "user6"]
-    );
-    assert_eq!(
-        serde_json::to_value(&after).unwrap(),
-        serde_json::to_value(&before).unwrap()
-    );
+    // Down to the last byte, so that pages read before and after fit together.
+    assert_eq!(feedback(&fx).await.to_string(), read.to_string());
     let stored = fx.stored().await;
     assert_eq!(stored["ledger"], ledger_record()["ledger"]);
     assert_eq!(stored["comments"][0]["sent"]["body"], "body of sent");
@@ -165,19 +169,24 @@ async fn unsent_changes_leave_what_agents_read_and_check_alone() {
     let replied = requests.agent_reply("sent", before.version).await.unwrap();
     let replied = agent_thread(&replied);
     assert_eq!((replied.version, replied.replies.len()), (8, 2));
+    assert_ne!(feedback(&fx).await["revision"], read["revision"]);
 }
 
 #[tokio::test]
 async fn changes_agents_can_see_make_their_version_old() {
     let fx = started().await;
     let requests = Requests { fx: &fx };
+    let read = feedback(&fx).await;
     requests.human_completes("sent", 5, true).await.unwrap();
+    let completed = feedback(&fx).await;
+    assert_ne!(completed["revision"], read["revision"]);
     assert_eq!(code(requests.agent_reply("sent", 5).await), CONFLICT);
     assert_eq!(code(requests.agent_completes("sent", 5).await), CONFLICT);
 
     // Reopening isn't visible until it's sent.
     let reopened = requests.human_completes("sent", 6, false).await.unwrap();
     assert!(agent_thread(&reopened).completed);
+    assert_eq!(feedback(&fx).await, completed);
     let resolved = requests.agent_completes("sent", 6).await.unwrap();
     assert_eq!(resolved.review.comments[0].version, 8);
     assert!(resolved.review.comments[0].reopened_by.is_some());
@@ -201,9 +210,11 @@ async fn deleting_a_sent_comment_tells_agents_it_is_gone() {
     let requests = Requests { fx: &fx };
     let written = requests.delete("draft", 2).await.unwrap();
     assert_eq!(written.review.ledger.unwrap().deleted, []);
+    let read = feedback(&fx).await;
     // Edited but not sent: agents are still told only that the comment they read is gone.
     requests.edit("sent", 2, "edited").await.unwrap();
     requests.delete("sent", 3).await.unwrap();
+    assert_ne!(feedback(&fx).await["revision"], read["revision"]);
     let stored = fx.stored().await;
     assert_eq!(stored["comments"], json!([]));
     assert_eq!(
