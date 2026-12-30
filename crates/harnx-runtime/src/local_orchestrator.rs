@@ -423,7 +423,7 @@ impl LocalWorkerSupervisor {
             return Ok(None);
         }
         log::info!(
-            "local worker ready: session_scope={} worker_id={} pid={} build={}",
+            "local worker ready: session_scope={} worker_id={} pid={} version={}",
             record.session_scope,
             record.worker_id,
             record.pid,
