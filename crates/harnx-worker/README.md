@@ -66,7 +66,7 @@ directory, installation, or binary changes; a normal worker health check does
 not hot-reload them. A crashed child is respawned on the same activation route.
 
 Frontend and worker binaries may be compiled separately. Readiness accepts a
-different build SHA when their readiness protocol is compatible. After an
+different version when their readiness protocol is compatible. After an
 upgrade that changes the local protocol, restart all local frontend and worker
 processes; durable session history is preserved.
 

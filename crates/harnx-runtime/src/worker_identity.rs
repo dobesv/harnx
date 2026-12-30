@@ -7,9 +7,12 @@ const READINESS_PROTOCOL: u8 = 2;
 
 /// Diagnostic worker identity carried on the readiness subject.
 ///
-/// Build identity is deliberately informational. Frontends admit workers by
-/// protocol, session scope, worker id, and PID so separately compiled but
-/// protocol-compatible frontend and worker binaries can run together.
+/// `build` carries the worker's release version and is deliberately
+/// informational. It keeps the name it had when it held a git commit, so
+/// frontends and workers on either side of that change still read each
+/// other's records. Frontends admit workers by protocol, session scope,
+/// worker id, and PID so separately compiled but protocol-compatible frontend
+/// and worker binaries can run together.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct WorkerReadiness {
     protocol: u8,
@@ -69,7 +72,7 @@ impl WorkerReadiness {
 }
 
 pub(crate) const fn current_build() -> &'static str {
-    env!("HARNX_BUILD_SHA")
+    env!("CARGO_PKG_VERSION")
 }
 
 #[cfg(test)]

@@ -783,7 +783,7 @@ impl WorkerRuntime {
 
     fn log_activation_claim(&self, activation: &SessionActivate, lease: &NatsSessionLease) {
         log::info!(
-            "session activate claimed: session_id={} worker_id={} worker_pid={} build={} activation_route={:?} revision={} epoch={}",
+            "session activate claimed: session_id={} worker_id={} worker_pid={} version={} activation_route={:?} revision={} epoch={}",
             activation.session_id,
             lease.worker_id(),
             self.identity.pid,

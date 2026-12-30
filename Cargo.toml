@@ -82,6 +82,17 @@ keywords = ["chatgpt", "llm", "cli", "ai", "tui"]
 # where you need to step through code in gdb/lldb.
 debug = "line-tables-only"
 
+# No debug info at all for crates from outside the workspace: they are most of
+# the code in every binary, and a backtrace rarely needs their line numbers.
+# Frames in workspace crates keep file:line, and frames in dependencies keep
+# their function names. Measured on the same machine, building every test
+# binary from scratch took 154 s instead of 182 s, rebuilding them after a
+# one-line edit in harnx-runtime 42 s instead of 48 s, and the linked
+# executables took 13 GB instead of 23 GB. Set this to "line-tables-only" for
+# a session where a dependency's line numbers matter.
+[profile.dev.package."*"]
+debug = false
+
 # Structural reads parse sources up to 4 MiB under a 2 s deadline. Unoptimized,
 # the tree-sitter runtime and grammars take about 3x longer, so a 2.5 MB JSON
 # body that indexes in ~0.5 s with these settings misses the deadline in tests

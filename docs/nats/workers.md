@@ -69,13 +69,13 @@ restart a responsive child merely for input changes. Crash and stall recovery
 retain the same worker ID and consumer route but start a new PID.
 
 Frontend and worker executables may be built separately as long as their local
-readiness protocol is compatible. Build SHA is diagnostic and does not decide
-admission or affinity. A local protocol upgrade is a hard cutover: restart all
-local frontend and worker processes. Legacy local activation streams,
-consumers, and `worker.lock` files are simply left inert. Canonical session
-metadata is also a hard protocol boundary: transcripts created with legacy
-embedded headers/title rows or without `sessions/{id}/meta` are rejected rather
-than repaired.
+readiness protocol is compatible. The version a worker reports is diagnostic
+and does not decide admission or affinity. A local protocol upgrade is a hard
+cutover: restart all local frontend and worker processes. Legacy local
+activation streams, consumers, and `worker.lock` files are simply left inert.
+Canonical session metadata is also a hard protocol boundary: transcripts
+created with legacy embedded headers/title rows or without
+`sessions/{id}/meta` are rejected rather than repaired.
 
 On a persistent cluster, you can run multiple workers for redundancy. If the
 active worker for a session dies, another persistent worker will acquire the

@@ -384,7 +384,7 @@ fn log_worker_startup(
     daemon: &WorkerDaemonConfig,
 ) {
     log::info!(
-        "serving under server_scope='{}' session_scope={} worker_id={} pid={} build={} activation={:?}",
+        "serving under server_scope='{}' session_scope={} worker_id={} pid={} version={} activation={:?}",
         instance_id.as_str(),
         startup.identity.session_scope,
         startup.identity.worker_id,

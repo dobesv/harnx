@@ -9,18 +9,21 @@ use harnx_core::logging::{self, LogSink};
 /// Install the process-wide logger and stamp the startup banner.
 ///
 /// Everything about *where* the records go lives in [`harnx_core::logging`];
-/// this wrapper exists for the banner, which needs `HARNX_BUILD_SHA` from this
-/// crate's `build.rs`.
+/// this wrapper adds the banner.
 pub fn setup_logger(sink: LogSink) -> Result<()> {
     let settings = logging::init(sink)?;
     // Stamp every process's startup so a shared log can be attributed per-PID
-    // and so the running build is verifiable (which mattered when debugging the
-    // #842 OOM: a log with no watchdog lines could mean an old binary). Emitted
-    // after init so it lands in the log itself.
+    // and so the running version is verifiable: a log with no lines from a
+    // new feature could mean an old binary. Emitted after init so it lands in
+    // the log itself.
+    //
+    // The banner names the release version and not the git commit. A commit
+    // stamp has to be refreshed whenever the checked-out commit moves, and
+    // refreshing it recompiled this crate and every crate that depends on it
+    // on each commit and branch switch.
     log::info!(
-        "harnx start: v{} build={} pid={} level={} log={}",
+        "harnx start: v{} pid={} level={} log={}",
         env!("CARGO_PKG_VERSION"),
-        env!("HARNX_BUILD_SHA"),
         std::process::id(),
         settings.level,
         settings.dest_display(),
