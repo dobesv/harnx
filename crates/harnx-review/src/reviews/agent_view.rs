@@ -3,19 +3,30 @@
 //! What agents may see of a review. Prompts, `reviews_feedback`, `wait` and the agent write checks
 //! all read it from here, never from the stored comments, which also hold unsubmitted text.
 
-use super::model::{
-    CommentAnchor, ReviewAuthor, ReviewComment, ReviewDoc, ReviewReply, ReviewerReady,
+use super::{
+    ledger::{last_sent, unsent::unsent_authors},
+    model::{CommentAnchor, ReviewAuthor, ReviewComment, ReviewDoc, ReviewReply, ReviewerReady},
 };
+use crate::model::Repository;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// The submitted part of a review.
 #[derive(Clone, Debug)]
 pub struct AgentView {
-    /// In user id order.
+    /// In user id order. Empty for a review with a ledger, whose submissions aren't shown here
+    /// yet, so nobody in it can look like they approved.
     pub reviewers: Vec<ReviewerReady>,
-    /// The threads `reviewers` selected, in the same order.
+    /// The threads `reviewers` selected, in the same order. With a ledger, every thread in which
+    /// a reviewer submitted something, in the order of `ReviewDoc::comments`.
     pub threads: Vec<AgentThread>,
+}
+
+impl AgentView {
+    /// Whether there is anything to read. With a ledger, `reviewers` alone can't tell.
+    pub(crate) fn has_feedback(&self) -> bool {
+        !self.threads.is_empty() || !self.reviewers.is_empty()
+    }
 }
 
 /// A submitted comment and its replies. Serialized field order is part of the feedback format:
@@ -24,14 +35,24 @@ pub struct AgentView {
 pub struct AgentThread {
     pub id: String,
     pub author: ReviewAuthor,
-    pub content_version: u64,
+    /// `None` for a review with a ledger: it counts unsent edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_version: Option<u64>,
+    /// What replying and resolving check. Unsent changes leave it as it is.
     pub version: u64,
-    pub body: String,
+    /// As last submitted. `None` while the original comment is still a draft in a thread where
+    /// someone else submitted a reply.
+    pub body: Option<String>,
     pub anchor: CommentAnchor,
     pub replies: Vec<AgentReply>,
     pub completed: bool,
     pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    /// `None` for a review with a ledger: unsent changes set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Logins of the reviewers with changes here that they haven't submitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsubmitted_by: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,21 +63,57 @@ pub struct AgentReply {
     pub created_at: DateTime<Utc>,
 }
 
-/// Each reviewer whose whole ready selection resolves, with the threads it selects. Empty for a
-/// review with a ledger, whose send state isn't read here yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmittedReview {
+    pub repo: Repository,
+    pub head_sha: String,
+    pub review_exists: bool,
+    pub ready: bool,
+    pub reviewers: Vec<ReviewerReady>,
+    pub comments: Vec<AgentThread>,
+    pub url: String,
+    pub generation: Option<String>,
+}
+
+/// Each reviewer whose whole ready selection resolves, with the threads it selects. For a review
+/// with a ledger, what was submitted in each thread.
 pub fn agent_view(doc: &ReviewDoc) -> AgentView {
     let mut view = AgentView {
         reviewers: Vec::new(),
-        threads: Vec::new(),
+        threads: sent_comments(doc).map(sent_thread).collect(),
     };
-    for ready in doc.reviewers.iter().flatten().map(|(_, ready)| ready) {
-        // Validate the complete selection before exposing any of an author's ready feedback.
-        if let Some(selected) = selected_comments(doc, ready) {
-            view.threads.extend(selected.into_iter().map(agent_thread));
-            view.reviewers.push(ready.clone());
-        }
+    for (ready, selected) in ready_selections(doc) {
+        view.threads.extend(selected.into_iter().map(ready_thread));
+        view.reviewers.push(ready.clone());
     }
     view
+}
+
+/// Whether [`agent_view`] shows the thread.
+pub(super) fn agents_can_see(doc: &ReviewDoc, id: &str) -> bool {
+    let selected = ready_selections(doc).flat_map(|(_, selected)| selected);
+    sent_comments(doc)
+        .chain(selected)
+        .any(|comment| comment.id == id)
+}
+
+/// The comments of a review with a ledger that hold something a reviewer submitted. None for
+/// other reviews, whose comments have no send state.
+fn sent_comments(doc: &ReviewDoc) -> impl Iterator<Item = &ReviewComment> {
+    let has_ledger = doc.ledger.is_some();
+    let comments = doc.comments.iter();
+    comments.filter(move |comment| has_ledger && last_sent(comment).is_some())
+}
+
+/// The reviewers whose selection is complete. One that isn't shows nothing of that reviewer's.
+fn ready_selections(
+    doc: &ReviewDoc,
+) -> impl Iterator<Item = (&ReviewerReady, Vec<&ReviewComment>)> {
+    let reviewers = doc
+        .reviewers
+        .iter()
+        .flat_map(|reviewers| reviewers.values());
+    reviewers.filter_map(|ready| Some((ready, selected_comments(doc, ready)?)))
 }
 
 /// The comments of a ready selection, or `None` when any of them changed or is gone.
@@ -64,6 +121,7 @@ pub(super) fn selected_comments<'a>(
     doc: &'a ReviewDoc,
     ready: &ReviewerReady,
 ) -> Option<Vec<&'a ReviewComment>> {
+    let reviewer = ready.author.reviewer_id()?;
     ready
         .selected
         .iter()
@@ -71,15 +129,15 @@ pub(super) fn selected_comments<'a>(
             doc.comments.iter().find(|comment| {
                 comment.id == item.id
                     && comment.content_version == item.content_version
-                    && same_author(&comment.author, &ready.author)
+                    && comment.author.owns(reviewer)
             })
         })
         .collect()
 }
 
-// Names every field, here and in `agent_reply`, so that adding one to the stored types doesn't
-// compile until someone decides whether agents may see it.
-fn agent_thread(comment: &ReviewComment) -> AgentThread {
+// Names every field, here and in the two functions below, so that adding one to the stored types
+// doesn't compile until someone decides whether agents may see it.
+fn ready_thread(comment: &ReviewComment) -> AgentThread {
     let ReviewComment {
         id,
         author,
@@ -91,7 +149,7 @@ fn agent_thread(comment: &ReviewComment) -> AgentThread {
         completed,
         created_at,
         updated_at,
-        // Set only in reviews with a ledger, which `agent_view` leaves out.
+        // Set only in reviews with a ledger.
         sent: _,
         reopened_by: _,
         reopened_in: _,
@@ -101,15 +159,83 @@ fn agent_thread(comment: &ReviewComment) -> AgentThread {
     AgentThread {
         id,
         author,
-        content_version,
+        content_version: Some(content_version),
         version,
-        body,
+        body: Some(body),
         anchor,
         replies: replies.into_iter().map(agent_reply).collect(),
         completed,
         created_at,
-        updated_at,
+        updated_at: Some(updated_at),
+        unsubmitted_by: Vec::new(),
     }
+}
+
+/// What agents may see of a comment in a review with a ledger.
+fn sent_thread(comment: &ReviewComment) -> AgentThread {
+    let ReviewComment {
+        id,
+        author,
+        anchor,
+        replies,
+        // A pending reopening isn't sent, so this is what agents see even while there is one.
+        completed,
+        created_at,
+        // Read through the functions below, which know what was sent.
+        version: _,
+        agent_version: _,
+        body: _,
+        sent: _,
+        reopened_by: _,
+        // Say that something unsent changed, or who did what, which agents don't get yet.
+        content_version: _,
+        updated_at: _,
+        reopened_in: _,
+        completed_by: _,
+    } = comment.clone();
+    let replies = replies.into_iter().filter(agents_see_reply);
+    let unsent = unsent_authors(comment).into_iter();
+    let logins = unsent.filter_map(|(_, author)| match author {
+        ReviewAuthor::Github { login, .. } => Some(login.clone()),
+        ReviewAuthor::Machine { .. } => None,
+    });
+    AgentThread {
+        id,
+        author,
+        content_version: None,
+        version: version_for_agents(comment),
+        body: sent_text(comment).map(str::to_owned),
+        anchor,
+        replies: replies.map(agent_reply).collect(),
+        completed,
+        created_at,
+        updated_at: None,
+        unsubmitted_by: logins.collect(),
+    }
+}
+
+/// The version agents are given and send back. The same as `version` in reviews without a ledger.
+pub(crate) fn version_for_agents(comment: &ReviewComment) -> u64 {
+    comment.agent_version.unwrap_or(comment.version)
+}
+
+/// The original comment as agents last read it, or `None` if it was never sent.
+pub(super) fn sent_text(comment: &ReviewComment) -> Option<&str> {
+    let sent = comment.sent.as_ref()?;
+    Some(sent.body.as_deref().unwrap_or(&comment.body))
+}
+
+/// The replies agents see in a comment of a review with a ledger.
+pub(super) fn visible_replies(comment: &ReviewComment) -> impl Iterator<Item = &ReviewReply> {
+    comment
+        .replies
+        .iter()
+        .filter(|reply| agents_see_reply(reply))
+}
+
+/// Agents' own replies need no sending.
+fn agents_see_reply(reply: &ReviewReply) -> bool {
+    reply.sent.is_some() || reply.author.reviewer_id().is_none()
 }
 
 fn agent_reply(reply: ReviewReply) -> AgentReply {
@@ -125,22 +251,6 @@ fn agent_reply(reply: ReviewReply) -> AgentReply {
         author,
         body,
         created_at,
-    }
-}
-
-fn same_author(left: &ReviewAuthor, right: &ReviewAuthor) -> bool {
-    match (left, right) {
-        (
-            ReviewAuthor::Github {
-                github_user_id: left,
-                ..
-            },
-            ReviewAuthor::Github {
-                github_user_id: right,
-                ..
-            },
-        ) => left == right,
-        _ => false,
     }
 }
 
@@ -222,5 +332,30 @@ mod tests {
             assert_eq!(view.threads.len(), 1, "{unresolved:?}");
             assert_eq!(view.threads[0].id, "someone-elses");
         }
+    }
+
+    /// Agents may not answer a thread that they can't read, even if it's fine by itself.
+    #[test]
+    fn agents_can_answer_only_threads_of_complete_selections() {
+        let mut doc = test_support::doc();
+        doc.comments = vec![comment("mine", 5, false), comment("edited", 5, false)];
+        select(&mut doc, 5, &[("mine", 2), ("edited", 2)]);
+        assert!(agents_can_see(&doc, "mine") && agent_view(&doc).has_feedback());
+        select(&mut doc, 5, &[("mine", 2), ("edited", 1)]);
+        assert!(!agents_can_see(&doc, "mine") && !agent_view(&doc).has_feedback());
+    }
+
+    /// GitHub logins can change; the user id can't.
+    #[test]
+    fn a_renamed_reviewers_selection_still_resolves() {
+        let mut doc = test_support::doc();
+        doc.comments = vec![comment("mine", 5, false)];
+        select(&mut doc, 5, &[("mine", 2)]);
+        let ready = doc.reviewers.as_mut().unwrap().get_mut(&5).unwrap();
+        ready.author = ReviewAuthor::Github {
+            github_user_id: 5,
+            login: "renamed".into(),
+        };
+        assert_eq!(agent_view(&doc).threads.len(), 1);
     }
 }

@@ -184,10 +184,10 @@ pub(super) async fn complete(
     browser: VerifiedBrowser,
     Json(request): Json<SetCompleted>,
 ) -> Result<Response> {
-    crate::reviews::api::browser_gate(&api, &browser, &route).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     api.respond(
         api.store
-            .complete(&route.target, route.comment()?, &request)
+            .complete(&route.target, &grant.actor, route.comment()?, &request)
             .await?,
     )
 }

@@ -63,7 +63,10 @@ impl ReviewBucket {
         revision: u64,
         expires: Option<DateTime<Utc>>,
     ) -> Result<u64> {
-        let bytes = self.encode(value, "review storage limit exceeded; shorten/remove feedback or viewed entries before retrying")?;
+        let bytes = self.encode(
+            value,
+            "review storage limit exceeded; remove comments or viewed entries before retrying",
+        )?;
         self.kv
             .update(key, bytes.into(), revision, expires)
             .await

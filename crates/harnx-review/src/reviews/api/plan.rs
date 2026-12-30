@@ -268,12 +268,17 @@ async fn reply(
 async fn complete(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
-    _browser: VerifiedBrowser,
+    browser: VerifiedBrowser,
     headers: HeaderMap,
     Json(request): Json<SetCompleted>,
 ) -> Result<Response> {
+    let actor = browser.actor();
     let target = linked_comment(&api, &plan, &comment, &headers, &request.generation).await?;
-    api.respond(api.store.complete(&target, &comment, &request).await?)
+    api.respond(
+        api.store
+            .complete(&target, actor, &comment, &request)
+            .await?,
+    )
 }
 
 async fn submit(

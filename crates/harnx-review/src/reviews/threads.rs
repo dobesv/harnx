@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
-    agent_view::agent_view,
+    agent_view::{agents_can_see, version_for_agents, visible_replies},
     conflict,
     idempotency::Idempotency,
+    ledger::{changes, CompletedBy},
     model::{
         AddReply, ReviewAuthor, ReviewComment, ReviewDoc, ReviewReply, ReviewVersion, SetCompleted,
     },
-    mutation::require_reviewers,
     random_id, validation, ReviewStore,
 };
 use crate::{
+    auth::BrowserActor,
     error::{Error, Result},
     model::ReviewTarget,
 };
+use axum::http::StatusCode;
 use chrono::Utc;
 
 /// One reply request: the thread, its content and optional idempotency key.
@@ -85,14 +87,25 @@ impl ReviewStore {
                 }
             }
             check_submitted(doc, id, submitted_only)?;
-            require_reviewers(doc)?;
-            let comment = thread_comment(doc, id, request.version)?;
-            if comment.replies.len() >= validation::REPLIES {
-                return Err(Error::limit("comment has 100 replies"));
+            let has_ledger = doc.ledger.is_some();
+            let unsent = has_ledger && actor.reviewer_id().is_some();
+            let comment = thread_comment(doc, id, submitted_only, request.version)?;
+            let counted = if submitted_only && has_ledger {
+                // An agent must not be refused for replies it can't see. People can't add to a
+                // full thread, so at most 100 are unsent and a thread never holds more than 200.
+                visible_replies(comment).count()
+            } else {
+                comment.replies.len()
+            };
+            if counted >= validation::REPLIES {
+                return Err(Error::limit("comment already has 100 or more replies"));
             }
             comment.replies.push(reply.clone());
-            comment.version += 1;
-            comment.updated_at = Utc::now();
+            if unsent {
+                changes::mark_unsent_change(comment);
+            } else {
+                changes::mark_visible_change(comment);
+            }
             if let Some(idempotency) = idempotency {
                 idempotency.record(doc, &reply.id);
             }
@@ -103,10 +116,12 @@ impl ReviewStore {
     pub async fn complete(
         &self,
         target: &ReviewTarget,
+        actor: &BrowserActor,
         id: &str,
         request: &SetCompleted,
     ) -> Result<ReviewVersion> {
-        self.complete_inner(target, id, request, false).await
+        let by = CompletedBy::Human(actor.into());
+        self.complete_inner(target, id, request, by).await
     }
     pub async fn complete_submitted(
         &self,
@@ -115,52 +130,73 @@ impl ReviewStore {
         request: &SetCompleted,
     ) -> Result<ReviewVersion> {
         validation::machine_target(target)?;
-        self.complete_inner(target, id, request, true).await
+        self.complete_inner(target, id, request, CompletedBy::Agent)
+            .await
     }
     async fn complete_inner(
         &self,
         target: &ReviewTarget,
         id: &str,
         request: &SetCompleted,
-        submitted_only: bool,
+        by: CompletedBy,
     ) -> Result<ReviewVersion> {
+        let submitted_only = by == CompletedBy::Agent;
         self.mutate(target, &request.generation, |doc, _| {
             check_submitted(doc, id, submitted_only)?;
-            require_reviewers(doc)?;
-            let comment = thread_comment(doc, id, request.version)?;
+            let has_ledger = doc.ledger.is_some();
+            let comment = thread_comment(doc, id, submitted_only, request.version)?;
+            if has_ledger {
+                return Ok(changes::set_completed(comment, &by, request.completed));
+            }
             if comment.completed == request.completed {
                 return Ok(false);
             }
             comment.completed = request.completed;
-            comment.version += 1;
-            comment.updated_at = Utc::now();
+            changes::mark_visible_change(comment);
             Ok(true)
         })
         .await
     }
 }
+
 fn thread_comment<'a>(
     doc: &'a mut ReviewDoc,
     id: &str,
+    from_agent: bool,
     version: u64,
 ) -> Result<&'a mut ReviewComment> {
-    let comment = doc
-        .comments
-        .iter_mut()
+    let mut comments = doc.comments.iter_mut();
+    let comment = comments
         .find(|comment| comment.id == id)
         .ok_or_else(conflict)?;
-    if comment.version != version {
+    let current = if from_agent {
+        version_for_agents(comment)
+    } else {
+        comment.version
+    };
+    if current != version {
         return Err(conflict());
     }
     Ok(comment)
 }
+
 fn check_submitted(doc: &ReviewDoc, id: &str, required: bool) -> Result<()> {
-    if required && !agent_view(doc).threads.iter().any(|thread| thread.id == id) {
-        return Err(Error::new(
-            axum::http::StatusCode::NOT_FOUND,
-            "comment_not_submitted",
-            "comment is not currently submitted; refetch submitted review",
-        ));
+    if !required || agents_can_see(doc, id) {
+        return Ok(());
     }
-    Ok(())
+    Err(deleted_by_reviewer(doc, id).unwrap_or(Error::new(
+        StatusCode::NOT_FOUND,
+        "comment_not_submitted",
+        "comment is not currently submitted; refetch submitted review",
+    )))
+}
+
+/// The error for an agent that names a thread it could see until a reviewer deleted it.
+fn deleted_by_reviewer(doc: &ReviewDoc, id: &str) -> Option<Error> {
+    let mut deleted = doc.ledger.iter().flat_map(|ledger| &ledger.deleted);
+    deleted.any(|thread| thread.id == id).then_some(Error::new(
+        StatusCode::NOT_FOUND,
+        "comment_deleted",
+        "the reviewer deleted this comment and its replies; nothing is left to answer",
+    ))
 }

@@ -34,24 +34,24 @@ const EXE: &str = "/opt/harnx/harnx-review";
 const PLAN: &str = "plan.md";
 
 /// An instance with the tools of one client, `test-client`.
-struct Session {
-    local: Local,
+pub(super) struct Session {
+    pub local: Local,
     tools: Arc<ReviewTools>,
 }
 
 impl Session {
     /// A new process whose client works in the fixture's directory.
-    async fn start(f: &AuthFixture) -> Self {
+    pub async fn start(f: &AuthFixture) -> Self {
         let local = file_store::start(f).await;
         let tools = open_tools(&local, f.git.root.path());
         Self { local, tools }
     }
 
-    async fn call(&self, tool: &str, args: Value) -> Result<Value, ToolInvokeError> {
+    pub async fn call(&self, tool: &str, args: Value) -> Result<Value, ToolInvokeError> {
         call(&self.tools, tool, args).await
     }
 
-    async fn link(&self) -> Value {
+    pub async fn link(&self) -> Value {
         let args = json!({"repo": "owner/repo", "head": "feature/name", "base": "main"});
         self.call("reviews_link", args).await.unwrap()
     }

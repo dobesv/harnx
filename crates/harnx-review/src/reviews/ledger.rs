@@ -3,7 +3,9 @@
 //! The submit history of a review: who submitted what, and which submission sent each message.
 //!
 //! Submissions are numbered by `ReviewDoc::submits`. Records upgraded from the ready selections
-//! that came before can hold several submissions with the same number, one per reviewer.
+//! that came before can hold several submissions with the same number, one per reviewer. A reply
+//! in such a record can also carry the number of a submission its author never made: agents read
+//! it when the comment's author submitted.
 
 use super::model::{ReviewAuthor, ReviewComment, ReviewDoc};
 use crate::error::{Error, Result};
@@ -11,6 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub(crate) mod changes;
 pub(crate) mod unsent;
 pub(crate) mod upgrade;
 
@@ -99,11 +102,6 @@ pub(crate) fn last_sent(comment: &ReviewComment) -> Option<u64> {
 }
 
 /// What to keep in the ledger when `comment` is deleted: nothing if it was never sent.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the new delete rules, which come next")
-)]
-// qual:test_helper — only tests call it so far; drop this with the attribute above.
 pub(crate) fn deleted_thread(comment: &ReviewComment) -> Option<DeletedThread> {
     Some(DeletedThread {
         id: comment.id.clone(),
@@ -201,6 +199,10 @@ fn sent_original(sent: Option<&SentText>, in_range: impl Fn(u64) -> bool) -> Opt
 }
 
 #[cfg(test)]
+mod agent_text_tests;
+#[cfg(test)]
 mod store_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_tests;

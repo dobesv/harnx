@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
-    agent_view::agent_view,
-    model::{ReviewVersion, SubmittedReview},
+    agent_view::{agent_view, SubmittedReview},
+    model::ReviewVersion,
     ReviewStore,
 };
 use crate::{
@@ -50,11 +50,11 @@ pub(crate) fn submitted_projection(
     };
     if let Some(version) = version {
         let view = agent_view(&version.review);
+        result.ready = view.has_feedback();
         result.generation = Some(version.review.generation);
         result.url = version.review.url;
         result.reviewers = view.reviewers;
         result.comments = view.threads;
-        result.ready = !result.reviewers.is_empty();
     }
     result
 }

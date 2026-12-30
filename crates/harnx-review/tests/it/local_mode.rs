@@ -3,6 +3,7 @@
 mod delivery;
 mod file_plans;
 mod file_store;
+mod ledger;
 mod link;
 mod mcp_stdio;
 #[cfg(unix)]

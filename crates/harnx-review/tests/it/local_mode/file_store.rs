@@ -63,14 +63,18 @@ pub(super) async fn start_within(f: &AuthFixture, plan_roots: PlanRoots) -> Loca
 /// The only plan record in the store's `plans` bucket: its key, content and bucket.
 async fn plan_record(f: &AuthFixture) -> (String, Value, Arc<FileBucket>) {
     let store = FileStore::open(&store_dir(f), ReviewPolicy::default().retention).unwrap();
-    let plans = store.bucket("plans", 64 * 1024).unwrap();
-    let keys = plans.keys("").await.unwrap();
+    only_record(store.bucket("plans", 64 * 1024).unwrap()).await
+}
+
+/// The only record in `bucket`: its key, content and bucket.
+pub(super) async fn only_record(bucket: Arc<FileBucket>) -> (String, Value, Arc<FileBucket>) {
+    let keys = bucket.keys("").await.unwrap();
     let [key] = &keys[..] else {
         panic!("{keys:?}");
     };
-    let entry = plans.get(key).await.unwrap().unwrap();
+    let entry = bucket.get(key).await.unwrap().unwrap();
     let record = serde_json::from_slice(&entry.value.unwrap()).unwrap();
-    (key.clone(), record, plans)
+    (key.clone(), record, bucket)
 }
 
 /// Makes the store's only plan look last renewed two days ago.

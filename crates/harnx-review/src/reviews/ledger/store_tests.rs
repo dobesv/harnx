@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Which format reviews are stored in, and what happens to one with a ledger while the rules for
-//! changing it aren't there yet.
+//! Which format reviews are stored in.
 
 use super::tests::{agent, reply, reviewer, thread};
 use crate::{
@@ -9,12 +8,8 @@ use crate::{
     error::Error,
     model::{Repository, ReviewTarget},
     reviews::{
-        agent_view::agent_view,
         bucket::files::FileStore,
-        model::{
-            AddReply, CommentAnchor, DeleteComment, EditComment, ReviewAuthor, SetCompleted,
-            SubmitReview,
-        },
+        model::{AddReply, CommentAnchor, ReviewAuthor, SubmitReview},
         mutation::NewComment,
         validation::target_key,
         ReviewPolicy, ReviewStore, SubmissionReviews,
@@ -23,16 +18,16 @@ use crate::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const PLAN: &str = "cid:plan:pantheon%2Fdaedalus/ayLHiQ/p";
-const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const PLAN: &str = "cid:plan:pantheon%2Fdaedalus/ayLHiQ/p";
+pub(super) const GENERATION: &str = "0123456789abcdef0123456789abcdef";
 const URL: &str = "http://localhost/review";
 
-struct Fixture {
-    store: Arc<ReviewStore>,
+pub(super) struct Fixture {
+    pub store: Arc<ReviewStore>,
     _dir: tempfile::TempDir,
 }
 impl Fixture {
-    fn switched(submission_reviews: SubmissionReviews) -> Self {
+    pub fn switched(submission_reviews: SubmissionReviews) -> Self {
         let policy = ReviewPolicy {
             submission_reviews,
             ..Default::default()
@@ -45,7 +40,7 @@ impl Fixture {
         let store = ReviewStore::open_files(&files, policy).unwrap();
         Self { store, _dir: dir }
     }
-    async fn write(&self, record: &Value) {
+    pub async fn write(&self, record: &Value) {
         let key = target_key(&plan()).unwrap();
         self.store.docs.put(&key, record).await.unwrap();
     }
@@ -54,10 +49,10 @@ impl Fixture {
         let entry = self.store.docs.entry(&key).await.unwrap().unwrap();
         String::from_utf8(entry.value.unwrap().to_vec()).unwrap()
     }
-    async fn stored(&self) -> Value {
+    pub async fn stored(&self) -> Value {
         serde_json::from_str(&self.stored_text(&plan()).await).unwrap()
     }
-    async fn add_comment(&self, generation: &str) -> crate::error::Result<Option<String>> {
+    pub async fn add_comment(&self, generation: &str) -> crate::error::Result<Option<String>> {
         let new = NewComment {
             generation,
             body: "new comment",
@@ -69,13 +64,13 @@ impl Fixture {
     }
 }
 
-fn plan() -> ReviewTarget {
+pub(super) fn plan() -> ReviewTarget {
     ReviewTarget::Plan {
         plan_url: PLAN.into(),
     }
 }
 
-fn actor() -> BrowserActor {
+pub(super) fn actor() -> BrowserActor {
     BrowserActor {
         github_user_id: 5,
         login: "user5".into(),
@@ -88,7 +83,7 @@ fn anchor() -> CommentAnchor {
 }
 
 /// A stored plan review from before the ledger, in which reviewer 5 submitted `sent`.
-fn old_record() -> Value {
+pub(super) fn old_record() -> Value {
     let now = chrono::Utc::now();
     json!({
         "target": {"kind": "plan", "plan_url": PLAN},
@@ -105,7 +100,7 @@ fn old_record() -> Value {
 }
 
 /// [`old_record`] with a ledger.
-fn ledger_record() -> Value {
+pub(super) fn ledger_record() -> Value {
     let mut record = old_record();
     record.as_object_mut().unwrap().remove("reviewers");
     record["comments"][0]["sent"] = json!({"content_version": 2, "first": 1, "last": 1});
@@ -118,7 +113,7 @@ fn ledger_record() -> Value {
     record
 }
 
-fn refused(error: Error) -> (u16, &'static str, &'static str) {
+pub(super) fn refused(error: Error) -> (u16, &'static str, &'static str) {
     (error.status.as_u16(), error.code, error.message)
 }
 
@@ -319,75 +314,4 @@ async fn expired_records_of_either_format_are_swept() {
         let entry = fx.store.docs.entry(&key).await.unwrap();
         assert!(entry.is_none_or(|entry| !entry.is_live()));
     }
-}
-
-/// These writes don't know the rules for a review with a ledger yet, so they must not touch it.
-#[tokio::test]
-async fn writes_that_do_not_know_the_ledger_refuse_it_and_change_nothing() {
-    let fx = Fixture::switched(SubmissionReviews::Plans);
-    let record = ledger_record();
-    fx.write(&record).await;
-    let revision = fx.store.read(&plan()).await.unwrap().unwrap().revision;
-    let (store, target, actor) = (&fx.store, plan(), actor());
-    let generation = || GENERATION.to_owned();
-    let edit = EditComment {
-        generation: generation(),
-        content_version: 2,
-        body: "changed".into(),
-    };
-    let delete = DeleteComment {
-        generation: generation(),
-        content_version: 2,
-    };
-    let submit = SubmitReview {
-        generation: generation(),
-        expected_revision: revision,
-        selected: Vec::new(),
-    };
-    let reply = AddReply {
-        generation: generation(),
-        version: 5,
-        body: "reply".into(),
-    };
-    let complete = SetCompleted {
-        generation: generation(),
-        version: 5,
-        completed: true,
-    };
-    let human = ReviewAuthor::from(&actor);
-    let browser = [
-        store.edit_comment(&target, &actor, "sent", &edit).await,
-        store.delete_comment(&target, &actor, "sent", &delete).await,
-        store.submit(&target, &actor, &submit).await,
-        store.reply(&target, &human, "sent", &reply, None).await,
-        store.complete(&target, "sent", &complete).await,
-    ];
-    for result in browser {
-        let (status, code, _) = refused(result.unwrap_err());
-        assert_eq!((status, code), (400, "page_outdated"));
-    }
-    let machine = ReviewAuthor::Machine {
-        principal: "agent".into(),
-    };
-    let agent = [
-        store
-            .reply_submitted(&target, &machine, "sent", &reply, None)
-            .await,
-        store.complete_submitted(&target, "sent", &complete).await,
-    ];
-    for result in agent {
-        let (status, code, _) = refused(result.unwrap_err());
-        assert_eq!((status, code), (404, "comment_not_submitted"));
-    }
-    assert_eq!(fx.stored().await, record);
-}
-
-#[tokio::test]
-async fn agents_see_nothing_of_a_review_with_a_ledger() {
-    let fx = Fixture::switched(SubmissionReviews::Plans);
-    fx.write(&old_record()).await;
-    let doc = fx.store.read(&plan()).await.unwrap().unwrap().review;
-    let view = agent_view(&doc);
-    assert!(view.reviewers.is_empty());
-    assert!(view.threads.is_empty());
 }

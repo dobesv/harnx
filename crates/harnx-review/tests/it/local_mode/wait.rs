@@ -356,7 +356,7 @@ async fn only_a_submit_changes_the_cursor() {
         version,
         completed: true,
     };
-    let resolved = store.complete(&target, &comment.id, &resolve).await;
+    let resolved = store.complete(&target, &actor, &comment.id, &resolve).await;
     assert_eq!(cursor(&resolved.unwrap().review), since);
 
     let edit = EditComment {

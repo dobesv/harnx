@@ -285,7 +285,10 @@ impl ReviewStore {
                     self.docs.delete(&key, entry.revision).await?;
                 }
                 Ok(_) => (),
-                Err(_) => eprintln!("harnx-review cleanup skipped invalid annotation record"),
+                Err(error) => eprintln!(
+                    "harnx-review cleanup skipped invalid annotation record: {}",
+                    error.message
+                ),
             }
         }
         Ok(())

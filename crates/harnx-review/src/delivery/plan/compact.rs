@@ -61,10 +61,12 @@ fn shortened(comment: &AgentThread, current: &BTreeMap<String, Current>, share: 
             quote.text = cut(&quote.text, share / QUOTE_SHARE_DIVISOR);
         }
     }
-    let body = std::mem::take(&mut comment.body);
-    let mut frame = String::new();
-    push_plan_comment(&mut frame, &comment, current);
-    comment.body = cut(&body, share.saturating_sub(frame.len()));
+    if let Some(body) = comment.body.take() {
+        comment.body = Some(String::new());
+        let mut frame = String::new();
+        push_plan_comment(&mut frame, &comment, current);
+        comment.body = Some(cut(&body, share.saturating_sub(frame.len())));
+    }
     let mut piece = String::new();
     push_plan_comment(&mut piece, &comment, current);
     piece
