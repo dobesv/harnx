@@ -535,9 +535,9 @@ Defaults (CLI overrides shown by `--help`; remaining limits are `config::Limits`
 - Fetch throttle 30 seconds, with a missing-ref retry; successful fetch prunes deleted refs
   and applies force updates to `refs/remotes/origin/*`. Branch inventory is limited to
   40 GitHub API pages of 100 heads. An incomplete inventory never replaces tracking refs.
-- 32 in-flight HTTP requests, 180-second request deadline, 128 KiB JSON request body,
-  64 KiB URL, 8 MiB JSON response/static asset cap, in both modes. A busy listener answers
-  `503 busy`, an over-long URL `413 resource_limit` and a request past the deadline
+- 32 in-flight HTTP requests, 180-second request deadline, 128 KiB JSON request body
+  (256 KiB for `/submissions`), 64 KiB URL, 8 MiB JSON response/static asset cap, in both modes.
+  A busy listener answers `503 busy`, an over-long URL `413 resource_limit` and a request past the deadline
   `504 request_timeout`. Text diff computation has a 100 ms budget.
 
 Any number of processes may share one cache root; per-repository `flock` locks coordinate

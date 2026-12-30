@@ -45,6 +45,7 @@ impl Drop for Replica {
 }
 #[derive(Clone)]
 pub struct Device {
+    pub user: u64,
     pub cookie: String,
     pub csrf: String,
 }
@@ -212,7 +213,8 @@ impl ReviewFixture {
             .iter()
             .find(|f| f["new_path"] == "a.txt")
             .unwrap_or(&comparison["files"][0]);
-        self.json(replica, Method::POST, &self.endpoint("/comments"), device.write(), Some(json!({"generation":comparison["review"]["review"]["generation"], "body":text, "locator":{"snapshot":comparison["snapshot"],"file":file}, "lines":null}))).await
+        let created = self.json(replica, Method::POST, &self.endpoint("/comments"), device.write(), Some(json!({"generation":comparison["review"]["review"]["generation"], "body":text, "locator":{"snapshot":comparison["snapshot"],"file":file}, "lines":null}))).await;
+        version_only(created)
     }
     pub async fn submit(
         &self,
@@ -231,6 +233,10 @@ impl ReviewFixture {
         .await
     }
 }
+/// The `ReviewVersion` of a response that says more than that.
+pub fn version_only(response: Value) -> Value {
+    json!({"revision": response["revision"], "review": response["review"]})
+}
 pub fn submit_body(version: &Value, selected: Value) -> Value {
     json!({"generation":version["review"]["generation"], "expected_revision":version["revision"], "selected":selected})
 }
@@ -242,7 +248,7 @@ pub fn selection(comments: &[Value]) -> Value {
             .collect(),
     )
 }
-async fn device(f: &AuthFixture, app: &Router, user: u64) -> Device {
+pub async fn device(f: &AuthFixture, app: &Router, user: u64) -> Device {
     let cookie = f.login(app, user).await;
     let response = call(
         app,
@@ -254,6 +260,7 @@ async fn device(f: &AuthFixture, app: &Router, user: u64) -> Device {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     Device {
+        user,
         cookie,
         csrf: body(response).await["csrf_token"].as_str().unwrap().into(),
     }

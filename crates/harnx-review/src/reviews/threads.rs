@@ -8,6 +8,7 @@ use super::{
     model::{
         AddReply, ReviewAuthor, ReviewComment, ReviewDoc, ReviewReply, ReviewVersion, SetCompleted,
     },
+    mutation::Written,
     random_id, validation, ReviewStore,
 };
 use crate::{
@@ -33,7 +34,7 @@ impl ReviewStore {
         id: &str,
         request: &AddReply,
         idempotency: Option<&Idempotency>,
-    ) -> Result<ReviewVersion> {
+    ) -> Result<Written> {
         let write = ReplyWrite {
             id,
             request,
@@ -55,7 +56,8 @@ impl ReviewStore {
             request,
             idempotency,
         };
-        self.reply_inner(target, actor, write, true).await
+        let written = self.reply_inner(target, actor, write, true).await?;
+        Ok(written.version)
     }
     async fn reply_inner(
         &self,
@@ -63,7 +65,7 @@ impl ReviewStore {
         actor: &ReviewAuthor,
         write: ReplyWrite<'_>,
         submitted_only: bool,
-    ) -> Result<ReviewVersion> {
+    ) -> Result<Written> {
         let ReplyWrite {
             id,
             request,
@@ -77,7 +79,7 @@ impl ReviewStore {
             created_at: Utc::now(),
             sent: None,
         };
-        self.mutate(target, &request.generation, |doc, _| {
+        let update = self.mutate_changed(target, &request.generation, |doc, _| {
             if let Some(idempotency) = idempotency {
                 // Before the version and submitted checks: the reply already committed, so a
                 // retry reports that success even after a refetch bumped the version or the
@@ -110,8 +112,14 @@ impl ReviewStore {
                 idempotency.record(doc, &reply.id);
             }
             Ok(true)
-        })
-        .await
+        });
+        let (version, changed) = update.await?;
+        let written = Written {
+            version,
+            id: Some(reply.id),
+            replayed: false,
+        };
+        Ok(written.or_replay(changed, idempotency))
     }
     pub async fn complete(
         &self,

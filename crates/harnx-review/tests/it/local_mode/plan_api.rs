@@ -659,7 +659,13 @@ async fn plan_comment_creates_replay_by_idempotency_key() {
         .send(Method::POST, &path, &keyed, request.clone())
         .await;
     assert_eq!(status, StatusCode::OK, "{replayed}");
-    assert_eq!(replayed, first);
+    assert_eq!(
+        (&first["replayed"], &replayed["replayed"]),
+        (&json!(false), &json!(true))
+    );
+    for field in ["revision", "review", "comment_id"] {
+        assert_eq!(replayed[field], first[field]);
+    }
     assert_eq!(comments(&first).len(), 1);
     let mut other_body = request;
     other_body["body"] = json!("Something else.");

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{ReviewRoute, ReviewState};
+use super::{ReviewRoute, ReviewState, SubmissionBody};
 use crate::{
     auth::{RepoAccess, VerifiedBrowser},
     error::{Error, Result},
@@ -11,6 +11,7 @@ use crate::{
         GitAnchor, PutViewed, SetCompleted, SubmitReview,
     },
     reviews::mutation::NewComment,
+    reviews::submission::SubmitCall,
 };
 use axum::{
     extract::State,
@@ -65,7 +66,9 @@ pub(super) async fn create(
         // A committed create needs no pinned file: answer before service.file(), so the retry
         // still succeeds when that fetch would fail. browser_gate above has already run.
         if idempotency.seen(&current.review)? {
-            return api.respond(current);
+            return idempotency
+                .replay(current)
+                .comment_response(api.public_base());
         }
     }
     let anchor = comment_anchor(&api, &request, grant.repo_access()).await?;
@@ -75,12 +78,11 @@ pub(super) async fn create(
         anchor,
         idempotency: idempotency.as_ref(),
     };
-    api.respond(
-        api.store
-            .create_comment(&route.target, &grant.actor, new)
-            .await?
-            .0,
-    )
+    let written = api
+        .store
+        .create_comment(&route.target, &grant.actor, new)
+        .await?;
+    written.comment_response(api.public_base())
 }
 /// Resolves the request's locator to a stored anchor with the quoted lines.
 async fn comment_anchor(
@@ -152,6 +154,26 @@ pub(super) async fn submit(
             .await?,
     )
 }
+pub(super) async fn submit_unsent(
+    State(api): State<ReviewState>,
+    route: ReviewRoute,
+    browser: VerifiedBrowser,
+    headers: HeaderMap,
+    SubmissionBody(request): SubmissionBody,
+) -> Result<Response> {
+    let key = idempotency::header(&headers)?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
+    let call = SubmitCall {
+        key,
+        request: &request,
+        plans: None,
+    };
+    let submitted = api
+        .store
+        .submit_unsent(&route.target, &grant.actor, call)
+        .await?;
+    submitted.response(api.public_base())
+}
 pub(super) async fn reply(
     State(api): State<ReviewState>,
     route: ReviewRoute,
@@ -166,17 +188,17 @@ pub(super) async fn reply(
     let idempotency = key
         .map(|key| Idempotency::reply(&actor, comment, key, &request.body))
         .transpose()?;
-    api.respond(
-        api.store
-            .reply(
-                &route.target,
-                &actor,
-                comment,
-                &request,
-                idempotency.as_ref(),
-            )
-            .await?,
-    )
+    let written = api
+        .store
+        .reply(
+            &route.target,
+            &actor,
+            comment,
+            &request,
+            idempotency.as_ref(),
+        )
+        .await?;
+    written.reply_response(api.public_base())
 }
 pub(super) async fn complete(
     State(api): State<ReviewState>,

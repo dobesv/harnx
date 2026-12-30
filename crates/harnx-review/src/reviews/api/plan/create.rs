@@ -71,8 +71,9 @@ pub(super) async fn create(
         // A committed create answers without re-reading the plan, so a retry succeeds even
         // after the item changed.
         if idempotency.seen(&current.review)? {
-            let id = idempotency.created(&current.review);
-            return api.respond_created(current, id);
+            return idempotency
+                .replay(current)
+                .comment_response(api.public_base());
         }
     }
     let new = NewComment {
@@ -81,8 +82,8 @@ pub(super) async fn create(
         anchor: comment_anchor(&api, &plan, &request).await?,
         idempotency: idempotency.as_ref(),
     };
-    let (committed, id) = api.store.create_comment(&target, actor, new).await?;
-    api.respond_created(committed, id)
+    let written = api.store.create_comment(&target, actor, new).await?;
+    written.comment_response(api.public_base())
 }
 
 /// The request's anchor, checked against the plan as stored now, with the anchored lines quoted.

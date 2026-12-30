@@ -51,7 +51,8 @@ impl Requests<'_> {
         let author = ReviewAuthor::from(&other_reviewer());
         let request = add_reply(version);
         let store = &self.fx.store;
-        store.reply(&plan(), &author, id, &request, None).await
+        let written = store.reply(&plan(), &author, id, &request, None).await?;
+        Ok(written.version)
     }
     async fn agent_reply(&self, id: &str, version: u64) -> Result<ReviewVersion> {
         let author = ReviewAuthor::Machine {

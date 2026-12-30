@@ -111,14 +111,6 @@ pub(crate) fn deleted_thread(comment: &ReviewComment) -> Option<DeletedThread> {
 
 /// Each reviewer's standing verdict, in user id order: the latest submission that approved or
 /// requested changes, otherwise the latest comment.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the submission endpoint, which comes later"
-    )
-)]
-// qual:test_helper — only tests call it so far; drop this with the attribute above.
 pub(crate) fn standing_verdicts(ledger: &ReviewLedger) -> Vec<&ReviewSubmission> {
     let mut standing: BTreeMap<u64, &ReviewSubmission> = BTreeMap::new();
     let by_reviewer = ledger

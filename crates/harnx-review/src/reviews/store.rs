@@ -20,6 +20,11 @@ use crate::{
 use chrono::Utc;
 use std::sync::{Arc, OnceLock};
 
+/// Submissions are never dropped from a ledger to make room, so this says what the reviewer can do.
+const LEDGER_REVIEW_FULL: Error = Error::limit(
+    "the review has reached its 512 KiB limit; nothing was saved, so shorten the text or delete comments and retry",
+);
+
 pub struct ReviewStore {
     pub(super) docs: ReviewBucket,
     pub(super) viewed: ReviewBucket,
@@ -269,6 +274,9 @@ impl ReviewStore {
                     return Ok((version, true));
                 }
                 Err(error) if error.code == "review_conflict" => (),
+                Err(error) if error.code == "resource_limit" && version.review.ledger.is_some() => {
+                    return Err(LEDGER_REVIEW_FULL);
+                }
                 Err(error) => return Err(error),
             }
         }

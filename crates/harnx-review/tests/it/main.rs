@@ -33,3 +33,4 @@ mod shared_cache_races;
 
 mod nats_auth;
 mod nats_reviews;
+mod submissions;

@@ -29,16 +29,43 @@ pub(crate) struct NewComment<'a> {
     pub idempotency: Option<&'a Idempotency>,
 }
 
+/// The review after a comment or reply was added to it, and which one that was.
+#[derive(Clone, Debug)]
+pub struct Written {
+    pub version: ReviewVersion,
+    /// `None` only for a replay of a write recorded before records kept the id.
+    pub id: Option<String>,
+    /// An earlier request with the same idempotency key had already added it.
+    pub replayed: bool,
+}
+impl Written {
+    /// `self`, unless the update changed nothing because it found the key of `idempotency`.
+    pub(super) fn or_replay(self, changed: bool, idempotency: Option<&Idempotency>) -> Self {
+        match idempotency {
+            Some(idempotency) if !changed => idempotency.replay(self.version),
+            _ => self,
+        }
+    }
+}
+impl Idempotency {
+    /// The answer to a request whose key `version` already holds.
+    pub(super) fn replay(&self, version: ReviewVersion) -> Written {
+        Written {
+            id: self.created(&version.review),
+            version,
+            replayed: true,
+        }
+    }
+}
+
 impl ReviewStore {
     /// Adds the comment, or finds the one an earlier call with the same idempotency key added.
-    /// Returns the review and the comment's id; the id is `None` only for a replay of a create
-    /// recorded before records kept it.
     pub(crate) async fn create_comment(
         &self,
         target: &ReviewTarget,
         actor: &BrowserActor,
         new: NewComment<'_>,
-    ) -> Result<(ReviewVersion, Option<String>)> {
+    ) -> Result<Written> {
         let NewComment {
             generation,
             body,
@@ -54,8 +81,8 @@ impl ReviewStore {
             _ => return Err(Error::invalid("anchor belongs to another review target")),
         }
         let comment = unsent_comment(actor, body, anchor)?;
-        let committed = self
-            .mutate(target, generation, |doc, _| {
+        let (version, changed) = self
+            .mutate_changed(target, generation, |doc, _| {
                 if let Some(idempotency) = idempotency {
                     if idempotency.seen(doc)? {
                         // Already created: answer with the current document, which holds it.
@@ -78,11 +105,12 @@ impl ReviewStore {
                 Ok(true)
             })
             .await?;
-        let id = match idempotency {
-            Some(idempotency) => idempotency.created(&committed.review),
-            None => Some(comment.id),
+        let written = Written {
+            version,
+            id: Some(comment.id),
+            replayed: false,
         };
-        Ok((committed, id))
+        Ok(written.or_replay(changed, idempotency))
     }
     pub async fn edit_comment(
         &self,

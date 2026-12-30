@@ -7,7 +7,7 @@
 //! requests against it. Agents get `agent_view::version_for_agents`, which stays put while a
 //! reviewer's change is unsent, so their next request isn't refused for something they can't see.
 
-use super::{last_sent, CompletedBy};
+use super::{last_sent, unsent::unsent_changes, CompletedBy, SentText};
 use crate::reviews::model::ReviewComment;
 use chrono::Utc;
 
@@ -86,12 +86,52 @@ fn reopen_thread(comment: &mut ReviewComment, by: &CompletedBy) -> bool {
             mark_unsent_change(comment);
         }
         _ => {
-            comment.completed = false;
-            comment.completed_by = None;
-            comment.reopened_by = None;
+            open_for_everyone(comment);
             mark_visible_change(comment);
         }
     }
+    true
+}
+
+/// Opens the thread for agents too, which leaves no reopening to submit.
+fn open_for_everyone(comment: &mut ReviewComment) {
+    comment.completed = false;
+    comment.completed_by = None;
+    comment.reopened_by = None;
+}
+
+/// Marks everything `user` hasn't sent in the thread as sent by submission `number`, and opens the
+/// thread if `UnsentChanges::will_reopen` says so. Returns whether there was anything to send.
+///
+/// What other reviewers haven't sent stays unsent, except that opening the thread also settles
+/// their pending reopening.
+pub(crate) fn send_changes(comment: &mut ReviewComment, user: u64, number: u64) -> bool {
+    let changes = unsent_changes(comment);
+    let Some(mine) = changes.iter().find(|change| change.author.owns(user)) else {
+        return false;
+    };
+    let (original, opens) = (mine.content_version.is_some(), mine.will_reopen);
+    let seen_before = last_sent(comment).is_some();
+    if original {
+        comment.sent = Some(SentText {
+            content_version: comment.content_version,
+            first: comment.sent.as_ref().map_or(number, |sent| sent.first),
+            last: number,
+            body: None,
+        });
+    }
+    let replies = comment.replies.iter_mut();
+    for reply in replies.filter(|reply| reply.sent.is_none() && reply.author.owns(user)) {
+        reply.sent = Some(number);
+    }
+    if opens {
+        open_for_everyone(comment);
+        // To agents that never saw the thread it's new, not reopened.
+        if seen_before {
+            comment.reopened_in = Some(number);
+        }
+    }
+    mark_visible_change(comment);
     true
 }
 

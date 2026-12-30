@@ -4,17 +4,24 @@ mod browser;
 pub mod plan;
 pub(crate) mod target;
 
-use super::{model::ReviewVersion, ReviewStore};
+use super::{
+    model::ReviewVersion,
+    mutation::Written,
+    public_view::PublicSubmission,
+    submission::{SubmissionRequest, SubmitOutcome, Submitted},
+    ReviewStore,
+};
 use crate::{
     access::AccessMode,
     auth::{BrowserGrant, VerifiedBrowser},
-    error::Result,
+    error::{Error, Result},
     model::{BranchContext, Snapshot},
     Service,
 };
 use axum::{
-    extract::{DefaultBodyLimit, State},
-    response::Response,
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
@@ -39,7 +46,11 @@ impl ReviewState {
     /// Browser review routes, mounted under the public base prefix.
     pub fn router(self) -> Router {
         let prefix = self.service.cache.config().prefix().to_owned();
-        mount(&prefix, browser_routes()).with_state(self)
+        let submissions = Router::new().route(
+            "/api/reviews/{repo_id}/{head}/submissions",
+            post(browser::submit_unsent),
+        );
+        mount(&prefix, browser_routes(), submissions).with_state(self)
     }
     pub(super) fn respond(&self, review: ReviewVersion) -> Result<Response> {
         crate::http::bounded_json(&self.present(review))
@@ -47,7 +58,10 @@ impl ReviewState {
     /// Stored review and anchor URLs carry the base of whichever instance wrote them: another
     /// local port that may have exited, or a hosted deployment. Responses use this one's base.
     pub(crate) fn present(&self, review: ReviewVersion) -> ReviewVersion {
-        review.rebased(&self.service.cache.config().public_base)
+        review.rebased(self.public_base())
+    }
+    fn public_base(&self) -> &url::Url {
+        &self.service.cache.config().public_base
     }
     pub(super) fn snapshot_url(&self, snapshot: &Snapshot) -> Result<String> {
         self.service.snapshot_url(
@@ -60,8 +74,93 @@ impl ReviewState {
         )
     }
 }
-fn mount<S: Clone + Send + Sync + 'static>(prefix: &str, routes: Router<S>) -> Router<S> {
-    let routes = routes.layer(DefaultBodyLimit::max(crate::policy::HTTP_BODY_BYTES));
+/// The body of a submit. It's the one route whose size limit a reviewer can meet by writing, so the
+/// refusal says what the limit is.
+struct SubmissionBody(SubmissionRequest);
+impl<S: Send + Sync> FromRequest<S> for SubmissionBody {
+    type Rejection = Response;
+    async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
+        match Json::from_request(request, state).await {
+            Ok(Json(body)) => Ok(Self(body)),
+            Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(BODY_TOO_LARGE.into_response())
+            }
+            Err(error) => Err(error.into_response()),
+        }
+    }
+}
+const BODY_TOO_LARGE: Error =
+    Error::limit("submit request exceeds 256 KiB; nothing was submitted, so shorten the message");
+
+/// A response that adds fields to the review.
+#[derive(serde::Serialize)]
+struct ReviewWith<T> {
+    #[serde(flatten)]
+    version: ReviewVersion,
+    #[serde(flatten)]
+    more: T,
+}
+#[derive(serde::Serialize)]
+struct CommentCreated {
+    comment_id: Option<String>,
+    replayed: bool,
+}
+#[derive(serde::Serialize)]
+struct ReplyCreated {
+    reply_id: Option<String>,
+    replayed: bool,
+}
+#[derive(serde::Serialize)]
+struct SubmissionMade {
+    outcome: SubmitOutcome,
+    replayed: bool,
+    submission: PublicSubmission,
+}
+
+impl Written {
+    fn comment_response(self, base: &url::Url) -> Result<Response> {
+        let more = CommentCreated {
+            comment_id: self.id,
+            replayed: self.replayed,
+        };
+        review_with(base, self.version, more)
+    }
+    fn reply_response(self, base: &url::Url) -> Result<Response> {
+        let more = ReplyCreated {
+            reply_id: self.id,
+            replayed: self.replayed,
+        };
+        review_with(base, self.version, more)
+    }
+}
+impl Submitted {
+    fn response(self, base: &url::Url) -> Result<Response> {
+        let more = SubmissionMade {
+            outcome: self.outcome,
+            replayed: self.replayed,
+            submission: self.submission,
+        };
+        review_with(base, self.version, more)
+    }
+}
+fn review_with(
+    base: &url::Url,
+    version: ReviewVersion,
+    more: impl serde::Serialize,
+) -> Result<Response> {
+    let version = version.rebased(base);
+    crate::http::bounded_json(&ReviewWith { version, more })
+}
+
+/// Mounts `routes` with the usual body limit, and `submissions` with its larger one.
+fn mount<S: Clone + Send + Sync + 'static>(
+    prefix: &str,
+    routes: Router<S>,
+    submissions: Router<S>,
+) -> Router<S> {
+    let routes = routes
+        .layer(DefaultBodyLimit::max(crate::policy::HTTP_BODY_BYTES))
+        .merge(submissions.layer(DefaultBodyLimit::max(crate::policy::SUBMISSION_BODY_BYTES)));
     if prefix.is_empty() {
         routes
     } else {

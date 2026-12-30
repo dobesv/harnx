@@ -60,7 +60,7 @@ impl Fixture {
             idempotency: None,
         };
         let created = self.store.create_comment(&plan(), &actor(), new).await?;
-        Ok(created.1)
+        Ok(created.id)
     }
 }
 
@@ -140,7 +140,7 @@ async fn switched_off_reviews_are_stored_exactly_as_before() {
         principal: "agent".into(),
     };
     let replied = fx.store.reply(&plan(), &machine, &id, &add, None).await;
-    let doc = replied.unwrap().review;
+    let doc = replied.unwrap().version.review;
     assert_eq!(submitted.review.submits, 1);
     let comment = &doc.comments[0];
     let times = [

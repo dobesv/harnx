@@ -58,9 +58,20 @@ impl ReviewAgent {
         access: AccessMode,
         policy: ReviewPolicy,
     ) -> anyhow::Result<Self> {
+        let js = async_nats::jetstream::new(async_nats::connect(nats_url).await?);
+        let store = ReviewStore::open(&js, 1, policy).await?;
+        Self::start_over(nats_url, service, access, store).await
+    }
+
+    /// [`Self::start`] with the reviews in `store`. Its session and registrations stay in NATS.
+    pub async fn start_over(
+        nats_url: &str,
+        service: Arc<Service>,
+        access: AccessMode,
+        store: Arc<ReviewStore>,
+    ) -> anyhow::Result<Self> {
         let client = async_nats::connect(nats_url).await?;
         let js = async_nats::jetstream::new(client.clone());
-        let store = ReviewStore::open(&js, 1, policy).await?;
         let tools = ReviewTools::open(ToolDeps {
             service,
             store: Arc::clone(&store),
