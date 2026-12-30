@@ -147,6 +147,11 @@ pub struct ReviewComment {
     /// from `version`. `None`: the same as `version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_version: Option<u64>,
+    /// Logins of the reviewers who still had unsent text here at the last submit in the
+    /// thread. Agents get this instead of who has some now: it changes only when they can see
+    /// another change too, so it can't tell them that someone is typing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsubmitted_by: Vec<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

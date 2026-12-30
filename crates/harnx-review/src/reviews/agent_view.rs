@@ -4,27 +4,38 @@
 //! all read it from here, never from the stored comments, which also hold unsubmitted text.
 
 use super::{
-    ledger::{last_sent, unsent::unsent_authors},
+    ledger::last_sent,
     model::{CommentAnchor, ReviewAuthor, ReviewComment, ReviewDoc, ReviewReply, ReviewerReady},
 };
 use crate::model::Repository;
 use chrono::{DateTime, Utc};
+use history::AgentHistory;
 use serde::{Deserialize, Serialize};
+
+pub(super) mod history;
 
 /// The submitted part of a review.
 #[derive(Clone, Debug)]
 pub struct AgentView {
-    /// In user id order. Empty for a review with a ledger, whose submissions aren't shown here
-    /// yet, so nobody in it can look like they approved.
+    /// In user id order. Empty for a review with a ledger, which has `history` instead.
     pub reviewers: Vec<ReviewerReady>,
     /// The threads `reviewers` selected, in the same order. With a ledger, every thread in which
     /// a reviewer submitted something, in the order of `ReviewDoc::comments`.
     pub threads: Vec<AgentThread>,
+    /// Who submitted what. `None` for a review without a ledger.
+    pub(super) history: Option<AgentHistory>,
 }
 
 impl AgentView {
-    /// Whether there is anything to read. With a ledger, `reviewers` alone can't tell.
+    /// Whether a reviewer submitted anything, which can be only a verdict or a message.
     pub(crate) fn has_feedback(&self) -> bool {
+        let history = self.history.as_ref();
+        self.has_prompt_feedback() || history.is_some_and(|history| !history.submissions.is_empty())
+    }
+
+    /// Whether the prompt text has something to say. It doesn't know submissions yet, and calls a
+    /// review without comments an approval, so it mustn't be sent for only a verdict or a message.
+    pub(crate) fn has_prompt_feedback(&self) -> bool {
         !self.threads.is_empty() || !self.reviewers.is_empty()
     }
 }
@@ -50,9 +61,28 @@ pub struct AgentThread {
     /// `None` for a review with a ledger: unsent changes set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-    /// Logins of the reviewers with changes here that they haven't submitted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// `None` for a review without a ledger.
+    #[serde(flatten)]
+    pub send_state: Option<AgentSendState>,
+}
+
+/// Which submissions sent a thread. All fields are always present, so that a missing one can't be
+/// taken for a review without a ledger.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentSendState {
+    /// `None` when `body` is.
+    pub body_sent: Option<SubmissionSpan>,
+    /// The submission that last reopened the thread.
+    pub reopened_in: Option<u64>,
+    /// See `ReviewComment::unsubmitted_by`.
     pub unsubmitted_by: Vec<String>,
+}
+
+/// The submissions that first sent a comment and that sent its latest wording.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SubmissionSpan {
+    pub first: u64,
+    pub last: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,6 +91,9 @@ pub struct AgentReply {
     pub author: ReviewAuthor,
     pub body: String,
     pub created_at: DateTime<Utc>,
+    /// The submission that sent it. `None` for agents' replies, and in reviews without a ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,9 +111,12 @@ pub struct SubmittedReview {
 /// Each reviewer whose whole ready selection resolves, with the threads it selects. For a review
 /// with a ledger, what was submitted in each thread.
 pub fn agent_view(doc: &ReviewDoc) -> AgentView {
+    let threads: Vec<_> = sent_comments(doc).map(sent_thread).collect();
+    let ledger = doc.ledger.as_ref();
     let mut view = AgentView {
         reviewers: Vec::new(),
-        threads: sent_comments(doc).map(sent_thread).collect(),
+        history: ledger.map(|ledger| AgentHistory::new(ledger, &threads)),
+        threads,
     };
     for (ready, selected) in ready_selections(doc) {
         view.threads.extend(selected.into_iter().map(ready_thread));
@@ -155,6 +191,7 @@ fn ready_thread(comment: &ReviewComment) -> AgentThread {
         reopened_in: _,
         completed_by: _,
         agent_version: _,
+        unsubmitted_by: _,
     } = comment.clone();
     AgentThread {
         id,
@@ -167,7 +204,7 @@ fn ready_thread(comment: &ReviewComment) -> AgentThread {
         completed,
         created_at,
         updated_at: Some(updated_at),
-        unsubmitted_by: Vec::new(),
+        send_state: None,
     }
 }
 
@@ -181,24 +218,20 @@ fn sent_thread(comment: &ReviewComment) -> AgentThread {
         // A pending reopening isn't sent, so this is what agents see even while there is one.
         completed,
         created_at,
+        sent,
+        reopened_in,
+        unsubmitted_by,
         // Read through the functions below, which know what was sent.
         version: _,
         agent_version: _,
         body: _,
-        sent: _,
+        // Say that something unsent changed.
         reopened_by: _,
-        // Say that something unsent changed, or who did what, which agents don't get yet.
         content_version: _,
         updated_at: _,
-        reopened_in: _,
         completed_by: _,
     } = comment.clone();
     let replies = replies.into_iter().filter(agents_see_reply);
-    let unsent = unsent_authors(comment).into_iter();
-    let logins = unsent.filter_map(|(_, author)| match author {
-        ReviewAuthor::Github { login, .. } => Some(login.clone()),
-        ReviewAuthor::Machine { .. } => None,
-    });
     AgentThread {
         id,
         author,
@@ -210,7 +243,14 @@ fn sent_thread(comment: &ReviewComment) -> AgentThread {
         completed,
         created_at,
         updated_at: None,
-        unsubmitted_by: logins.collect(),
+        send_state: Some(AgentSendState {
+            body_sent: sent.map(|sent| SubmissionSpan {
+                first: sent.first,
+                last: sent.last,
+            }),
+            reopened_in,
+            unsubmitted_by,
+        }),
     }
 }
 
@@ -244,13 +284,14 @@ fn agent_reply(reply: ReviewReply) -> AgentReply {
         author,
         body,
         created_at,
-        sent: _,
+        sent: submission,
     } = reply;
     AgentReply {
         id,
         author,
         body,
         created_at,
+        submission,
     }
 }
 

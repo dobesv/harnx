@@ -6,6 +6,7 @@
 mod agents;
 mod checks;
 pub(crate) mod desk;
+mod feedback;
 mod limits;
 mod loose_plan;
 mod responses;

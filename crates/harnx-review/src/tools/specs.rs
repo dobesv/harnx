@@ -181,7 +181,7 @@ pub(super) fn all() -> Vec<ToolSpec> {
             read_only_hint: true,
             ..spec(
                 "feedback",
-                "Read submitted feedback for a linked pushed-head or plan review. Small results contain comments and reviewers; large results contain bounded submitted_review_json text pages. Concatenate text and parse JSON after next_byte_offset is null. Continue with the same target, generation, revision, comment_id and returned next_byte_offset as byte_offset. On feedback_changed discard pages and restart without revision or byte_offset. Drafts stay private.",
+                "Read submitted feedback for a linked pushed-head or plan review. Small results contain comments and reviewers. With submissions, only a reviewer's approve verdict is an approval, and an empty comments list is not. Large results contain bounded submitted_review_json text pages. current_plan_version and approval_note say whether a plan approval is current; on pages they are beside text, not in it. Concatenate text and parse JSON after next_byte_offset is null. Continue with the same target, generation, revision, comment_id and returned next_byte_offset as byte_offset. On feedback_changed discard pages and restart without revision or byte_offset. Drafts stay private.",
                 feedback_schema(),
                 true,
             )

@@ -171,6 +171,8 @@ async fn nats_plan_source_reads_items_and_linked_attachments() {
     assert_eq!(content.attachments[0].mime_type, None);
     assert_eq!(content.attachments[0].size, None);
     assert!(content.attachments[0].unavailable);
+    let version = source.text_version(&plan).await.unwrap();
+    assert_eq!(version, content.version());
     let attachments = harnx_blob_store::create_or_open_attachments_bucket(&js, 1)
         .await
         .unwrap();
@@ -207,6 +209,9 @@ async fn nats_plan_source_reads_items_and_linked_attachments() {
     assert_eq!(after.items[1].revision, edited.revision);
     assert_ne!(after.items[1].revision, task_revision);
     assert!(after.items[1].content.contains("Updated mockup:"));
+    let edited_version = source.text_version(&plan).await.unwrap();
+    assert_eq!(edited_version, after.version());
+    assert_ne!(edited_version, version);
     assert_eq!(source.item(&task_url).await.unwrap(), after.items[1]);
 
     assert_attachment_reads(&source, &session, &media_url).await;

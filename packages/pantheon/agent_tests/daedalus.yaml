@@ -19,6 +19,8 @@ cases:
         - "`revision`"
         - "`byte_offset: 0`"
         - "`format: submitted_review_json`"
+        - "`submissions`"
+        - "`approve`"
         - "`next_byte_offset`"
         - "`feedback_changed`"
         - "`reviews_reply`"

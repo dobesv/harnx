@@ -23,6 +23,6 @@ impl ReviewTools {
             comment_id: args.comment_id,
             byte_offset: args.byte_offset,
         };
-        read_feedback(&target, &stored, &query)
+        read_feedback(self.plans.as_ref(), &target, &stored, &query).await
     }
 }

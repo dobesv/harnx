@@ -12,7 +12,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     },
 };
@@ -26,6 +26,7 @@ pub struct LoosePlan {
     unreadable: AtomicBool,
     text: Mutex<String>,
     during_load: Mutex<Option<DuringLoad>>,
+    loads: AtomicUsize,
 }
 
 impl LoosePlan {
@@ -35,6 +36,11 @@ impl LoosePlan {
 
     pub fn set_unreadable(&self, unreadable: bool) {
         self.unreadable.store(unreadable, Ordering::SeqCst);
+    }
+
+    /// How often the plan was loaded.
+    pub fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
     }
 
     /// Runs `future` while the next load is in progress.
@@ -59,6 +65,7 @@ impl LoosePlan {
 #[async_trait]
 impl PlanSource for LoosePlan {
     async fn load(&self, _: &PlanUrl) -> Result<PlanContent, PlanSourceError> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         let during = self.during_load.lock().unwrap().take();
         if let Some(during) = during {
             during.await;

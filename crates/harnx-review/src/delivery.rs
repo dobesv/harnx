@@ -14,6 +14,7 @@ use crate::{
     plan_source::PlanSource,
     reviews::{
         agent_view::{AgentThread, SubmittedReview},
+        feedback::feedback_revision,
         model::{AnchorLocation, ReviewAuthor, ReviewVersion},
         projection::{submitted_projection, MACHINE_BYTES},
         registrations::{Registration, Registrations, Route},
@@ -258,7 +259,10 @@ pub(crate) async fn feedback_text(
     url_base: &url::Url,
     plans: Option<&dyn PlanSource>,
 ) -> Option<String> {
-    let committed = committed.clone().rebased(url_base);
+    // Before the URLs change: the reader that checks this number has them as stored.
+    let revision = feedback_revision(committed).ok()?;
+    let mut committed = committed.clone().rebased(url_base);
+    committed.revision = revision;
     match &committed.review.target {
         ReviewTarget::Commit { repo_id, head_sha } => prompt(&committed, *repo_id, head_sha),
         ReviewTarget::Plan { plan_url } => {

@@ -193,6 +193,8 @@ fn sent_original(sent: Option<&SentText>, in_range: impl Fn(u64) -> bool) -> Opt
 #[cfg(test)]
 mod agent_text_tests;
 #[cfg(test)]
+mod feedback_tests;
+#[cfg(test)]
 mod store_tests;
 #[cfg(test)]
 mod tests;

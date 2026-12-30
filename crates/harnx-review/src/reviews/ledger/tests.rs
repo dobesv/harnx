@@ -94,7 +94,7 @@ fn ledger_records_keep_their_stored_form() {
             json!({
                 "sent": {"content_version": 1, "first": 1, "last": 2, "body": "sent text"},
                 "reopened_by": reviewer(5), "reopened_in": 3, "completed_by": completed_by,
-                "agent_version": 4, "completed": true,
+                "agent_version": 4, "completed": true, "unsubmitted_by": ["user6"],
                 "replies": [reply("r1", reviewer(6), Some(2)), reply("r2", agent(), None)],
             }),
         );

@@ -143,7 +143,7 @@ globs = ["docs/deployment/review.md"]
 test = ["harnx-review"]
 
 # harnx-review's CLI test starts from the arguments in the plugin's MCP server
-# entries and checks which entry the Codex manifest names.
+# entries, checks which entry the Codex manifest names, and reads the review skill.
 [[test-path]]
 globs = ["plugins/harnx-review/**"]
 test = ["harnx-review"]

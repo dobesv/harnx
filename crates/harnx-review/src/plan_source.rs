@@ -214,6 +214,11 @@ impl From<PlanSourceError> for Error {
 pub trait PlanSource: Send + Sync {
     /// The plan's items and linked attachments.
     async fn load(&self, plan: &PlanUrl) -> Result<PlanContent, PlanSourceError>;
+    /// [`PlanContent::version`] of the plan as it is now. A source whose attachments take time to
+    /// look up should leave them out here: the version doesn't depend on them.
+    async fn text_version(&self, plan: &PlanUrl) -> Result<String, PlanSourceError> {
+        Ok(self.load(plan).await?.version())
+    }
     /// Metadata for `url` when the plan's items link it, `None` when they don't. Cheaper than
     /// [`PlanSource::load`]: no other attachment is looked up.
     async fn linked_attachment(

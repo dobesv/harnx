@@ -246,6 +246,34 @@ mod tests {
     }
 
     #[test]
+    fn the_plugin_review_skill_says_how_to_read_verdicts() {
+        let skill = include_str!("../../../../plugins/harnx-review/skills/review/SKILL.md")
+            .replace("\r\n", "\n");
+        let (front, body) = skill
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .expect("front matter");
+        for field in ["name: review", "description: "] {
+            assert!(front.lines().any(|line| line.starts_with(field)), "{field}");
+        }
+        let section = body.split("\n## ").find(|part| part.starts_with("5. "));
+        let section = section.expect("the step about answering feedback");
+        for token in [
+            "submissions",
+            "reviewers",
+            "verdict",
+            "approve",
+            "request_changes",
+            "comment",
+            "approval_note",
+            "current_plan_version",
+            "selected: []",
+        ] {
+            assert!(section.contains(&format!("`{token}`")), "{token}");
+        }
+    }
+
+    #[test]
     fn plan_dir_needs_the_file_store() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().to_str().unwrap();

@@ -200,7 +200,7 @@ fn check_submitted(doc: &ReviewDoc, id: &str, required: bool) -> Result<()> {
 }
 
 /// The error for an agent that names a thread it could see until a reviewer deleted it.
-fn deleted_by_reviewer(doc: &ReviewDoc, id: &str) -> Option<Error> {
+pub(super) fn deleted_by_reviewer(doc: &ReviewDoc, id: &str) -> Option<Error> {
     let mut deleted = doc.ledger.iter().flat_map(|ledger| &ledger.deleted);
     deleted.any(|thread| thread.id == id).then_some(Error::new(
         StatusCode::NOT_FOUND,

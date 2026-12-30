@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The switch decides only what new reviews are. Stored ones keep their format.
+//! With the switch off, new reviews have no ledger and a review that has one keeps it. With it on,
+//! stored reviews without one are upgraded when they're read.
 
 use super::desk::{on_both_shelves, outcome};
 use axum::http::Method;
