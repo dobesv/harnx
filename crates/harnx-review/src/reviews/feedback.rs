@@ -82,7 +82,7 @@ fn submitted_value(target: &ReviewTarget, version: &ReviewVersion) -> Result<Val
     let view = agent_view(&version.review);
     let mut value = json!({
         "review_exists": true,
-        "ready": !view.reviewers.is_empty(),
+        "ready": view.has_feedback(),
         "generation": version.review.generation,
         "reviewers": view.reviewers,
         "comments": view.threads,

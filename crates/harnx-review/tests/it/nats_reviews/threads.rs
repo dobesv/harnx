@@ -4,6 +4,20 @@ use super::fixture::{selection, ReviewFixture};
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 
+async fn submitted_thread() -> (ReviewFixture, String, String, serde_json::Value) {
+    let f = ReviewFixture::new().await;
+    let (saved, id, generation) = f.saved_thread("reply cap").await;
+    let ready = f
+        .submit(
+            &f.a,
+            &f.alice,
+            &saved,
+            selection(saved["review"]["comments"].as_array().unwrap()),
+        )
+        .await;
+    (f, id, generation, ready)
+}
+
 #[tokio::test]
 async fn stale_thread_versions_conflict_for_browser_and_agent_without_changing_readiness() {
     let f = ReviewFixture::new().await;
@@ -66,16 +80,7 @@ async fn stale_thread_versions_conflict_for_browser_and_agent_without_changing_r
 
 #[tokio::test]
 async fn reply_count_limit_is_atomic_does_not_drop_ready_state_or_silently_truncate_discussion() {
-    let f = ReviewFixture::new().await;
-    let (saved, id, generation) = f.saved_thread("reply cap").await;
-    let ready = f
-        .submit(
-            &f.a,
-            &f.alice,
-            &saved,
-            selection(saved["review"]["comments"].as_array().unwrap()),
-        )
-        .await;
+    let (f, id, generation, ready) = submitted_thread().await;
     for version in 1..=100 {
         let result = f
             .agent_call(
@@ -104,6 +109,44 @@ async fn reply_count_limit_is_atomic_does_not_drop_ready_state_or_silently_trunc
     );
     assert_eq!(machine["comments"][0]["content_version"], 1);
     assert_eq!(machine["comments"][0]["version"], 101);
+}
+
+#[tokio::test]
+async fn old_format_agent_reply_limit_counts_human_replies() {
+    let (f, id, generation, submitted) = submitted_thread().await;
+
+    let (kv, key) = f.review_document().await;
+    let stored: serde_json::Value =
+        serde_json::from_slice(&kv.get(&key).await.unwrap().unwrap()).unwrap();
+    assert!(
+        stored.get("ledger").is_none(),
+        "review must stay old-format"
+    );
+
+    let mut version = submitted["review"]["comments"][0]["version"]
+        .as_u64()
+        .unwrap();
+    for number in 1..=100 {
+        let result = f
+            .json(
+                &f.a,
+                Method::POST,
+                &f.reply_path(&id),
+                f.alice.write(),
+                Some(json!({"generation":generation,"version":version,"body":format!("human reply {number}")})),
+            )
+            .await;
+        version = result["review"]["comments"][0]["version"].as_u64().unwrap();
+    }
+
+    let error = f
+        .agent_call(
+            "reply",
+            json!({"generation":generation,"comment_id":id,"version":version,"body":"too many"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("resource_limit"), "{error}");
 }
 
 #[tokio::test]

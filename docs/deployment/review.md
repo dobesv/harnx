@@ -1013,7 +1013,7 @@ only affects entries created after it is set.
 | --- | --- | --- |
 | `harnx_review_oauth_flows` | 10 m TTL, 32 KiB/record, 64 MiB bucket | History 1, limit markers; absolute expiry enforced on read. |
 | `harnx_review_browser_sessions` | 7 d TTL, 32 KiB/record, 64 MiB bucket | Absolute lifetime (not extended by refresh); 60 s refresh lease, 15 s OAuth timeout. |
-| `harnx_review_documents` | 30 d default TTL (`--review-retention-seconds`), 512 KiB/record, 128 MiB bucket | History 1, limit markers; 300 comments, 100 replies/comment, 300 ready reviewers, 16 KiB body/quote. |
+| `harnx_review_documents` | 30 d default TTL (`--review-retention-seconds`), 512 KiB/record, 128 MiB bucket | History 1, limit markers; 300 comments, 100 replies/comment (an agent's reply counts only the replies agents can see, so a comment can hold up to 200), 300 ready reviewers, 16 KiB body/quote. |
 | `harnx_review_viewed` | Matches `--review-retention-seconds`, 128 KiB/record, 128 MiB bucket | History 1, limit markers; 2,000 file entries per user per generation. |
 | Submitted feedback | 32 KiB serialized pages | `reviews_feedback` returns feedback inline up to 32 KiB and pages anything larger. Complete feedback uses generation/revision pins; stale reads return `feedback_changed`. |
 | Per-replica Git cache | 128 repos, 2 GiB/repo, 10 GiB total, 14 d idle TTL | 200 ms disk monitor (short transient overshoot possible; use filesystem/container disk quotas for hard caps); hourly sweep. |

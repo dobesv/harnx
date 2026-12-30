@@ -13,8 +13,8 @@ use crate::{
     model::ReviewTarget,
     plan_source::PlanSource,
     reviews::{
-        agent_view::AgentThread,
-        model::{AnchorLocation, ReviewAuthor, ReviewVersion, SubmittedReview},
+        agent_view::{AgentThread, SubmittedReview},
+        model::{AnchorLocation, ReviewAuthor, ReviewVersion},
         projection::{submitted_projection, MACHINE_BYTES},
         registrations::{Registration, Registrations, Route},
     },
@@ -426,7 +426,15 @@ fn push_comment(text: &mut String, comment: &AgentThread) {
             let _ = writeln!(text, "> {line}");
         }
     }
-    let _ = writeln!(text, "body:\n{}", comment.body);
+    let _ = writeln!(text, "body:\n{}", body_text(comment));
+}
+
+/// Stands in for a comment that's still a draft in a thread where someone submitted a reply.
+pub(crate) const DRAFT_BODY: &str =
+    "(not submitted yet by its author; reviews_feedback returns the submitted replies)";
+
+fn body_text(comment: &AgentThread) -> &str {
+    comment.body.as_deref().unwrap_or(DRAFT_BODY)
 }
 
 fn author(author: &ReviewAuthor) -> String {

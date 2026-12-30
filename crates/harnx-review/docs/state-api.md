@@ -268,6 +268,12 @@ necessarily browser save order. Reply/resolve require a currently submitted comm
 check that predicate in the same CAS. Draft ids return `comment_not_submitted`.
 Success never returns a shared document containing other reviewers' unsubmitted text.
 
+On ledger reviews, agent tools and prompts never contain unsubmitted text. In old-format reviews,
+human replies are visible to agents as soon as they're saved. Browser review routes can return
+unsubmitted text to anyone they admit, but the plan feedback route returns only submitted content.
+Stored documents hold drafts too, so an agent that can read the local store files or use the local
+browser session can still read drafts.
+
 ### Standalone sessions
 
 With `--mcp-stdio --store files` the same tools serve one MCP client over stdio, on the file store
@@ -546,11 +552,13 @@ bytes themselves can't be read.
 ## Limits and retention
 
 Defaults: 512 KiB serialized review, 300 comments, 100 replies per comment, 300 ready
-reviewers, 16 KiB comment/reply text and 16 KiB derived quote. Viewed records are capped
-at 128 KiB/2,000 file entries. Each history-one bucket has a 128 MiB capacity. Record/count
-limits return 413 without partially applying the mutation; remove/shorten old feedback or
-clear viewed entries before retrying. Shared NATS failures return 503 `review_unavailable`;
-write outcome may be unknown, so refetch before retrying.
+reviewers, 16 KiB comment/reply text and 16 KiB derived quote. On ledger reviews, an agent's
+reply counts only replies agents can see, while a person's counts all replies, so a thread can
+hold at most 200. Reaching the reply limit returns 413 `resource_limit` (`comment already has 100
+or more replies`). Viewed records are capped at 128 KiB/2,000 file entries. Each history-one
+bucket has a 128 MiB capacity. Record/count limits reject the mutation without applying it; remove
+feedback or clear viewed entries before retrying. Shared NATS failures return 503
+`review_unavailable`; write outcome may be unknown, so refetch before retrying.
 
 ### Preparing
 

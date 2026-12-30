@@ -7,7 +7,10 @@ use crate::{
     error::{Error, Result},
     model::ReviewTarget,
     plan_source::PlanUrl,
-    reviews::model::{AddReply, ReviewAuthor, ReviewVersion, SetCompleted},
+    reviews::{
+        agent_view::version_for_agents,
+        model::{AddReply, ReviewAuthor, ReviewVersion, SetCompleted},
+    },
 };
 use futures_util::future::OptionFuture;
 use serde_json::{json, Value};
@@ -82,13 +85,7 @@ impl ReviewTools {
             .store
             .reply_submitted(&target, &author, &args.thread.comment_id, &request, None)
             .await?;
-        let version = review
-            .review
-            .comments
-            .iter()
-            .find(|comment| comment.id == args.thread.comment_id)
-            .map(|comment| comment.version);
-        Ok(json!({"ok": true, "version": version}))
+        Ok(answered(&review, &args.thread.comment_id))
     }
 
     pub(super) async fn resolve(&self, caller: &Caller, args: specs::ResolveArgs) -> Result<Value> {
@@ -102,14 +99,17 @@ impl ReviewTools {
             .store
             .complete_submitted(&target, &args.thread.comment_id, &request)
             .await?;
-        let version = review
-            .review
-            .comments
-            .iter()
-            .find(|comment| comment.id == args.thread.comment_id)
-            .map(|comment| comment.version);
-        Ok(json!({"ok": true, "version": version}))
+        Ok(answered(&review, &args.thread.comment_id))
     }
+}
+
+/// The result of a write: the thread's version to send with the next one.
+fn answered(review: &ReviewVersion, id: &str) -> Value {
+    let mut threads = review.review.comments.iter();
+    let version = threads
+        .find(|thread| thread.id == id)
+        .map(version_for_agents);
+    json!({"ok": true, "version": version})
 }
 
 /// The review a thread names, and for a pushed head the repository and commit to authorize.

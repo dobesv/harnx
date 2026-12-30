@@ -49,6 +49,8 @@ fn each_reviewer_has_one_entry_with_their_own_unsent_replies() {
         reply("r3", reviewer(5), None),
         reply("r4", reviewer(6), None),
         reply("r5", reviewer(7), Some(1)),
+        // Sent, so it's neither counted nor the last one.
+        reply("r6", reviewer(6), Some(1)),
     ]);
     assert_eq!(
         unsent(json!({"replies": replies})),
@@ -95,4 +97,13 @@ fn sending_a_reply_reopens_what_an_agent_or_someone_unknown_completed() {
             json!([[6, null, false, [1, "r1"], false, true]])
         );
     }
+}
+
+/// Before the ledger, a draft could be completed without a record of who did it.
+#[test]
+fn a_draft_completed_before_the_upgrade_opens_when_it_is_sent() {
+    assert_eq!(
+        unsent(json!({"completed": true})),
+        json!([[5, 2, false, null, false, true]])
+    );
 }

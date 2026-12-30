@@ -3,6 +3,7 @@
 use super::{
     conflict,
     idempotency::Idempotency,
+    ledger::{changes, deleted_thread},
     model::{
         AnchorLocation, CommentAnchor, DeleteComment, EditComment, ReviewComment, ReviewDoc,
         ReviewVersion, ReviewerReady, SubmitReview,
@@ -92,16 +93,19 @@ impl ReviewStore {
     ) -> Result<ReviewVersion> {
         validation::body_text(&request.body)?;
         self.mutate(target, &request.generation, |doc, _| {
-            require_reviewers(doc)?;
+            let has_ledger = doc.ledger.is_some();
             let comment = own_comment(doc, id, actor.github_user_id, request.content_version)?;
             if comment.body == request.body {
                 return Ok(false);
             }
-            comment.body.clone_from(&request.body);
-            comment.content_version += 1;
-            comment.version += 1;
-            comment.updated_at = Utc::now();
-            clear_selected(require_reviewers(doc)?, actor.github_user_id, id);
+            if has_ledger {
+                changes::edit_text(comment, &request.body);
+            } else {
+                comment.body.clone_from(&request.body);
+                comment.content_version += 1;
+                changes::mark_visible_change(comment);
+            }
+            withdraw_selection(doc, actor.github_user_id, id);
             Ok(true)
         })
         .await
@@ -114,10 +118,13 @@ impl ReviewStore {
         request: &DeleteComment,
     ) -> Result<ReviewVersion> {
         self.mutate(target, &request.generation, |doc, _| {
-            require_reviewers(doc)?;
-            own_comment(doc, id, actor.github_user_id, request.content_version)?;
+            let comment = own_comment(doc, id, actor.github_user_id, request.content_version)?;
+            let deleted = deleted_thread(comment);
+            if let Some(ledger) = &mut doc.ledger {
+                ledger.deleted.extend(deleted);
+            }
             doc.comments.retain(|comment| comment.id != id);
-            clear_selected(require_reviewers(doc)?, actor.github_user_id, id);
+            withdraw_selection(doc, actor.github_user_id, id);
             Ok(true)
         })
         .await
@@ -231,9 +238,9 @@ fn own_comment<'a>(
     Ok(comment)
 }
 
-/// The ready selections, for writes that only know the rules of reviews without a ledger. On a
-/// review with one they would lose what was last sent, so they're refused.
-pub(super) fn require_reviewers(doc: &mut ReviewDoc) -> Result<&mut ReadySelections> {
+/// The ready selections, for the submit that chooses them. A review with a ledger has none and is
+/// submitted another way, so that submit is refused.
+fn require_reviewers(doc: &mut ReviewDoc) -> Result<&mut ReadySelections> {
     doc.reviewers.as_mut().ok_or(Error::new(
         axum::http::StatusCode::BAD_REQUEST,
         "page_outdated",
@@ -241,7 +248,11 @@ pub(super) fn require_reviewers(doc: &mut ReviewDoc) -> Result<&mut ReadySelecti
     ))
 }
 
-fn clear_selected(reviewers: &mut ReadySelections, user: u64, id: &str) {
+/// Only for reviews without a ledger; in others, what was submitted stays submitted.
+fn withdraw_selection(doc: &mut ReviewDoc, user: u64, id: &str) {
+    let Some(reviewers) = &mut doc.reviewers else {
+        return;
+    };
     if reviewers.get(&user).is_some_and(|ready| {
         ready.selected.is_empty() || ready.selected.iter().any(|item| item.id == id)
     }) {

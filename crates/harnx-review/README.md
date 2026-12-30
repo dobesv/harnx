@@ -212,6 +212,10 @@ harnx-review --store files
   [Plans in local files](#plans-in-local-files).
 - Let the agent read the store directory (`wait` needs that) but not write it. An agent that can
   write the store can change what reviews and links say.
+- On ledger reviews, the review tools and `wait` never return text that a reviewer hasn't submitted.
+  Old-format reviews show human replies as soon as they're saved. That doesn't cover an agent that
+  goes around the tools: the store files hold drafts too, and so do the review page and its API,
+  which an agent running as you can open.
 - The store holds plan review links and their access tokens. Anything that can read it can open
   those reviews through a running server.
 

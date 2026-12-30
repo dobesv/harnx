@@ -19,7 +19,8 @@ pub(crate) struct UnsentChanges<'a> {
     pub edited: bool,
     pub replies: Option<UnsentReplies<'a>>,
     pub reopened: bool,
-    /// Sending these changes opens the thread, which agents see as completed.
+    /// Sending these changes opens the thread, which is stored as completed. Agents see it
+    /// completed too, unless nothing in it was ever sent.
     pub will_reopen: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,8 +30,7 @@ pub(crate) struct UnsentReplies<'a> {
     pub last: &'a str,
 }
 
-/// One entry per reviewer with unsent changes: the comment's author first, then others in the
-/// order they replied, then whoever reopened the thread.
+/// One entry per reviewer in [`unsent_authors`].
 #[cfg_attr(
     not(test),
     expect(
@@ -40,6 +40,15 @@ pub(crate) struct UnsentReplies<'a> {
 )]
 // qual:test_helper — only tests call it so far; drop this with the attribute above.
 pub(crate) fn unsent_changes(comment: &ReviewComment) -> Vec<UnsentChanges<'_>> {
+    unsent_authors(comment)
+        .into_iter()
+        .map(|(id, author)| changes_by(comment, id, author))
+        .collect()
+}
+
+/// Each reviewer with unsent changes and their user id: the comment's author first if its text
+/// is unsent, then others in the order of their unsent replies, then whoever reopened the thread.
+pub(crate) fn unsent_authors(comment: &ReviewComment) -> Vec<(u64, &ReviewAuthor)> {
     let original = original_unsent(comment).then_some(&comment.author);
     let repliers = comment
         .replies
@@ -59,9 +68,6 @@ pub(crate) fn unsent_changes(comment: &ReviewComment) -> Vec<UnsentChanges<'_>> 
         }
     }
     authors
-        .into_iter()
-        .map(|(id, author)| changes_by(comment, id, author))
-        .collect()
 }
 
 /// Whether the original comment's current text was never sent.

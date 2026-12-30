@@ -4,7 +4,7 @@
 //! item and whether that item changed since the comment was made.
 
 use super::{
-    author, digest_id,
+    author, body_text, digest_id,
     plan_quote::{has_quote, quote_block, QUOTE_NOTICE},
     push_comment,
 };
@@ -217,7 +217,7 @@ fn push_plan_comment(
     if let Some(quote) = &plan.quote {
         let _ = writeln!(text, "quote:\n{}", quote_block(&quote.text));
     }
-    let _ = writeln!(text, "body:\n{}", comment.body);
+    let _ = writeln!(text, "body:\n{}", body_text(comment));
 }
 
 #[cfg(test)]

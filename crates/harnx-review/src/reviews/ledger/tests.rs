@@ -46,15 +46,15 @@ fn sent_in(first: u64, last: u64) -> Value {
     json!({"content_version": 2, "first": first, "last": last})
 }
 
-fn submission(number: u64, user: u64, verdict: &str) -> Value {
+pub(super) fn submission(number: u64, user: u64, verdict: &str) -> Value {
     json!({"number": number, "author": reviewer(user), "verdict": verdict, "threads": 1})
 }
 
-fn ledger(submissions: Value, deleted: Value) -> ReviewLedger {
+pub(super) fn ledger(submissions: Value, deleted: Value) -> ReviewLedger {
     serde_json::from_value(json!({"submissions": submissions, "deleted": deleted})).unwrap()
 }
 
-fn review(threads: Vec<Value>, ledger: ReviewLedger) -> ReviewDoc {
+pub(super) fn review(threads: Vec<Value>, ledger: ReviewLedger) -> ReviewDoc {
     let mut doc = test_support::doc();
     doc.comments = threads.into_iter().map(parsed).collect();
     doc.reviewers = None;
@@ -128,6 +128,23 @@ fn a_comment_after_an_approval_leaves_the_approval_standing() {
             (6, ReviewVerdict::RequestChanges, 6),
             (7, ReviewVerdict::Comment, 7),
         ]
+    );
+}
+
+/// Otherwise a question asked after requesting changes would withdraw the request.
+#[test]
+fn a_comment_after_requested_changes_leaves_them_standing() {
+    let submissions = json!([
+        submission(1, 5, "request_changes"),
+        submission(2, 5, "comment")
+    ]);
+    let ledger = ledger(submissions, json!([]));
+    let standing = standing_verdicts(&ledger);
+    assert_eq!(standing.len(), 1);
+    let kept = standing[0];
+    assert_eq!(
+        (kept.verdict, kept.number),
+        (ReviewVerdict::RequestChanges, 1)
     );
 }
 

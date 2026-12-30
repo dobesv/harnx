@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::agent_view::AgentThread;
 use super::ledger::{CompletedBy, ReviewLedger, SentText};
 use super::public_view::public_review;
 use crate::model::{FileEntry, FileRequest, Quote, Repository, ReviewTarget, Side, Snapshot};
@@ -188,7 +187,8 @@ pub struct ReviewDoc {
     pub access_token: Option<PlanToken>,
     /// What was submitted, in reviews that use the submission rules. Versions that don't know
     /// this field miss the required `reviewers` and refuse the record, instead of dropping the
-    /// send history on their next write or showing unsent text to agents.
+    /// send history on their next write or showing unsent text to agents. Stored only: API
+    /// responses omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<ReviewLedger>,
 }
@@ -456,17 +456,6 @@ mod tests {
         .unwrap();
         assert_eq!(version["review"], public);
     }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SubmittedReview {
-    pub repo: Repository,
-    pub head_sha: String,
-    pub review_exists: bool,
-    pub ready: bool,
-    pub reviewers: Vec<ReviewerReady>,
-    pub comments: Vec<AgentThread>,
-    pub url: String,
-    pub generation: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
