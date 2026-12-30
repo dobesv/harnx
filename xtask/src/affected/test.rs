@@ -81,7 +81,7 @@ pub fn run(args: TestArgs) -> Result<()> {
         command
             .current_dir(&root)
             .args(["nextest", "run"])
-            .args(selection.cargo_args());
+            .args(selection.nextest_args());
         run_command(&mut command, "cargo nextest run")
     })
 }

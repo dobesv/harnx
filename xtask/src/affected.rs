@@ -85,6 +85,26 @@ impl Selection {
                 .collect(),
         }
     }
+
+    /// Arguments that make nextest run these packages' tests from a build of
+    /// the whole workspace. Cargo resolves features for the packages named on
+    /// its command line, so `-p` compiles another copy of most dependencies
+    /// and workspace crates for each different selection. Naming the
+    /// workspace and filtering the tests shares one copy between all of them.
+    pub fn nextest_args(&self) -> Vec<String> {
+        let mut args = vec!["--workspace".to_owned()];
+        if let Selection::Packages(packages) = self {
+            let filter = packages
+                .iter()
+                .map(|name| format!("package(={name})"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            // No package gives an empty filter, which nextest rejects rather
+            // than running everything.
+            args.extend(["-E".to_owned(), filter]);
+        }
+        args
+    }
 }
 
 pub fn select(
@@ -542,5 +562,22 @@ mod tests {
         assert_eq!(selection.cargo_args(), ["-p", "harnx", "-p", "harnx-core"]);
         assert_eq!(Selection::Workspace.cargo_args(), ["--workspace"]);
         assert!(Selection::Packages(BTreeSet::new()).cargo_args().is_empty());
+    }
+
+    #[test]
+    fn nextest_args_filter_a_whole_workspace_build() {
+        let selection = Selection::Packages(BTreeSet::from([
+            "harnx".to_owned(),
+            "harnx-core".to_owned(),
+        ]));
+        assert_eq!(
+            selection.nextest_args(),
+            [
+                "--workspace",
+                "-E",
+                "package(=harnx) | package(=harnx-core)"
+            ]
+        );
+        assert_eq!(Selection::Workspace.nextest_args(), ["--workspace"]);
     }
 }

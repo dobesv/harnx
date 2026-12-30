@@ -215,13 +215,14 @@ jobs:
     # Tests spawn sibling bins by path (the worker, tool servers,
     # harnx-mcp-repro249, ...) from crates they don't depend on, so every run
     # builds every bin; with no tests to run, that still checks that every
-    # crate compiles without warnings on this OS. Building the tests then
-    # rebuilds the crates whose features the dev-dependencies change. The
-    # archive is always the whole workspace, since compiling only the selected
-    # packages' tests resolves features differently again and rebuilt about
-    # 140 dependencies.
+    # crate compiles without warnings on this OS. `--examples` adds only a few
+    # small targets, but makes Cargo enable the features dev-dependencies ask
+    # for, as building the tests does; without it the next step recompiles
+    # about 40 workspace crates and 100 dependencies. The archive is always the
+    # whole workspace, since compiling only the selected packages' tests
+    # resolves features differently again and rebuilt about 140 dependencies.
     - name: Build workspace binaries
-      run: cargo build --workspace --bins
+      run: cargo build --workspace --bins --examples
 
     - name: Build and archive the tests
       if: steps.affected.outputs.filter != ''
