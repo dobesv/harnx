@@ -22,6 +22,28 @@ and SOLID problems.
   explains a constraint or workaround. Changelogs, ADRs and migration notes are exempt.
   Non-blocking.
 
+## Implicit State Machines
+Look for one feature's lifecycle tracked in separate pieces that the diff adds or extends:
+boolean flags (`isLoading`, `isSubmitting`, `hasError`), a status string beside them, nullable
+fields whose presence marks a phase (`error`, `data`, `submittedAt`), or a timer or pending
+request handle. Together they form a state machine nobody wrote down, and nothing stops them
+from holding a combination that makes no sense.
+
+- Write out the states and transitions the code implies, then look for a combination the
+  representation allows but the feature doesn't, such as loading with an error set or success
+  with no data. Check whether a changed path reaches it: a branch that sets one field and not
+  its partners, an early return or error path that skips a reset, or a timer or response that
+  arrives after the state has moved on.
+- Report the fields involved, the states you inferred and the invalid combination. A reachable
+  one is a defect: cite the path that reaches it. One that only scattered discipline prevents
+  is Non-blocking.
+- Suggest one value that holds the state, in a form the codebase already uses: an enum, a
+  tagged union whose variants carry their own data, or one status field with its transitions
+  in one place. Don't propose a state machine library the project doesn't use.
+- Don't flag a lone boolean, independent flags whose every combination is valid, or values
+  derived from one source of truth. Flags that predate the diff are context; adding another
+  to the set is a change this diff makes.
+
 ## Never-Blocker Rules
 - **File length / one-function-per-file**: Suggestion at most; the project permits trivially co-located helpers.
 - **Naming style**: Non-blocking issue at most; naming is a convention concern, not a defect.
