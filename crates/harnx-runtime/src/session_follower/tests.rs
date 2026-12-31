@@ -326,6 +326,24 @@ async fn a_position_from_a_deleted_incarnation_is_refused() {
     assert_eq!(ended_by(open(&log, saved).await), LogEnded::CreatedAgain);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_entry_tells_whether_a_position_is_behind() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let (log, metadata, saved) = followed_to_the_end(&js).await;
+    let followed = saved.log.unwrap();
+    let last = async || last_entry(&js, log.storage_key(), &followed).await;
+    assert_eq!(last().await.unwrap(), saved.entry);
+    append(&log, 3).await;
+    assert_eq!(last().await.unwrap(), 3);
+
+    let new = another_incarnation(&location_in(&metadata));
+    re_create_at(&js, &metadata, &new).await;
+    let error = last().await.unwrap_err();
+    assert!(error.is::<LogEndedError>(), "{error:#}");
+}
+
 /// Delete the session as the deletion cascade does: close its location, then
 /// purge the entries and the record.
 async fn delete(js: &jetstream::Context, metadata: &SessionMetadata) {

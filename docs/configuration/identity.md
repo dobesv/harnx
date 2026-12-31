@@ -50,6 +50,7 @@ When a session is created, Harnx snapshots the creator's resolved caller princip
 - **Sources**:
   - `harnx-serve`: Resolved from `serve_user_id_sources`, `serve_group_headers`, `serve_role_headers`, and `users.yaml`.
   - `harnx-a2a-server`: Resolved from `--user-id-header`, `--group-header`, `--role-header`, and `users.yaml`. The snapshot is stored with the initial message reservation and retained during recovery.
+  - `harnx-slack-gateway`: Resolved from the Slack user, as `slack:<team>:<user>`, and `users.yaml`.
   - Local CLI, TUI, and ACP: Sessions run without request headers and receive `user_id`-only or anonymous principals (`user_id: null`, empty lists).
   - Legacy sessions: Existing sessions without a stored snapshot fall back to `user_id`-only principals (or anonymous).
 - **Inheritance**: Sub-agent and handoff sessions inherit the parent session's `user_principals` property verbatim.
@@ -79,7 +80,7 @@ serve_role_headers:
 
 ## User Aliases (`users.yaml`)
 
-`harnx-serve` and `harnx-a2a-server` support optional user alias configuration defined in `users.yaml`.
+`harnx-serve`, `harnx-a2a-server` and `harnx-slack-gateway` support optional user alias configuration defined in `users.yaml`.
 
 User aliases expand an authenticated caller's identity into an alias group's identities for HTTP and A2A access checks, agent permissions, and session access, without rewriting stored session ownership or A2A binding records.
 
@@ -89,7 +90,7 @@ User aliases expand an authenticated caller's identity into an alias group's ide
 - **No alias-specific overrides**: There are no alias-specific CLI flags (such as `--users-file`) or dedicated environment variables (such as `HARNX_USERS_FILE`) for specifying an alternative `users.yaml` path.
 - **Optional startup-only loading**: The file is loaded once at server startup. If `users.yaml` is missing, alias expansion is skipped and each caller retains their single authenticated identity.
 - **Fail-on-invalid behavior**: If `users.yaml` exists but is invalid (e.g. malformed YAML, empty file, whitespace-only, comment-only, null document, non-sequence root, missing required fields, or unknown fields), the server fails startup immediately with path context.
-- **No live reload**: Modifying `users.yaml` requires restarting `harnx-serve` and `harnx-a2a-server`. Runtime edits have no effect on running servers.
+- **No live reload**: Modifying `users.yaml` requires restarting `harnx-serve`, `harnx-a2a-server` and `harnx-slack-gateway`. Runtime edits have no effect on running servers.
 
 ### Security and Authorization
 
@@ -157,14 +158,16 @@ When an authenticated caller makes a request, the server expands the caller's id
 Alias expansion applies **only** to the incoming caller during request authorization:
 - In `harnx-serve`, new sessions (created via `POST /v1/agents/{agent}/sessions` or a first prompt to `/v1/agents/{agent}/sessions/{session}`) record the caller's raw incoming identity (`user_id`) in session metadata, not an alias entry name or other identities in the group. The session's read-only `user_principals` property records the caller's principals snapshot (`user_id`, expanded `users`, `groups`, `roles`) for prompt and tool customization.
 - In `harnx-a2a-server`, new contexts and tasks record the caller's raw incoming identity as the stored owner in the A2A binding. Stored owner identities are never expanded.
+- In `harnx-slack-gateway`, new sessions record the Slack user as `slack:<team>:<user>`. List that ID in an entry to connect a person's Slack sessions with their other identities. See [Who may use which agent](../slack-gateway.md#who-may-use-which-agent).
 - When an authorized caller later accesses or resumes a session, their expanded caller identities are checked against the stored session owner. Configured groups and roles never grant session or context ownership.
 
 #### Behavior without access rules
 - **`harnx-serve`**: When access rules (`access.yaml`) are not configured, `harnx-serve` operates without access restrictions. Sessions and agents remain open, and `users.yaml` does not restrict requests.
+- **`harnx-slack-gateway`**: Doesn't start without access rules, unless `--allow-everyone` is given. Everyone in the Slack workspace may then use every agent and session.
 - **`harnx-a2a-server`**: When access rules are absent, `harnx-a2a-server` still enforces owner isolation on stored bindings. A caller is permitted to access a binding if the stored owner is contained in the caller's expanded identities. Anonymous access (`None` stored owner and `None` caller) succeeds. Mixed caller/stored ownership (one anonymous, one authenticated) is denied.
 
 #### Configured groups and roles
-In both `harnx-serve` and `harnx-a2a-server`, configured `groups` and `roles` on the matched alias entry participate in request authorization:
+In `harnx-serve`, `harnx-a2a-server` and `harnx-slack-gateway`, configured `groups` and `roles` on the matched alias entry participate in request authorization:
 - **Comma-separated values**: Configured list items such as `"a, b"` are split on commas. These values do not use the `header-csv:` quoting parser.
 - **Merged with header memberships**: When membership headers (`--group-header`, `--role-header`, `serve_group_headers`, `serve_role_headers`) are configured and present, header values come first and retain their exact order and duplicates. Configured values from `users.yaml` are normalized (split on commas, trimmed, empty tokens dropped) and appended without adding duplicates of values already present.
 - **Applies without membership headers**: If no membership headers are configured on the server (or none are supplied in the request), matching an alias entry still assigns its configured groups and roles to the caller.

@@ -31,7 +31,7 @@ Harnx can load environment variables from a `.env` file located in the data dire
 - **HARNX_TERMINAL_STATUS**: Enable/disable terminal status emission via OSC escape codes (boolean). Defaults to `true`. Set to `0` or `false` to disable. Emission is also suppressed when stdout is not a TTY, `TERM=dumb`, or `CI` is set. See [Configuration Guide](configuration/behavior.md#terminal-status) for details on terminal support.
 - **HARNX_LOOP_DETECTION**: Enable/disable loop detection (boolean). Defaults to `true`. Set to `0` or `false` to turn off all three guards: the one for repeated identical tool calls (`loop_detection.tool_calls`), the one for repeated output (`loop_detection.output`) and the one for results repeated across compactions (`loop_detection.repeated_results`). It sets the global values, so an agent whose front matter sets one of the keys to `true` keeps that guard on. See [Configuration Guide](configuration/behavior.md#loop-detection).
 - **HARNX_SERVE_ADDR**: The address to serve the API on.
-- **HARNX_HEALTHZ_ADDR**: Optional readiness listener address for long-running harnx binaries that support `--healthz-addr` (including `harnx-a2a-server`); `--healthz-addr` takes precedence. See [health checks](healthz.md).
+- **HARNX_HEALTHZ_ADDR**: Optional readiness listener address for long-running harnx binaries that support `--healthz-addr` (including `harnx-a2a-server` and `harnx-slack-gateway`); `--healthz-addr` takes precedence. See [health checks](healthz.md).
 - **HARNX_SERVE_PUBLIC_URL**: The URL a browser uses to reach harnx-serve's Web UI, such as `https://harnx.example.com` (config key `serve_public_url`, flag `harnx-serve --public-url`). harnx-serve records each session's Web UI address from it, replacing addresses it inferred earlier. Workers also read this setting to record `web_session_url` for sessions they execute (such as handoffs, sub-agents, and A2A tasks) when no address exists yet. Unset, harnx-serve infers the address from each request's `X-Forwarded-Host`, `X-Forwarded-Proto` and `Host` headers, while workers record nothing. See [Session properties](nats/storage.md#session-properties).
 - **HARNX_SERVE_ATTACHMENT_BASE**: Root URL of a separate origin that serves non-allowlisted `/v1/cid` previews (such as `https://harnx-files.example/`), overriding `serve_attachment_base` in `config.yaml` and overridden by `harnx-serve --attachment-base`. Must use `https://` (or loopback `http://`), path `/`, no credentials/query/fragment/wildcards, and a hostname distinct from `HARNX_SERVE_PUBLIC_URL` (which is required when this is set). Blank values count as unset. When unset, all previews stay on the primary origin. See [Deploying harnx-serve](deployment/serve.md#separate-attachment-origin).
 - **HARNX_SERVE_ATTACHMENT_ADDR**: Socket address the attachment listener binds to (default `127.0.0.1:8001`), overriding `serve_attachment_addr` in `config.yaml` and overridden by `harnx-serve --attachment-addr`. Blank values count as unset. Fails startup if set without `HARNX_SERVE_ATTACHMENT_BASE`.
@@ -253,3 +253,17 @@ answering its stdio handshake.
   `HARNX_A2A_TASK_EVENTS` creation (default 134217728, 128 MiB). Existing streams
   aren't resized by this variable. Preserve Limits/DiscardNew and checkpoint
   predecessors when changing storage policy. See [A2A operations](a2a-operations.md).
+
+### Slack gateway
+
+`harnx-slack-gateway` reads these. Its flags win over them. See
+[Settings](slack-gateway.md#settings) for details.
+
+- **HARNX_SLACK_BOT_TOKEN_FILE**, **HARNX_SLACK_APP_TOKEN_FILE**: Files with the bot token and the app-level token.
+- **HARNX_SLACK_BOT_TOKEN**, **HARNX_SLACK_APP_TOKEN**: The tokens themselves. Prefer the files, because other processes of the same user can read a process's environment. Setting a token both ways is an error.
+- **HARNX_SLACK_DEFAULT_AGENT**: Agent that answers when a message names no other. Required, unless `--default-agent` is given.
+- **HARNX_SLACK_CLUSTER**: Cluster whose workers run the agents (default: the local cluster).
+- **HARNX_SLACK_WEB_URL**: Address of the Web UI, for links to sessions.
+- **HARNX_SLACK_ALLOW_EVERYONE**: `true` starts the gateway without access rules.
+- **HARNX_SLACK_MAX_THREADS**: Most threads one process keeps up to date at the same time (default 50).
+- **HARNX_SLACK_CONNECTIONS**: Connections to Slack, 1 to 10 (default 2).

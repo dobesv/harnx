@@ -1,4 +1,7 @@
 //! Execute a prepared compaction request through the usual completion engine.
+//!
+//! This runs inside the agent's turn, so what the model writes here is kept
+//! out of the turn's events. Frontends would show it as the agent's reply.
 
 use crate::client::{
     ChatCompletionsData, Client, ClientCallContext, CompletionTokenUsage, SseHandler,
@@ -51,15 +54,13 @@ impl CompletionOptions {
 
 pub(super) struct CompletionCall<'a> {
     client: &'a dyn Client,
-    config: &'a GlobalConfig,
     options: CompletionOptions,
 }
 
 impl<'a> CompletionCall<'a> {
-    pub(super) fn new(input: &Input, client: &'a dyn Client, config: &'a GlobalConfig) -> Self {
+    pub(super) fn new(input: &Input, client: &'a dyn Client, config: &GlobalConfig) -> Self {
         Self {
             client,
-            config,
             options: CompletionOptions::new(input, config),
         }
     }
@@ -85,8 +86,9 @@ impl<'a> CompletionCall<'a> {
         abort: AbortSignal,
     ) -> Result<CompletionResult> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let handler =
-            SseHandler::new(tx, abort.clone()).with_output_guard(self.options.guard_output);
+        let handler = SseHandler::new(tx, abort.clone())
+            .with_output_guard(self.options.guard_output)
+            .without_live_output();
         let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let result = harnx_engine::chat_completions::run_chat_completion_streaming(
             self.client,
@@ -119,9 +121,6 @@ impl<'a> CompletionCall<'a> {
         )
         .await?;
         self.options.check_reply(&result)?;
-        if !result.0.is_empty() {
-            self.config.read().print_markdown(&result.0)?;
-        }
         Ok(result)
     }
 }

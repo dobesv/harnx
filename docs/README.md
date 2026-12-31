@@ -45,6 +45,7 @@ For code changes, start with the [contributor guide](development/README.md).
 | Let agents watch GitHub pull requests for feedback | [GitHub PR tools](github-pr-tools.md), [deploying it](deployment/tools.md#github-pr-tools-harnx-github-pr-tools) |
 | Route tools into Kubernetes Agent Sandboxes | [Sandbox gateway](kubernetes-sandbox-tools.md) |
 | Expose the HTTP API and Web UI | [harnx-serve](../crates/harnx-serve/README.md) |
+| Chat with agents in Slack | [Slack gateway](slack-gateway.md), [Slack gateway deployment](deployment/slack-gateway.md) |
 | Expose agents over MCP or A2A | [MCP server](../crates/harnx-mcp-server/README.md), [A2A server](../crates/harnx-a2a-server/README.md), [A2A operations](a2a-operations.md) |
 | Monitor readiness, metrics, and traces | [Health](healthz.md), [metrics](metrics.md), [tracing](tracing.md) |
 

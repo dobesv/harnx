@@ -24,6 +24,8 @@ Browser / API client
 
 `harnx-serve` does not run LLM loops. Instead, it accepts client requests and coordinates with NATS JetStream. One or more `harnx-worker` pods lease active sessions over NATS and execute agent turns. Workers call tool servers that register themselves as NATS consumers in a shared scope.
 
+`harnx-slack-gateway` is another front-end next to `harnx-serve`, for direct messages in Slack. It has no HTTP address for users: it opens connections to Slack and to NATS. See [Deploying the Slack gateway](slack-gateway.md).
+
 ---
 
 ## Prerequisites
@@ -39,7 +41,7 @@ Browser / API client
 
 ## NATS Connection Configuration
 
-All Harnx components communicate over NATS. Workers and standalone tool servers connect directly using `HARNX_NATS_URL` and `HARNX_NATS_TOKEN` from their environment, or `HARNX_NATS_USER` and `HARNX_NATS_PASSWORD` on a broker that names its users (see [Broker login](../nats/setup.md#broker-login)). Front-ends (`harnx-serve`) connect as cluster clients by setting `HARNX_NATS_SERVER=<name>` pointing to a cluster definition under `nats_servers/<name>.yaml`, which can expand `${HARNX_NATS_URL}` and `${HARNX_NATS_TOKEN}`. For high-availability JetStream clusters, set `HARNX_NATS_REPLICAS=3`.
+All Harnx components communicate over NATS. Workers and standalone tool servers connect directly using `HARNX_NATS_URL` and `HARNX_NATS_TOKEN` from their environment, or `HARNX_NATS_USER` and `HARNX_NATS_PASSWORD` on a broker that names its users (see [Broker login](../nats/setup.md#broker-login)). Front-ends (`harnx-serve`) connect as cluster clients by setting `HARNX_NATS_SERVER=<name>` (`harnx-slack-gateway`: `--cluster <name>`) pointing to a cluster definition under `nats_servers/<name>.yaml`, which can expand `${HARNX_NATS_URL}` and `${HARNX_NATS_TOKEN}`. For high-availability JetStream clusters, set `HARNX_NATS_REPLICAS=3`.
 
 For TLS or mTLS clusters, set the corresponding TLS environment variables:
 - `HARNX_NATS_TLS=true`

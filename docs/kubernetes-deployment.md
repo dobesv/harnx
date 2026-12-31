@@ -11,6 +11,7 @@ Deploy the frontend, worker pool, NATS, and tool servers as separate components.
 | Choose baked assets or an OCI image volume for split assets | [Deploying Web UI assets](deployment/web-assets.md) |
 | Deploy and scale session execution workers | [Deploying worker pools](deployment/workers.md) |
 | Plan the timing receipt cutover and rollback boundaries | [Timing receipt compatibility rollout](deployment/timing-rollout.md) |
+| Run the Slack gateway against the cluster's workers | [Deploying the Slack gateway](deployment/slack-gateway.md) |
 | Deploy native tool servers and the Kubernetes sandbox gateway | [Deploying tool servers](deployment/tools.md) |
 | Deploy the review tool server on shared NATS (permissions, workers, private ingress, Kubernetes manifests) | [Deploying harnx-review](deployment/review.md) |
 

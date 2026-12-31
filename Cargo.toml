@@ -13,6 +13,7 @@ members = [
     "crates/harnx-engine",
     "crates/harnx-session",
     "crates/harnx-session-delivery",
+    "crates/harnx-slack-gateway",
     "crates/harnx-aws-creds",
     "crates/harnx-k8s-creds",
     "crates/harnx-k8s-sandbox-tools",
@@ -251,6 +252,8 @@ process-wrap = { version = "11", features = ["tokio1"] }
 windows = { version = "0.101", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 libc = "0.2"
 rustix = { version = "1.1.4", features = ["stdio"] }
+slack-morphism = { version = "2.36", features = ["hyper-base", "rustls-native-certs-ring"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 async-nats = { version = "0.53", default-features = false, features = ["server_2_10", "server_2_11", "ring", "jetstream", "kv", "object-store", "websockets"] }
 glob = "0.3"
 globset = "0.4"

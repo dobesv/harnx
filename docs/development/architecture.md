@@ -40,6 +40,7 @@ Crates live under `crates/`, listed here by role.
 | `harnx-tui` | Interactive terminal UI (ratatui) |
 | `harnx-serve` | HTTP server: Web UI, AG-UI, JSON-RPC, embeddings and rerank APIs |
 | `harnx-a2a-server` | Exposes agents over A2A (JSON-RPC and SSE) |
+| `harnx-slack-gateway` | Lets people chat with agents in Slack direct messages |
 | `harnx-acp-server` | Exposes agents over ACP on stdio |
 | `harnx-mcp-server` | Exports tools and agents-as-tools over MCP (stdio or Streamable HTTP) |
 | `harnx-session` | Per-session state shared by server frontends |

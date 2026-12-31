@@ -65,6 +65,8 @@ pub struct SseHandler {
     // One detector per channel; `None` when loop_detection.output is off.
     answer_guard: Option<OutputRepeatDetector>,
     thought_guard: Option<OutputRepeatDetector>,
+    /// Whether text and thoughts are emitted as live events as they arrive.
+    live_output: bool,
 }
 
 impl SseHandler {
@@ -80,7 +82,16 @@ impl SseHandler {
             output_seen: false,
             answer_guard: Some(OutputRepeatDetector::default()),
             thought_guard: Some(OutputRepeatDetector::default()),
+            live_output: true,
         }
+    }
+
+    /// Emit no live events for the text and thoughts of this stream. This is
+    /// for a call harnx makes for itself during a turn: frontends take every
+    /// chunk for part of the agent's reply.
+    pub fn without_live_output(mut self) -> Self {
+        self.live_output = false;
+        self
     }
 
     /// Apply `loop_detection.output`: without the guard, nothing stops a
@@ -123,7 +134,7 @@ impl SseHandler {
         // Per-chunk AgentEvent emission. Best-effort; no-op if no sink
         // is installed. Emits the raw chunk text WITHOUT the display
         // prefix (<think> close / etc.) — that's channel plumbing only.
-        {
+        if self.live_output {
             use harnx_core::event::{AgentEvent, ContentBlock, ModelEvent};
             harnx_core::sink::emit_agent_event(AgentEvent::Model(ModelEvent::MessageChunk {
                 blocks: vec![ContentBlock::Text(text.to_string())],
@@ -161,7 +172,7 @@ impl SseHandler {
         // Per-chunk AgentEvent emission. Best-effort; no-op if no sink
         // is installed. Emits raw thought text WITHOUT the <think>
         // bracketing — downstream sinks render their own conventions.
-        {
+        if self.live_output {
             use harnx_core::event::{AgentEvent, ContentBlock, ModelEvent};
             harnx_core::sink::emit_agent_event(AgentEvent::Model(ModelEvent::ThoughtChunk {
                 blocks: vec![ContentBlock::Text(thought.to_string())],

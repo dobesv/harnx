@@ -74,7 +74,7 @@ mark-changed = []
 # local_orchestrator.rs spawns the worker for every frontend.
 [[test-edge]]
 on-affected = ["harnx-worker"]
-test = ["harnx-runtime", "harnx", "harnx-tui", "harnx-serve", "harnx-acp-server"]
+test = ["harnx-runtime", "harnx", "harnx-tui", "harnx-serve", "harnx-acp-server", "harnx-slack-gateway"]
 
 # Runtime tests run the time server, and config_check::tool_names reads its
 # `--list-tools` output to check tool names.

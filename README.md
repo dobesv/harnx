@@ -40,6 +40,7 @@ what you need:
 | `harnx-proxy-auth`      | TLS-intercepting auth proxy that injects credentials for bash middleware       | [README](crates/harnx-proxy-auth/README.md)      |
 | `harnx-credentials-keygen` | Generate a key file for encrypted tool credentials                           | [Tool Credentials](docs/tool-credentials.md#key-files) |
 | `harnx-a2a-server`      | A2A server exposing harnx agents over JSON-RPC and SSE                          | [README](crates/harnx-a2a-server/README.md)      |
+| `harnx-slack-gateway`   | Chat with agents in Slack direct messages                                       | [Guide](docs/slack-gateway.md)                   |
 | `harnx-review`          | Tool server for GitHub diff and plan review, with a browser UI (`review-web`)    | [Deploying harnx-review](docs/deployment/review.md) |
 | `harnx-github-pr-tools` | Native tool server that watches GitHub pull requests and messages the session on new feedback | [Guide](docs/github-pr-tools.md) |
 

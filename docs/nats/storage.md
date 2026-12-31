@@ -183,6 +183,19 @@ Harnx automatically manages the following JetStream resources:
     `$JS.ACK.HARNX_SESSION_NOTICES.<listener>.>` and, for the notices it sends
     itself, `harnx.session_notices.<listener>.*`. It also subscribes to
     `_INBOX.>`. Reading the sessions takes further permissions.
+- **Slack message stream**: `HARNX_SLACK_EVENTS` (Subjects:
+  `harnx.slack_events.<channel>.<thread>`) holds the direct messages that
+  `harnx-slack-gateway` has received and not handled yet, with their text. The
+  gateway deletes a message once it is handled, and the stream drops one after
+  24 hours. The gateways share the durable consumer `gateway`. The stream has
+  the cluster's configured `replicas` count when it is created, and the gateway
+  never changes it afterwards.
+- **KV Bucket**: `harnx_slack` stores which session a Slack thread belongs to,
+  and how much of the session the thread shows. An entry expires 90 days after
+  it was last written, and each message to the app writes its thread's entry
+  again. A reply in a thread whose entry has expired starts a new session. See
+  [NATS permissions](../deployment/slack-gateway.md#nats-permissions) of the
+  gateway.
 - **Object Store**: `harnx_attachments` stores binary attachment payloads under
   session-scoped object names. Conversation entries contain only `cid:`
   references; workers hydrate the matching blobs into their local
@@ -238,6 +251,7 @@ count (`None` means 1, no HA):
   - Cluster activation stream (`WORK_NOTIFY_<cluster>`)
   - A2A task events (`HARNX_A2A_TASK_EVENTS`)
   - Session notices (`HARNX_SESSION_NOTICES`)
+  - Slack messages (`HARNX_SLACK_EVENTS`) and the Slack KV bucket (`harnx_slack`)
 - **Do not honour `replicas` (by design)**:
   - Local activation stream (`LOCAL_WORK_NOTIFY_V2`) — intentionally R1
     (single-node by design; frontend-local)
