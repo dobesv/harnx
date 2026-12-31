@@ -211,7 +211,7 @@ expired `generation`. On plan routes, a token paired with a stale generation ret
    `400 invalid_request` without a key, with more than 300 threads or with one listed twice, and
    `413 resource_limit` for a message over 16 KiB.
 3. A key this reviewer already submitted with returns the original submission with
-   `replayed: true` and sends nothing, whatever was saved since. `expected` isn't compared. With
+   `replayed: true` and submits nothing, whatever was saved since. `expected` isn't compared. With
    another verdict or message it's `422 idempotency_key_reused`. Keys belong to the GitHub user id,
    so a changed login doesn't matter, and unlike those of comments and replies they are never
    evicted.
@@ -244,7 +244,11 @@ doesn't fit gets the same error.
 
 A submit opens a thread it reopens. It also opens one it adds text to, unless a human completed that
 thread. Opening a thread settles another reviewer's pending reopening of it; otherwise that stays
-pending. Submitting doesn't notify linked agents yet.
+pending.
+
+Each submission to a pushed commit or a plan is sent to the linked agents, as best effort. A
+replay tries again for the agents that don't have the submission yet. See
+[Submit delivery](../../../docs/deployment/review.md#submit-delivery-in-the-new-review-format).
 
 Ledger reviews add these fields. All of them are in every response that contains the review:
 

@@ -50,7 +50,7 @@ pub(crate) fn submitted_projection(
     };
     if let Some(version) = version {
         let view = agent_view(&version.review);
-        result.ready = view.has_feedback();
+        result.ready = view.ready;
         result.generation = Some(version.review.generation);
         result.url = version.review.url;
         result.reviewers = view.reviewers;

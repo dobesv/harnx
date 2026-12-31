@@ -5,13 +5,14 @@
 
 use super::{
     author, body_text, digest_id,
+    frame::{Frame, PlanNaming},
     plan_quote::{has_quote, quote_block, QUOTE_NOTICE},
-    push_comment,
+    push_place,
 };
 use crate::{
     plan_source::{ItemContent, PlanSource, PlanSourceError},
     reviews::{
-        agent_view::{agent_view, AgentThread},
+        agent_view::{agent_view, AgentThread, AgentView},
         model::{AnchorLocation, ReviewVersion},
         projection::MACHINE_BYTES,
     },
@@ -35,17 +36,17 @@ pub(super) enum Current {
     Unknown,
 }
 
-/// The current revision of each plan item the submitted comments anchor to. An item that
+/// The current revision of each plan item that `threads` anchor to. An item that
 /// can't be read is [`Current::Unknown`], so its comments say the check failed. Without a plan
 /// store (some delivery tests) nothing is looked up.
 pub(super) async fn current_revisions(
     plans: Option<&dyn PlanSource>,
-    committed: &ReviewVersion,
+    threads: &[AgentThread],
 ) -> BTreeMap<String, Current> {
     let Some(plans) = plans else {
         return BTreeMap::new();
     };
-    lookup_revisions(plans, revisioned_items(committed), ITEM_LOOKUP_TIMEOUT).await
+    lookup_revisions(plans, revisioned_items(threads), ITEM_LOOKUP_TIMEOUT).await
 }
 
 async fn lookup_revisions(
@@ -60,10 +61,9 @@ async fn lookup_revisions(
         .await
 }
 
-/// Item URLs of the submitted comments that anchor to a revision of a plan item.
-fn revisioned_items(committed: &ReviewVersion) -> BTreeSet<String> {
-    agent_view(&committed.review)
-        .threads
+/// Item URLs of the comments that anchor to a revision of a plan item.
+fn revisioned_items(threads: &[AgentThread]) -> BTreeSet<String> {
+    threads
         .iter()
         .filter_map(|comment| match &comment.anchor.location {
             AnchorLocation::Plan { plan } if plan.revision.is_some() => Some(plan.item_url.clone()),
@@ -123,19 +123,49 @@ pub(super) fn plan_admission_id(
 }
 
 /// The prompt for a submitted plan review: every submitted comment with the item and revision
-/// it anchors to. Over 64 KiB long bodies and quotes are cut short to fit.
+/// it anchors to. Over 64 KiB, the plan's URL is given only once if that is enough, and otherwise
+/// long bodies and quotes are cut short to fit. `revision` is the one agents may see.
 pub(super) fn plan_prompt(
     committed: &ReviewVersion,
+    revision: u64,
     plan_url: &str,
     current: &BTreeMap<String, Current>,
 ) -> String {
-    let view = agent_view(&committed.review);
-    let generation = &committed.review.generation;
-    let mut head = format!(
-        "Plan review submitted for {plan_url}\n{}\n\nplan_url: {plan_url}\ngeneration: {generation}\nrevision: {}\n{}",
-        committed.review.url, committed.revision,
-        crate::reviews::feedback::retrieval_notice(&committed.review.target, committed)
-    );
+    let review = &committed.review;
+    let view = agent_view(review);
+    for naming in [PlanNaming::Everywhere, PlanNaming::Once] {
+        let frame = Frame::plan(review, revision, plan_url, naming);
+        let text = whole_prompt(frame, &view, current);
+        if text.len() <= MACHINE_BYTES {
+            return text;
+        }
+    }
+    let frame = Frame::roomy_plan(review, revision, plan_url);
+    if view.threads.is_empty() {
+        return whole_prompt(frame, &view, current);
+    }
+    let head = with_approvers(frame.head, &view);
+    compact::compact_plan_feedback(&head, &view.threads, current, &frame.instructions)
+}
+
+fn whole_prompt(frame: Frame, view: &AgentView, current: &BTreeMap<String, Current>) -> String {
+    let mut full = with_approvers(frame.head, view);
+    if view.threads.is_empty() {
+        return full;
+    }
+    if view.threads.iter().any(has_quote) {
+        let _ = writeln!(full, "\n{QUOTE_NOTICE}");
+    }
+    let _ = writeln!(full, "\n{} submitted comment(s):", view.threads.len());
+    for comment in &view.threads {
+        push_plan_comment(&mut full, comment, current);
+    }
+    full.push_str(&frame.instructions);
+    full
+}
+
+/// `head` and who approved.
+fn with_approvers(mut head: String, view: &AgentView) -> String {
     let approvers: Vec<String> = view
         .reviewers
         .iter()
@@ -148,32 +178,14 @@ pub(super) fn plan_prompt(
             let _ = write!(head, " by {}", approvers.join(", "));
         }
         head.push_str(".\n");
-        return head;
-    }
-    if !approvers.is_empty() {
+    } else if !approvers.is_empty() {
         let _ = writeln!(
             head,
             "\nApproved with no comments by {}.",
             approvers.join(", ")
         );
     }
-    let instructions = format!(
-        "\nAnswer a comment with reviews_reply, or mark it done with reviews_resolve, passing \
-         plan_url {plan_url}, generation {generation}, and the comment's comment_id and version.\n"
-    );
-    let mut full = head.clone();
-    if view.threads.iter().any(has_quote) {
-        let _ = writeln!(full, "\n{QUOTE_NOTICE}");
-    }
-    let _ = writeln!(full, "\n{} submitted comment(s):", view.threads.len());
-    for comment in &view.threads {
-        push_plan_comment(&mut full, comment, current);
-    }
-    full.push_str(&instructions);
-    if full.len() <= MACHINE_BYTES {
-        return full;
-    }
-    compact::compact_plan_feedback(head, &view.threads, current, &instructions)
+    head
 }
 
 fn push_plan_comment(
@@ -181,8 +193,18 @@ fn push_plan_comment(
     comment: &AgentThread,
     current: &BTreeMap<String, Current>,
 ) {
+    push_plan_place(text, comment, current);
+    let _ = writeln!(text, "body:\n{}", body_text(comment));
+}
+
+/// [`push_place`] for a comment that can be on a plan item.
+pub(super) fn push_plan_place(
+    text: &mut String,
+    comment: &AgentThread,
+    current: &BTreeMap<String, Current>,
+) {
     let AnchorLocation::Plan { plan } = &comment.anchor.location else {
-        return push_comment(text, comment);
+        return push_place(text, comment);
     };
     let _ = write!(
         text,
@@ -217,7 +239,6 @@ fn push_plan_comment(
     if let Some(quote) = &plan.quote {
         let _ = writeln!(text, "quote:\n{}", quote_block(&quote.text));
     }
-    let _ = writeln!(text, "body:\n{}", body_text(comment));
 }
 
 #[cfg(test)]
@@ -293,7 +314,7 @@ mod tests {
             (task_url(), Current::Revision(4)),
             (format!("{PLAN}/notes/n1"), Current::Revision(5)),
         ]);
-        let text = plan_prompt(&plan_version(3, "please fix"), PLAN, &current);
+        let text = plan_prompt(&plan_version(3, "please fix"), 9, PLAN, &current);
         assert!(
             text.starts_with(&format!(
                 "Plan review submitted for {PLAN}\nhttp://localhost/plans/p\n\nplan_url: {PLAN}\ngeneration: g\n"
@@ -313,7 +334,7 @@ mod tests {
         assert!(!text.contains("draft") && !text.contains("c3"), "{text}");
 
         let gone = BTreeMap::from([(task_url(), Current::Gone)]);
-        let text = plan_prompt(&plan_version(1, "please fix"), PLAN, &gone);
+        let text = plan_prompt(&plan_version(1, "please fix"), 9, PLAN, &gone);
         assert!(
             text.contains("revision: 3 (the item no longer exists)"),
             "{text}"
@@ -324,7 +345,7 @@ mod tests {
     #[test]
     fn plan_prompt_says_when_the_current_revision_is_unknown() {
         let unknown = BTreeMap::from([(task_url(), Current::Unknown)]);
-        let text = plan_prompt(&plan_version(1, "please fix"), PLAN, &unknown);
+        let text = plan_prompt(&plan_version(1, "please fix"), 9, PLAN, &unknown);
         assert!(
             text.contains("revision: 3 (current revision unknown: the plan store couldn't be read; check the item before acting)\n"),
             "{text}"
@@ -407,7 +428,7 @@ mod tests {
 
     #[test]
     fn plan_approval_names_the_approver() {
-        let text = plan_prompt(&plan_version(0, "x"), PLAN, &BTreeMap::new());
+        let text = plan_prompt(&plan_version(0, "x"), 9, PLAN, &BTreeMap::new());
         assert!(
             text.ends_with("Review submitted with no comments (approved) by @alice.\n"),
             "{text}"
@@ -417,7 +438,7 @@ mod tests {
     #[test]
     fn oversized_plan_feedback_keeps_the_start_of_every_body() {
         let body = format!("{}{}", "x".repeat(30 * 1024), "TAIL");
-        let text = plan_prompt(&plan_version(3, &body), PLAN, &BTreeMap::new());
+        let text = plan_prompt(&plan_version(3, &body), 9, PLAN, &BTreeMap::new());
         assert!(text.len() <= MACHINE_BYTES, "{}", text.len());
         assert!(!text.contains("TAIL"), "bodies are cut short");
         assert_eq!(text.matches("[cut short:").count(), 3, "{text}");
@@ -456,7 +477,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        let text = plan_prompt(&version, PLAN, &BTreeMap::new());
+        let text = plan_prompt(&version, 9, PLAN, &BTreeMap::new());
         assert!(text.len() <= MACHINE_BYTES, "{}", text.len());
         assert!(text.contains("comment_id: c0\n") && !text.contains("comment_id: c99\n"));
         assert!(

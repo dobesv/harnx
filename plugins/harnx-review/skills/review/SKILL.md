@@ -85,10 +85,16 @@ Results without `submissions` have no verdicts. There, a reviewer with
 (approved)" and "Approved with no comments by ..." say the same. An empty
 comment list or a partial page alone never means approval.
 
-Tell the user about an approval. Don't wait again after it unless the user asks,
-another reviewer's `request_changes` stands, or results have an `approval_note` and
-the approval isn't known to be for the current version. Approval of a plan isn't
-permission to carry it out.
+Tell the user about an approval. It covers only what was reviewed. Don't wait
+again after it, except when:
+
+- the user asks;
+- you pushed a commit after it, which needs its own link and wait as in step 6;
+- another reviewer's `request_changes` stands;
+- results have an `approval_note` and the approval isn't known to be for the
+  current version.
+
+Approval of a plan isn't permission to carry it out.
 
 For each comment, except optional ones you don't act on:
 

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(crate) mod changes;
+pub(crate) mod range;
 pub(crate) mod unsent;
 pub(crate) mod upgrade;
 
@@ -127,69 +128,6 @@ pub(crate) fn standing_verdicts(ledger: &ReviewLedger) -> Vec<&ReviewSubmission>
     standing.into_values().collect()
 }
 
-/// What the submissions after some number sent.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct SentRange<'a> {
-    pub submissions: Vec<&'a ReviewSubmission>,
-    /// In the order of `ReviewDoc::comments`.
-    pub threads: Vec<SentThread<'a>>,
-    /// How many threads were sent in the range and then deleted.
-    pub deleted: usize,
-}
-/// A thread sent in the range. It names the comment instead of borrowing it, because the comment
-/// can also hold text that wasn't sent.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct SentThread<'a> {
-    pub id: &'a str,
-    /// What the range did to the original comment. `None` if it sent only replies or a reopening.
-    pub original: Option<SentOriginal>,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SentOriginal {
-    New,
-    Edited,
-}
-
-/// What was sent after submission `since`; everything if it's `None`. `Some(0)` differs from
-/// that: submissions of upgraded records can have the number 0. `None` for a review without a
-/// ledger.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by submission notifications, which come later"
-    )
-)]
-// qual:test_helper — only tests call it so far; drop this with the attribute above.
-pub(crate) fn sent_since(doc: &ReviewDoc, since: Option<u64>) -> Option<SentRange<'_>> {
-    let ledger = doc.ledger.as_ref()?;
-    let in_range = |number: u64| since.is_none_or(|since| number > since);
-    let submissions = ledger.submissions.iter();
-    let sent = doc
-        .comments
-        .iter()
-        .filter(|comment| last_sent(comment).is_some_and(in_range));
-    let deleted = ledger.deleted.iter();
-    Some(SentRange {
-        submissions: submissions.filter(|s| in_range(s.number)).collect(),
-        threads: sent
-            .map(|comment| SentThread {
-                id: &comment.id,
-                original: sent_original(comment.sent.as_ref(), in_range),
-            })
-            .collect(),
-        deleted: deleted.filter(|thread| in_range(thread.last_sent)).count(),
-    })
-}
-
-fn sent_original(sent: Option<&SentText>, in_range: impl Fn(u64) -> bool) -> Option<SentOriginal> {
-    let sent = sent?;
-    if in_range(sent.first) {
-        return Some(SentOriginal::New);
-    }
-    in_range(sent.last).then_some(SentOriginal::Edited)
-}
-
 #[cfg(test)]
 mod agent_text_tests;
 #[cfg(test)]
@@ -197,6 +135,6 @@ mod feedback_tests;
 #[cfg(test)]
 mod store_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod write_tests;

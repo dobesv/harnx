@@ -2,7 +2,10 @@
 
 //! Reviewers' pages over one review store, driven through the hosted router.
 
-use super::loose_plan::{LoosePlan, PLAN};
+use super::{
+    loose_plan::{LoosePlan, PLAN},
+    lost_write::LostWrites,
+};
 use crate::{
     fixtures::git,
     local_mode::file_store::only_record,
@@ -26,7 +29,7 @@ use harnx_review::{
     runtime, Service,
 };
 use serde_json::{json, Value};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, path::Path, sync::Arc, time::Duration};
 
 pub const ALICE: u64 = 7;
 pub const BOB: u64 = 8;
@@ -90,6 +93,21 @@ pub async fn on_both_shelves(scenario: impl AsyncFn(&Desk)) {
 }
 
 impl Desk {
+    /// A desk over a file store in `dir` that can lose the answer to a write.
+    pub async fn losing_writes(dir: &Path) -> (Self, Arc<LostWrites>) {
+        let f = Arc::new(AuthFixture::new(OAuthProvider::OAuthApp).await);
+        let policy = ReviewPolicy {
+            submission_reviews: SubmissionReviews::All,
+            ..Default::default()
+        };
+        let files = FileStore::open(dir, policy.retention).unwrap();
+        let bucket = |name| files.bucket(name, 512 * 1024).unwrap();
+        let documents = Arc::new(LostWrites::new(bucket("documents")));
+        let store = ReviewStore::with_buckets(documents.clone(), bucket("viewed"), policy);
+        let store = store.unwrap();
+        (Self::over(&f, Shelf::Files(files), store).await, documents)
+    }
+
     async fn open(f: &Arc<AuthFixture>, shelf: Shelf, switch: SubmissionReviews) -> Self {
         let policy = ReviewPolicy {
             submission_reviews: switch,
@@ -99,7 +117,10 @@ impl Desk {
             Shelf::Nats => ReviewStore::open(&f.js, 1, policy).await,
             Shelf::Files(files) => ReviewStore::open_files(files, policy),
         };
-        let store = store.unwrap();
+        Self::over(f, shelf, store.unwrap()).await
+    }
+
+    async fn over(f: &Arc<AuthFixture>, shelf: Shelf, store: Arc<ReviewStore>) -> Self {
         let mut config = f.git.config("submissions");
         config.public_base = f.base.clone();
         config.limits.fetch_interval = Duration::ZERO;

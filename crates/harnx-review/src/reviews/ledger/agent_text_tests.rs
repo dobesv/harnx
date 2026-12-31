@@ -4,11 +4,12 @@
 //! such text that is made from a stored review; add new ones there.
 
 use super::{
+    range::SubmissionRange,
     tests::{agent, ledger, reply, review, reviewer, submission, thread},
     ReviewLedger,
 };
 use crate::{
-    delivery::{feedback_text, DRAFT_BODY},
+    delivery::{feedback_text, submissions_text, DRAFT_BODY},
     model::ReviewTarget,
     reviews::{
         agent_view::agent_view,
@@ -150,6 +151,16 @@ fn with_message(sent: &[&'static str]) -> Vec<&'static str> {
     [&[MESSAGE], sent].concat()
 }
 
+const EVERYTHING: SubmissionRange = SubmissionRange {
+    after: None,
+    through: 2,
+};
+
+async fn told(version: &ReviewVersion, range: SubmissionRange) -> String {
+    let base = "http://localhost/".parse().unwrap();
+    submissions_text(version, &base, None, range).await.unwrap()
+}
+
 /// Every text agents get for `version`: its name, itself, and what it must show, in order.
 async fn agent_texts(version: &ReviewVersion) -> Vec<(&'static str, String, Vec<&'static str>)> {
     let target = &version.review.target;
@@ -166,6 +177,16 @@ async fn agent_texts(version: &ReviewVersion) -> Vec<(&'static str, String, Vec<
                 .await
                 .unwrap(),
             SENT_BODIES.to_vec(),
+        ),
+        (
+            "notification",
+            told(version, SubmissionRange::only(2)).await,
+            with_message(&SENT),
+        ),
+        (
+            "all submissions",
+            told(version, EVERYTHING).await,
+            with_message(&SENT),
         ),
     ];
     for (id, expected) in [
@@ -264,6 +285,21 @@ async fn prompts_say_that_a_draft_with_submitted_replies_is_not_submitted() {
         assert!(!text.contains(UNSENT), "{text}");
         let shortened = matches!(version.review.target, ReviewTarget::Plan { .. });
         assert_eq!(text.contains(DRAFT_BODY), shortened);
+        // The text about submissions is shortened for both.
+        for range in [EVERYTHING, SubmissionRange::only(2)] {
+            let text = told(&version, range).await;
+            for expected in [
+                "cut short",
+                "not submitted yet by its author",
+                SENT[6],
+                MESSAGE,
+            ] {
+                assert!(text.contains(expected), "no {expected:?} in {text}");
+            }
+            for hidden in [UNSENT, UNSEEN_DRAFT, &STORED_REVISION.to_string()] {
+                assert!(!text.contains(hidden), "{text}");
+            }
+        }
     }
 }
 

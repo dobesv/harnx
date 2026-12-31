@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Submit delivery: when a reviewer's submit changes their ready selection on a pushed or plan
-//! review, every session linked to that review gets the submitted feedback as a user prompt.
+//! Submit delivery: when a reviewer submits a pushed or plan review, every session linked to that
+//! review gets a user prompt. In a review with a ledger, the prompt has what that submission sent
+//! ([`submission`]). In others, a submit that changes the reviewer's ready selection sends all the
+//! submitted feedback.
 //!
 //! Each session is prompted the way any external harnx client prompts one: the text is appended
 //! to the session's log under an admission id, then the session's worker is woken on its
@@ -13,23 +15,34 @@ use crate::{
     model::ReviewTarget,
     plan_source::PlanSource,
     reviews::{
-        agent_view::{AgentThread, SubmittedReview},
-        feedback::feedback_revision,
+        agent_view::{agent_view, AgentThread, SubmittedReview},
+        feedback::{feedback_revision, retrieval_args, retrieval_notice},
+        ledger::range::SubmissionRange,
         model::{AnchorLocation, ReviewAuthor, ReviewVersion},
         projection::{submitted_projection, MACHINE_BYTES},
         registrations::{Registration, Registrations, Route},
     },
 };
+use admission::{submission_admission_id, target_fields};
+use frame::commit_instructions;
 use harnx_session_delivery::{DeliveryOutcome, DeliveryRoute, DeliveryTarget, SessionDelivery};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, sync::Arc};
 
+mod admission;
+mod cut;
 mod fence;
+mod frame;
 #[cfg(test)]
 mod ordering_tests;
 mod outbox;
 mod plan;
 mod plan_quote;
+mod submission;
+#[cfg(test)]
+mod submission_tests;
+
+pub(crate) use submission::submissions_text;
 
 /// Prefix of every delivery's admission id, so a session log shows where the prompt came from.
 const ADMISSION_PREFIX: &str = "review-v1-";
@@ -46,9 +59,18 @@ pub struct Delivery {
     fence: fence::Fence,
 }
 
-/// Delivers `committed` in a background task. Only pushed and plan reviews are delivered;
+/// What to tell the linked sessions about.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum News {
+    /// Everything selected, in a review without a ledger.
+    Selections,
+    /// The submission with this number.
+    Submission(u64),
+}
+
+/// Delivers `news` of `committed` in a background task. Only pushed and plan reviews are delivered;
 /// local and worktree reviews have no linked sessions.
-pub fn spawn(delivery: &Arc<Delivery>, committed: ReviewVersion) {
+pub(crate) fn spawn(delivery: &Arc<Delivery>, committed: ReviewVersion, news: News) {
     if !matches!(
         committed.review.target,
         ReviewTarget::Commit { .. } | ReviewTarget::Plan { .. }
@@ -59,7 +81,7 @@ pub fn spawn(delivery: &Arc<Delivery>, committed: ReviewVersion) {
         return;
     };
     let delivery = Arc::clone(delivery);
-    tokio::spawn(async move { delivery.deliver_reserved(committed, reserved).await });
+    tokio::spawn(async move { delivery.deliver_reserved(committed, news, reserved).await });
 }
 
 /// The fence key of a delivered review's target, which also names it in logs.
@@ -106,13 +128,21 @@ impl Delivery {
     }
 
     #[cfg(test)]
-    async fn deliver(&self, committed: ReviewVersion) {
+    async fn deliver(&self, committed: ReviewVersion, news: News) {
         if let Some(reserved) = self.reserve(&committed) {
-            self.deliver_reserved(committed, reserved).await;
+            self.deliver_reserved(committed, news, reserved).await;
         }
     }
 
-    async fn deliver_reserved(&self, committed: ReviewVersion, reserved: fence::Reserved) {
+    async fn deliver_reserved(
+        &self,
+        committed: ReviewVersion,
+        news: News,
+        reserved: fence::Reserved,
+    ) {
+        if let News::Submission(number) = news {
+            return self.deliver_submission(committed, number, reserved).await;
+        }
         match committed.review.target.clone() {
             ReviewTarget::Commit { repo_id, head_sha } => {
                 self.deliver_commit(committed, reserved, repo_id, &head_sha)
@@ -164,6 +194,39 @@ impl Delivery {
         .await;
     }
 
+    /// Sends what submission `number` sent, however many later ones already went out: each prompt
+    /// has only its own. No later prompt repeats it, so what fails here is only in
+    /// `reviews_feedback`, unless the reviewer sends the same submit again.
+    ///
+    /// A submission announced again keeps its admission id, so a session that already has the
+    /// prompt doesn't get another. That id can also be stuck: when a session's turn ends between
+    /// the admission of the prompt to it and the append, the append is refused, and so is every
+    /// later one under the same id.
+    async fn deliver_submission(
+        &self,
+        committed: ReviewVersion,
+        number: u64,
+        reserved: fence::Reserved,
+    ) {
+        let Some(target) = target_fields(&committed.review.target) else {
+            return;
+        };
+        let label = format!("submission {number} to {}", reserved.key());
+        let range = SubmissionRange::only(number);
+        let plans = self.plans.as_deref();
+        let Some(text) = submissions_text(&committed, &self.url_base, plans, range).await else {
+            eprintln!("harnx-review delivery failed: {label} can't be described");
+            return;
+        };
+        let _turn = reserved.turn().await;
+        let rows = self.outbox.linked(&committed.review.target).await;
+        let generation = &committed.review.generation;
+        self.send(&label, rows, generation, &text, |storage_key| {
+            submission_admission_id(&target, generation, number, storage_key)
+        })
+        .await;
+    }
+
     async fn text(&self, committed: &ReviewVersion) -> Option<String> {
         feedback_text(committed, &self.url_base, self.plans.as_deref()).await
     }
@@ -179,20 +242,19 @@ impl Delivery {
         text: &str,
         admission: impl Fn(&str) -> String,
     ) {
-        let label = reserved.key().to_owned();
+        let label = format!("review of {}", reserved.key());
         let Some(turn) = reserved.admit(committed.revision).await else {
             return;
         };
-        let label = label.as_str();
         let rows = self.outbox.linked(&committed.review.target).await;
         let generation = &committed.review.generation;
-        if self.send(label, rows, generation, text, admission).await {
+        if self.send(&label, rows, generation, text, admission).await {
             turn.delivered();
         }
     }
 
     /// Prompts every row of the review's current `generation` with `text`. True when the
-    /// prompt reached at least one session's log.
+    /// prompt reached at least one session's log. `label` says in logs what is sent.
     async fn send(
         &self,
         label: &str,
@@ -205,7 +267,7 @@ impl Delivery {
             Ok(rows) => rows,
             Err(error) => {
                 eprintln!(
-                    "harnx-review delivery failed: list sessions linked to {label}: {}",
+                    "harnx-review delivery failed: {label}: list linked sessions: {}",
                     error.message
                 );
                 return false;
@@ -226,24 +288,24 @@ impl Delivery {
                     sent = true;
                     if let Some(error) = activation_error {
                         eprintln!(
-                            "harnx-review delivery warning: review of {label} was appended to \
+                            "harnx-review delivery warning: {label} was appended to \
                              session {} ({}) but its worker was not woken: {error:#}",
                             row.session_id, row.storage_key
                         );
                     }
                 }
                 Ok(DeliveryOutcome::Missing) => eprintln!(
-                    "harnx-review delivery warning: session {} ({}) linked to {label} no longer \
-                     exists; skipped",
+                    "harnx-review delivery warning: {label} skipped session {} ({}): it no longer \
+                     exists",
                     row.session_id, row.storage_key
                 ),
                 Ok(DeliveryOutcome::Recreated) => eprintln!(
-                    "harnx-review delivery warning: session {} ({}) linked to {label} was deleted \
-                     and recreated since it linked; skipped until it links again",
+                    "harnx-review delivery warning: {label} skipped session {} ({}): it was deleted \
+                     and recreated since it linked, and has to link again",
                     row.session_id, row.storage_key
                 ),
                 Err(error) => eprintln!(
-                    "harnx-review delivery failed: review of {label} to session {} ({}): {error:#}",
+                    "harnx-review delivery failed: {label} to session {} ({}): {error:#}",
                     row.session_id, row.storage_key
                 ),
             }
@@ -252,7 +314,8 @@ impl Delivery {
     }
 }
 
-/// The text a linked session gets for `committed`, with URLs on `url_base`. `None` for a
+/// All submitted feedback of `committed`, with URLs on `url_base`. Linked sessions get it for a
+/// review without a ledger, and `wait` prints it for any. `None` for a
 /// target that is never delivered or a commit review without a repository.
 pub(crate) async fn feedback_text(
     committed: &ReviewVersion,
@@ -261,13 +324,15 @@ pub(crate) async fn feedback_text(
 ) -> Option<String> {
     // Before the URLs change: the reader that checks this number has them as stored.
     let revision = feedback_revision(committed).ok()?;
-    let mut committed = committed.clone().rebased(url_base);
-    committed.revision = revision;
+    let committed = committed.clone().rebased(url_base);
     match &committed.review.target {
-        ReviewTarget::Commit { repo_id, head_sha } => prompt(&committed, *repo_id, head_sha),
+        ReviewTarget::Commit { repo_id, head_sha } => {
+            prompt(&committed, revision, *repo_id, head_sha)
+        }
         ReviewTarget::Plan { plan_url } => {
-            let current = plan::current_revisions(plans, &committed).await;
-            Some(plan::plan_prompt(&committed, plan_url, &current))
+            let threads = agent_view(&committed.review).threads;
+            let current = plan::current_revisions(plans, &threads).await;
+            Some(plan::plan_prompt(&committed, revision, plan_url, &current))
         }
         _ => None,
     }
@@ -325,9 +390,15 @@ fn digest_id(parts: &[&str]) -> String {
     format!("{ADMISSION_PREFIX}{hex}")
 }
 
-/// The prompt for `committed`: every submitted comment at that revision, or the header, URL and
-/// a note when that would exceed 64 KiB. `None` for a document without a repository.
-pub(crate) fn prompt(committed: &ReviewVersion, repo_id: u64, head_sha: &str) -> Option<String> {
+/// The prompt for `committed`: every submitted comment, or the header, URL and a note when that
+/// would exceed 64 KiB. `None` for a document without a repository. `revision` is the one agents
+/// may see, see [`feedback_revision`].
+pub(crate) fn prompt(
+    committed: &ReviewVersion,
+    revision: u64,
+    repo_id: u64,
+    head_sha: &str,
+) -> Option<String> {
     let review = submitted_projection(
         Some(committed.clone()),
         committed.review.repository.clone()?,
@@ -335,14 +406,14 @@ pub(crate) fn prompt(committed: &ReviewVersion, repo_id: u64, head_sha: &str) ->
         committed.review.url.clone(),
     );
     let mut full = full_prompt(&review, repo_id);
-    let notice = crate::reviews::feedback::retrieval_notice(&committed.review.target, committed);
-    full.push_str(&format!("\nrevision: {}\n{notice}", committed.revision));
+    let notice = retrieval_notice(&retrieval_args(&committed.review, revision));
+    full.push_str(&format!("\nrevision: {revision}\n{notice}"));
     if full.len() <= MACHINE_BYTES {
         return Some(full);
     }
     Some(format!(
-        "Review submitted for repo_id {repo_id}, head_sha {head_sha}\ngeneration: {}\nrevision: {}\n\nThe submitted feedback is larger than 64 KiB. {notice}",
-        committed.review.generation, committed.revision
+        "Review submitted for repo_id {repo_id}, head_sha {head_sha}\ngeneration: {}\nrevision: {revision}\n\nThe submitted feedback is larger than 64 KiB. {notice}",
+        committed.review.generation
     ))
 }
 
@@ -386,17 +457,17 @@ fn full_prompt(review: &SubmittedReview, repo_id: u64) -> String {
     for comment in &review.comments {
         push_comment(&mut text, comment);
     }
-    let _ = write!(
-        text,
-        "\nAnswer a comment with reviews_reply, or mark it done with reviews_resolve, passing \
-         repo_id {repo_id}, head_sha {}, generation {generation}, and the comment's comment_id \
-         and version.\n",
-        review.head_sha
-    );
+    text.push_str(&commit_instructions(repo_id, &review.head_sha, generation));
     text
 }
 
 fn push_comment(text: &mut String, comment: &AgentThread) {
+    push_place(text, comment);
+    let _ = writeln!(text, "body:\n{}", body_text(comment));
+}
+
+/// Everything about a comment that comes before its text: how to name it and what it's on.
+fn push_place(text: &mut String, comment: &AgentThread) {
     let anchor = &comment.anchor;
     let git = anchor.git();
     let path = match &anchor.location {
@@ -430,7 +501,6 @@ fn push_comment(text: &mut String, comment: &AgentThread) {
             let _ = writeln!(text, "> {line}");
         }
     }
-    let _ = writeln!(text, "body:\n{}", body_text(comment));
 }
 
 /// Stands in for a comment that's still a draft in a thread where someone submitted a reply.
@@ -523,7 +593,7 @@ mod tests {
 
     #[test]
     fn prompt_lists_each_submitted_comment() {
-        let text = prompt(&version(2, "please fix", true), 42, &"a".repeat(40)).unwrap();
+        let text = prompt(&version(2, "please fix", true), 9, 42, &"a".repeat(40)).unwrap();
         assert!(text.starts_with(&format!(
             "Review submitted for o/r @ {}\nhttp://localhost/review\n",
             "a".repeat(40)
@@ -548,7 +618,7 @@ mod tests {
 
     #[test]
     fn empty_selection_is_an_approval() {
-        let text = prompt(&version(1, "draft", false), 42, &"a".repeat(40)).unwrap();
+        let text = prompt(&version(1, "draft", false), 9, 42, &"a".repeat(40)).unwrap();
         assert!(
             text.contains("Review submitted with no comments (approved) by @alice."),
             "{text}"
@@ -562,7 +632,7 @@ mod tests {
     #[test]
     fn oversized_feedback_names_pinned_retrieval_arguments() {
         let body = "x".repeat(16 * 1024);
-        let text = prompt(&version(5, &body, true), 42, &"a".repeat(40)).unwrap();
+        let text = prompt(&version(5, &body, true), 9, 42, &"a".repeat(40)).unwrap();
         assert!(text.len() < 1024, "{}", text.len());
         assert!(text.contains("reviews_feedback"));
         assert!(text.contains("\"revision\":9"));

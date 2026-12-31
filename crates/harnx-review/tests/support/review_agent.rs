@@ -12,6 +12,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use harnx_core::session::SessionLogEntry;
 use harnx_review::{
     access::AccessMode,
     model::ReviewTarget,
@@ -25,6 +26,7 @@ use harnx_review::{
 };
 use harnx_runtime::{
     nats_lease::{LeaseRecord, NatsLeaseConfig},
+    nats_session_log::NatsSessionLog,
     nats_session_metadata::{SessionAgentSource, SessionMetadataStore},
     NatsSession, NatsSessionConfig, SessionActivationRoute, SessionInitializer,
 };
@@ -199,6 +201,19 @@ impl ReviewAgent {
         }
         let args = if args.is_null() { json!({}) } else { args };
         self.call(repo_id, head_sha, "feedback", args).await
+    }
+
+    /// The review prompts in the session's log, oldest first.
+    pub async fn review_prompts(&self) -> Vec<String> {
+        let log = NatsSessionLog::new(self.js.clone(), &self.storage_key);
+        let entries = log.load_events_latest_async().await.expect("read session");
+        let prompts = entries.into_iter().filter_map(|(_, entry)| match entry {
+            SessionLogEntry::Message { id, content, .. } => {
+                id?.starts_with("review-v1-").then(|| content.to_text())
+            }
+            _ => None,
+        });
+        prompts.collect()
     }
 
     /// `reviews_link_plan` on `plan_url`. The session takes a worker lease first: linking
