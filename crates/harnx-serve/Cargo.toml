@@ -20,7 +20,7 @@ harness = false
 
 [dependencies]
 harnx-healthz = { workspace = true }
-ag-ui-core = "=0.1.0"
+ag-ui-core = "=0.2.0"
 anyhow = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
