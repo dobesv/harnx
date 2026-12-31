@@ -6,7 +6,7 @@ Authorize agents, sessions, attachments, and plans.
 
 ## Access Control (`access.yaml`)
 
-`harnx-serve` and `harnx-a2a-server` support optional, identity-based access control rules defined in `access.yaml`.
+`harnx-serve` and `harnx-a2a-server` support optional, identity-based access control rules defined in `access.yaml`. `harnx-slack-gateway` uses the same rules but doesn't start without them, unless it is told to let everyone in (see [Who may use which agent](../slack-gateway.md#who-may-use-which-agent)).
 
 When access rules are enabled, incoming requests are matched against the rules by caller identity. The servers decide which agents the caller can see, which sessions they can create or access, and which attachments they can retrieve or supply to a prompt. When no rules file is configured, access control is disabled and servers remain open as before.
 
@@ -122,6 +122,7 @@ rules:
   - Bare name (`sisyphus`) for agents on the default cluster.
   - Suffix form (`sisyphus@shared`) for agents on remote clusters.
 - **`harnx-a2a-server`**: Evaluated against the internal agent reference (`Export::agent_ref()`, e.g. `coder` or `coder@cluster`), **never** against public export aliases (such as `alias=coder`). This ensures a single `access.yaml` file functions consistently across both servers.
+- **`harnx-slack-gateway`**: Evaluated against the bare name (`coder`), because a gateway serves one cluster only. A rule for `coder@shared` never matches there, and a rule for `coder` opens the agent of that name on the gateway's cluster.
 
 ### Scopes and Permissions
 
@@ -169,5 +170,5 @@ Access rules protect `/v1/agents` and `/v1/cid/*` routes. Other endpoints remain
 
 ### Not Yet Supported
 
-- **`harnx-mcp-server`**: Access rules apply only to `harnx-serve` and `harnx-a2a-server`.
+- **`harnx-mcp-server`**: Access rules apply only to `harnx-serve`, `harnx-a2a-server` and `harnx-slack-gateway`.
 - **ALB JWT payload decoding**: Decoding signed `x-amzn-oidc-data` JWT headers into user DNs is still not implemented; use the raw identity header `x-amzn-oidc-identity`. (`harnx-a2a-server` supports decoding and verification for `Authorization: Bearer` token sources like `forge-fit` and `bearer-claim:CLAIM`, but not `x-amzn-oidc-data` headers.)

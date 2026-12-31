@@ -29,6 +29,7 @@ Read the topic needed for the code you are changing. Start with [required verifi
 | Change terminal status, transcript links, live rows, agent/session pickers, or confirmation modals | [TUI implementation contracts](tui.md) |
 | Verify the Web UI and preserve live state, modal, and tool-update behavior | [Web and HTTP frontend contracts](web.md) |
 | Work on GitHub diff and plan review (`harnx-review`, `review-web`) | [Standalone review UI](web.md#standalone-review-ui-review-web), [harnx-review](../../crates/harnx-review/README.md) |
+| Change how Slack messages, sessions and threads stay in step (`harnx-slack-gateway`) | [Slack gateway guidance](../../crates/harnx-slack-gateway/AGENTS.md) |
 | Bound HTTP attach/follow memory, stream snapshots, or run observer benchmarks | [HTTP observer memory](observer-memory.md) |
 | Change OpenTelemetry spans, opt-in content capture, or binary placeholders | [Tracing and content capture](tracing.md) |
 

@@ -66,7 +66,6 @@ impl SessionMetadataStore {
     /// Adding it again changes nothing. A run already going may not be
     /// announced, so send the first notice yourself with
     /// [`session_notices::publish`](crate::session_notices::publish).
-    // qual:api — frontends call this to be told when the session runs.
     pub async fn add_session_listener(
         &self,
         storage_key: &str,
@@ -77,7 +76,6 @@ impl SessionMetadataStore {
             .await
     }
 
-    // qual:api — the counterpart of add_session_listener.
     pub async fn remove_session_listener(
         &self,
         storage_key: &str,

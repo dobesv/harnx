@@ -108,8 +108,6 @@ pub enum FollowItem {
 /// opened again. One case can't be told apart: a session with a stream of its
 /// own (`FollowedLog::Legacy`), deleted and created again with another. Both
 /// count as the same log.
-// Only tests use the follower for now. Its first real caller will be a gateway.
-#[allow(dead_code)]
 pub struct SessionFollower {
     log: NatsSessionLog,
     position: SessionPosition,
@@ -174,8 +172,9 @@ impl LiveEvents {
         };
         match AdvisoryEnvelope::from_bytes(&message.payload) {
             Ok(envelope) => self.held = Some(envelope),
-            Err(error) => log::warn!(
-                "session follower skipping undecodable live event: session={storage_key} error={error:#}"
+            // Without the error, which can quote the text of a message.
+            Err(_) => log::warn!(
+                "session follower skipping undecodable live event: session={storage_key}"
             ),
         }
     }
@@ -342,9 +341,10 @@ impl SessionFollower {
                 number,
                 entry: Box::new(entry),
             }),
-            Err(error) => {
+            Err(_) => {
+                // Without the error, which can quote the text of a message.
                 log::warn!(
-                    "session follower skipping undecodable entry: session={} entry={number} error={error:#}",
+                    "session follower skipping undecodable entry: session={} entry={number}",
                     self.log.storage_key()
                 );
                 None
@@ -387,6 +387,22 @@ impl SessionFollower {
         );
         Ok(())
     }
+}
+
+/// The number of the newest entry in `log`, the log a [`SessionPosition`] of
+/// the session `storage_key` names. It is 0 when there is none. A position
+/// with this entry has nothing left to follow.
+///
+/// This costs a few small reads, and no consumer. The answer comes from the
+/// log's leader. It fails as [`SessionFollower::open`] does when the session
+/// no longer has that log.
+pub async fn last_entry(
+    js: &jetstream::Context,
+    storage_key: &str,
+    log: &FollowedLog,
+) -> Result<u64> {
+    let session = NatsSessionLog::new(js.clone(), storage_key);
+    session.tail_number_of(log).await
 }
 
 /// Open `log` after `from`, on the log `from` names if it names one.

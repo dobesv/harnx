@@ -17,13 +17,13 @@ You can enable metrics using either the CLI flag or an environment variable fall
 - `--metrics-addr <ADDR>`: CLI flag available on most binaries. Accepts `IP:PORT` or `:PORT`. Passing a blank host (e.g. `--metrics-addr :8456`) binds `0.0.0.0`, allowing scrapers from other containers or Kubernetes pods to reach the endpoint. Passing `127.0.0.1:9109` restricts the listener to loopback.
 - `HARNX_METRICS_ADDR`: Environment variable fallback honored by shared-entrypoint binaries: `harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-github-pr-tools`, `harnx-plans-tools` (non-HTTP mode), `harnx-mcp-remote`, and `harnx-mcp-bridge`. If both the CLI flag and environment variable are set, the CLI flag takes precedence.
 
-`harnx-a2a-server`, like `harnx-serve` and `harnx-worker`, uses the shared `MetricsFlags` CLI option without an environment variable fallback. Pass `--metrics-addr :8456` explicitly. A2A HTTP request counts and durations use bounded outer route templates such as `/agents/{name}` and `/agents/{name}/{*path}`, never export names or task IDs. Its application (`3020`), readiness (`8081` in examples) and metrics (`8456` in examples) listeners use separate ports; see [A2A operations](a2a-operations.md#listeners-and-readiness).
+`harnx-a2a-server`, like `harnx-serve`, `harnx-worker` and `harnx-slack-gateway`, uses the shared `MetricsFlags` CLI option without an environment variable fallback. Pass `--metrics-addr :8456` explicitly. A2A HTTP request counts and durations use bounded outer route templates such as `/agents/{name}` and `/agents/{name}/{*path}`, never export names or task IDs. Its application (`3020`), readiness (`8081` in examples) and metrics (`8456` in examples) listeners use separate ports; see [A2A operations](a2a-operations.md#listeners-and-readiness).
 
 ## Binary Coverage
 
-Metrics support is implemented across 19 long-running binaries:
+Metrics support is implemented across 20 long-running binaries:
 
-- **Core runtime & proxies**: `harnx-serve`, `harnx-worker`, `harnx-a2a-server`, `harnx-aws-creds`, `harnx-k8s-creds`, `harnx-proxy-auth`
+- **Core runtime & proxies**: `harnx-serve`, `harnx-worker`, `harnx-a2a-server`, `harnx-slack-gateway`, `harnx-aws-creds`, `harnx-k8s-creds`, `harnx-proxy-auth`
 - **Tool servers**: `harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-plans-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-github-pr-tools`
 - **MCP bridges & servers**: `harnx-mcp-bridge`, `harnx-mcp-remote`
 
@@ -493,3 +493,23 @@ completion latency. Sweep lag measures elapsed time between completed registry
 scan cycles. Owner loss counts successful takeover of unresolved retained work.
 No dynamic identity labels are added. See [A2A operations](a2a-operations.md) for
 backpressure diagnosis and capacity limits.
+
+## Slack gateway
+
+`harnx-slack-gateway --metrics-addr :8456` exports these metrics. No label has the
+ID of a channel, person, team, session or thread.
+
+| Metric Name | Type | Labels | Description |
+|-------------|------|--------|-------------|
+| `harnx_slack_events_total` | Counter | `result` | Slack messages by what came of them: `done`, `retry` (tried again later, so one message can count several times), `given_up` (failed for 15 minutes), `not_stored` (NATS didn't take it, and Slack sends it again), `unreadable` (removed, because it isn't in the gateway's format), `panicked` (a bug in the gateway). |
+| `harnx_slack_events_waiting` | Gauge | none | Messages stored in NATS that aren't handled yet, with those being handled. All replicas report the same number, so use `max`, not `sum`. Each replica asks NATS for it every 30 seconds, with one request. |
+| `harnx_slack_event_age_seconds` | Histogram | none | Time from storing a message until it was handled or given up. |
+| `harnx_slack_threads_followed` | Gauge | none | Threads this replica keeps up to date at the moment. A thread counts once for each session it follows. |
+| `harnx_slack_takeovers_total` | Counter | none | How often this replica went on with a thread in the middle of an answer, usually after another replica stopped or crashed. Going on after a failure of its own counts too. |
+| `harnx_slack_api_errors_total` | Counter | `method`, `kind` | Failed calls to Slack. `method` is Slack's name for the call. `kind` is `rate_limited`, `stream_ended`, `stopped_by_user`, `too_long`, `thread_gone`, `temporary` or `refused`. |
+| `harnx_slack_output_delay_seconds` | Histogram | none | Time from reading something in a session until Slack had taken all of it. |
+
+A rise in `stream_ended` alone is no fault: Slack ends a streamed message after 10
+minutes, and the gateway goes on in a new one. The histograms' largest bucket is 10
+seconds, so longer times show only in `+Inf`, `_sum` and `_count`. See
+[What to watch](deployment/slack-gateway.md#what-to-watch).

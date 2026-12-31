@@ -1,0 +1,53 @@
+[package]
+name = "harnx-slack-gateway"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Slack frontend for harnx agents"
+
+[dependencies]
+anyhow = { workspace = true }
+async-nats = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+futures-util = { workspace = true }
+harnx-core = { workspace = true }
+harnx-healthz = { workspace = true }
+harnx-metrics = { workspace = true }
+harnx-nats-common = { workspace = true }
+harnx-runtime = { path = "../harnx-runtime" }
+harnx-telemetry = { workspace = true, features = ["nats"] }
+hyper-rustls = { workspace = true, features = ["rustls-native-certs"] }
+log = { workspace = true }
+metrics = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+slack-morphism = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync"] }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+unicode-segmentation = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true, features = ["ws"] }
+harnx-test-bins = { path = "../harnx-test-bins" }
+metrics-util = { workspace = true }
+shell-words = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+which = { workspace = true }
+
+[[bin]]
+name = "harnx-slack-gateway"
+path = "src/main.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

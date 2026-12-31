@@ -1,6 +1,6 @@
 //! Large tool results compact inside the shared loop, not after losing a turn.
 use super::*;
-use harnx_core::event::{AgentEvent, AgentEventSink, SessionEvent};
+use harnx_core::event::{AgentEvent, AgentEventSink, ContentBlock, ModelEvent, SessionEvent};
 use harnx_core::message::{Message, MessageContent, MessageRole};
 use harnx_runtime::agent_loop::{run_agent_loop, AgentCallFn};
 use harnx_runtime::test_utils::{MockClient, MockTurnBuilder};
@@ -183,6 +183,80 @@ async fn provider_overflow_after_tool_round_compacts_then_retries_without_restor
     Ok(())
 }
 
+/// The live text of the turn, in order: what frontends show as the agent's reply.
+fn live_reply(events: &Events) -> String {
+    let events = events.0.lock().unwrap();
+    let blocks = events.iter().filter_map(|event| match event {
+        AgentEvent::Model(ModelEvent::MessageChunk { blocks })
+        | AgentEvent::Model(ModelEvent::ThoughtChunk { blocks }) => Some(blocks),
+        _ => None,
+    });
+    blocks
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The reply and the summary come from the same client through the same loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_summary_is_not_part_of_the_live_reply() -> Result<()> {
+    for stream in [true, false] {
+        let Some(harness) = RoundHarness::start_with_toolset(LargeOutput, "____large").await?
+        else {
+            return Ok(());
+        };
+        let mock = overflow_client();
+        let _mock = harnx_runtime::client::TestStateGuard::new(Some(mock.clone())).await;
+        harness.config.write().stream = stream;
+        harness.config.write().compress_threshold = 0;
+        let mut ctx = harness.loop_context();
+        ctx.call_fn = None;
+        let events = Arc::new(Events::default());
+        let result = harnx_core::sink::with_agent_event_sink(
+            events.clone(),
+            run_agent_loop(&ctx, harness.input()),
+        )
+        .await?;
+        assert!(matches!(result, LoopResult::Completed));
+        assert_single_compaction(&events);
+        assert_overflow_retry(&mock);
+
+        assert_eq!(live_reply(&events), if stream { "Finished" } else { "" });
+        assert_only_the_cost_of_the_summary_shows(&events);
+        harness.stop().await;
+    }
+    Ok(())
+}
+
+fn assert_only_the_cost_of_the_summary_shows(events: &Events) {
+    let events = events.0.lock().unwrap();
+    let text_of_summary = events
+        .iter()
+        .find(|event| format!("{event:?}").contains("Summar"));
+    assert!(text_of_summary.is_none(), "{text_of_summary:?}");
+    let costs = events.iter().filter(|event| {
+        matches!(event, AgentEvent::Model(ModelEvent::Usage { input, .. }) if *input == SUMMARY_INPUT_TOKENS)
+    });
+    assert_eq!(costs.count(), 1);
+}
+
+const SUMMARY_INPUT_TOKENS: u64 = 4321;
+
+fn summary_turn() -> harnx_runtime::test_utils::MockTurn {
+    MockTurnBuilder::new()
+        .add_thought_chunk("Summarizing. ")
+        .add_text_chunk("Summary.")
+        .add_usage(harnx_client::StreamingUsage {
+            input_tokens: Some(SUMMARY_INPUT_TOKENS),
+            output_tokens: Some(2),
+            ..Default::default()
+        })
+        .build()
+}
+
 fn overflow_client() -> Arc<MockClient> {
     Arc::new(
         MockClient::builder()
@@ -216,7 +290,7 @@ fn overflow_client() -> Arc<MockClient> {
                     )
                     .build(),
             )
-            .add_turn(MockTurnBuilder::new().add_text_chunk("Summary.").build())
+            .add_turn(summary_turn())
             .add_turn(MockTurnBuilder::new().add_text_chunk("Finished").build())
             .build(),
     )
