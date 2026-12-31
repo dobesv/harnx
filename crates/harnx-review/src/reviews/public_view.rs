@@ -98,7 +98,7 @@ impl<'a> From<&'a ReviewLedger> for PublicHistory<'a> {
 /// A submission without its idempotency digests. Agents get the same.
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct PublicSubmission {
-    number: u64,
+    pub number: u64,
     author: ReviewAuthor,
     verdict: ReviewVerdict,
     message: Option<String>,

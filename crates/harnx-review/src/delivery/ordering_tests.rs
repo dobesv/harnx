@@ -7,7 +7,8 @@
 //! each session is sent: the feedback text, and nothing for a session that polls instead.
 
 use super::{
-    admission_id, feedback_text, fence::PRUNE_AT, outbox::Outbox, plan::plan_admission_id, Delivery,
+    admission_id, feedback_text, fence::PRUNE_AT, outbox::Outbox, plan::plan_admission_id,
+    Delivery, News,
 };
 use crate::{
     error::Result,
@@ -33,21 +34,21 @@ use std::{
 };
 use tokio::sync::{mpsc, Semaphore};
 
-const KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-const PLAN: &str = "cid:plan:pantheon%2Fdaedalus/abcDEF/review-me";
+pub(super) const KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+pub(super) const PLAN: &str = "cid:plan:pantheon%2Fdaedalus/abcDEF/review-me";
 
 /// The sessions in `rows`. Records each prompt that reached one; when `gate` is set, each prompt
 /// announces itself on `entered` and then waits for a permit.
-struct Fake {
+pub(super) struct Fake {
     rows: Vec<Registration>,
     sent: Mutex<Vec<String>>,
-    texts: Mutex<Vec<String>>,
-    fail: AtomicBool,
+    pub(super) texts: Mutex<Vec<String>>,
+    pub(super) fail: AtomicBool,
     gate: Option<(Semaphore, mpsc::UnboundedSender<String>)>,
 }
 
 impl Fake {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self::with_rows(vec![row(KEY, Route::Cluster)]))
     }
 
@@ -61,7 +62,21 @@ impl Fake {
         }
     }
 
-    fn sent(&self) -> Vec<String> {
+    /// Each prompt announces its id on the receiver and waits for [`Self::let_one_through`].
+    pub(super) fn gated() -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+        let (entered_tx, entered) = mpsc::unbounded_channel();
+        let fake = Self {
+            gate: Some((Semaphore::new(0), entered_tx)),
+            ..Self::with_rows(vec![row(KEY, Route::Cluster)])
+        };
+        (Arc::new(fake), entered)
+    }
+
+    pub(super) fn let_one_through(&self) {
+        self.gate.as_ref().unwrap().0.add_permits(1);
+    }
+
+    pub(super) fn sent(&self) -> Vec<String> {
         self.sent.lock().unwrap().clone()
     }
 }
@@ -108,7 +123,7 @@ impl Outbox for Arc<Fake> {
     }
 }
 
-fn delivery(fake: &Arc<Fake>) -> Arc<Delivery> {
+pub(super) fn delivery(fake: &Arc<Fake>) -> Arc<Delivery> {
     let base = "http://localhost/".parse().unwrap();
     Arc::new(Delivery::with_outbox(
         Box::new(Arc::clone(fake)),
@@ -117,7 +132,7 @@ fn delivery(fake: &Arc<Fake>) -> Arc<Delivery> {
     ))
 }
 
-fn commit(revision: u64) -> ReviewVersion {
+pub(super) fn commit(revision: u64) -> ReviewVersion {
     ReviewVersion {
         revision,
         review: doc(),
@@ -146,7 +161,7 @@ async fn an_older_commit_review_revision_after_a_newer_one_is_dropped() {
     let fake = Fake::new();
     let delivery = delivery(&fake);
     for revision in [6, 5, 6, 7] {
-        delivery.deliver(commit(revision)).await;
+        delivery.deliver(commit(revision), News::Selections).await;
     }
     assert_eq!(fake.sent(), vec![commit_id(6), commit_id(7)]);
 }
@@ -156,7 +171,7 @@ async fn an_older_plan_review_revision_after_a_newer_one_is_dropped() {
     let fake = Fake::new();
     let delivery = delivery(&fake);
     for revision in [6, 5, 6, 7] {
-        delivery.deliver(plan(revision)).await;
+        delivery.deliver(plan(revision), News::Selections).await;
     }
     assert_eq!(fake.sent(), vec![plan_id(6), plan_id(7)]);
 }
@@ -166,28 +181,24 @@ async fn a_delivery_that_reached_no_session_does_not_block_an_older_one() {
     let fake = Fake::new();
     let delivery = delivery(&fake);
     fake.fail.store(true, Ordering::SeqCst);
-    delivery.deliver(plan(7)).await;
+    delivery.deliver(plan(7), News::Selections).await;
     fake.fail.store(false, Ordering::SeqCst);
-    delivery.deliver(plan(6)).await;
+    delivery.deliver(plan(6), News::Selections).await;
     assert_eq!(fake.sent(), vec![plan_id(6)]);
 }
 
 #[tokio::test]
 async fn deliveries_to_one_review_go_out_one_at_a_time() {
-    let (entered_tx, mut entered) = mpsc::unbounded_channel();
-    let fake = Arc::new(Fake {
-        gate: Some((Semaphore::new(0), entered_tx)),
-        ..Fake::with_rows(vec![row(KEY, Route::Cluster)])
-    });
+    let (fake, mut entered) = Fake::gated();
     let delivery = delivery(&fake);
     let first = tokio::spawn({
         let delivery = Arc::clone(&delivery);
-        async move { delivery.deliver(plan(6)).await }
+        async move { delivery.deliver(plan(6), News::Selections).await }
     });
     assert_eq!(entered.recv().await, Some(plan_id(6)));
     let second = tokio::spawn({
         let delivery = Arc::clone(&delivery);
-        async move { delivery.deliver(plan(7)).await }
+        async move { delivery.deliver(plan(7), News::Selections).await }
     });
 
     // Revision 7 waits while revision 6 is still sending.
@@ -196,11 +207,10 @@ async fn deliveries_to_one_review_go_out_one_at_a_time() {
         entered.try_recv().is_err(),
         "revision 7 started sending early"
     );
-    let gate = &fake.gate.as_ref().unwrap().0;
-    gate.add_permits(1);
+    fake.let_one_through();
     first.await.unwrap();
     assert_eq!(entered.recv().await, Some(plan_id(7)));
-    gate.add_permits(1);
+    fake.let_one_through();
     second.await.unwrap();
     assert_eq!(fake.sent(), vec![plan_id(6), plan_id(7)]);
 }
@@ -295,17 +305,21 @@ async fn a_task_reading_plan_items_keeps_its_review_through_pruning() {
     // reviews are delivered that the fence prunes every target no task holds.
     let older = tokio::spawn({
         let delivery = Arc::clone(&delivery);
-        async move { delivery.deliver(plan_with_comment(6)).await }
+        async move {
+            delivery
+                .deliver(plan_with_comment(6), News::Selections)
+                .await
+        }
     });
     entered.recv().await.unwrap();
-    delivery.deliver(plan(7)).await;
+    delivery.deliver(plan(7), News::Selections).await;
     for n in 0..PRUNE_AT {
         let mut other = commit(1);
         other.review.target = ReviewTarget::Commit {
             repo_id: 42,
             head_sha: format!("{n:040}"),
         };
-        delivery.deliver(other).await;
+        delivery.deliver(other, News::Selections).await;
     }
     items.gate.add_permits(1);
     older.await.unwrap();
@@ -324,7 +338,7 @@ async fn a_waiting_session_is_not_prompted() {
         row(&"2".repeat(64), Route::Wait),
         row(KEY, local),
     ]));
-    delivery(&fake).deliver(commit(6)).await;
+    delivery(&fake).deliver(commit(6), News::Selections).await;
     assert_eq!(fake.sent(), vec![commit_id(6)]);
 }
 
@@ -354,7 +368,7 @@ async fn feedback_text_matches_the_delivered_prompt() {
     for review in [commit(6), plan] {
         let text = feedback_text(&review, &base, Some(items.as_ref())).await;
         expected.push(text.unwrap());
-        delivery.deliver(review).await;
+        delivery.deliver(review, News::Selections).await;
     }
     assert_eq!(*fake.texts.lock().unwrap(), expected);
     assert!(expected.iter().all(|text| text.contains(base.as_str())));

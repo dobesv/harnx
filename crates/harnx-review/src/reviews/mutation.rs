@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     auth::BrowserActor,
+    delivery::News,
     error::{Error, Result},
     model::ReviewTarget,
 };
@@ -161,9 +162,9 @@ impl ReviewStore {
     pub(crate) fn enable_delivery(&self, delivery: std::sync::Arc<crate::delivery::Delivery>) {
         let _ = self.delivery.set(delivery);
     }
-    fn deliver_submitted(&self, committed: &ReviewVersion) {
+    pub(super) fn deliver_submitted(&self, committed: &ReviewVersion, news: News) {
         if let Some(delivery) = self.delivery.get() {
-            crate::delivery::spawn(delivery, committed.clone());
+            crate::delivery::spawn(delivery, committed.clone(), news);
         }
     }
     /// Records the actor's ready selection. When it changed on a pushed review, the linked
@@ -217,7 +218,7 @@ impl ReviewStore {
             })
             .await?;
         if changed {
-            self.deliver_submitted(&committed);
+            self.deliver_submitted(&committed, News::Selections);
         }
         Ok(committed)
     }

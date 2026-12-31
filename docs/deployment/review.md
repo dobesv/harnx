@@ -1190,6 +1190,29 @@ already gone when delivery looks it up isn't created again; one deleted between 
 and the append can be. Delivery is best effort and doesn't affect
 the Submit response: failures are logged to stderr and not retried.
 
+#### Submit delivery in the new review format
+
+Reviews in the [new format](../../crates/harnx-review/docs/state-api.md#submissions) are switched
+off, so nothing here happens yet. In that format, each submission sends its own prompt, which
+has only what that submission sent:
+
+- its number, reviewer, verdict and message, and which of the reviewer's verdicts now stands;
+- each thread it sent: the comment, all submitted replies, whether it's completed, and what's
+  new or edited. A thread is marked if a reviewer has something in it that isn't submitted;
+- how many threads from other submissions are still open, and the `reviews_feedback` arguments
+  that read everything.
+
+Prompts for one review are sent one at a time but can arrive out of order, and none replaces
+another, so `reviews_feedback` is authoritative. Commit and plan prompts over 64 KiB are both
+shortened: first the threads, then the messages. Threads that still don't fit are counted.
+
+Delivery is best effort here too, and no later prompt repeats a submission. A session that missed
+one can still read it with `reviews_feedback`, and later prompts count its open threads. Sending
+the same submit request again, for example after `503 review_unavailable`, tries the linked
+sessions that don't have that submission yet; the others get nothing. A session whose turn ended
+just as the prompt was being added to it refuses that prompt every time. Approving again when the
+approval already stands prompts nobody.
+
 <a id="plan-review-local-mode-only"></a>
 
 ## Plan review
@@ -1208,10 +1231,12 @@ quote, `comment_id` and `version`. Plan feedback over 64 KiB isn't replaced by a
 the room is shared between the comments instead: long quotes and bodies are cut short with a `[cut short: N more bytes in the review]`
 marker, each comment gets at least 1 KiB, and comments that still don't fit (about 60 or
 more in one submit) are left out and counted as `... and N more`. The prompt then tells the
-agent to retrieve complete feedback with `reviews_feedback` before acting, using the exact
+agent to retrieve complete feedback with `reviews_feedback` before acting, using the
 plan_url, generation, revision and byte_offset=0 arguments in the prompt. It returns only
 submitted feedback, with bounded pages for large results, under the same linked-session
-checks as `reviews_reply`. A comment records
+checks as `reviews_reply`. If the plan URL is so long that repeating it would fill the
+prompt, the prompt gives it once. If even that is too much, it has only the end of the URL, and
+the agent adds the `plan_url` it linked to the arguments. A comment records
 the item revision it was made on; if the
 item changed after that, the page and the prompt flag it, and the stored quote isn't
 re-anchored. If the plan store can't be read when the feedback goes out, the prompt says the

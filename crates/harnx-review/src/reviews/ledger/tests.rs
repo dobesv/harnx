@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::*;
+use super::{
+    range::{sent_in_range, SentOriginal, SubmissionRange},
+    *,
+};
 use crate::reviews::model::test_support;
 use serde_json::{json, Value};
 
-pub(super) fn reviewer(id: u64) -> Value {
+pub(crate) fn reviewer(id: u64) -> Value {
     json!({"kind": "github", "github_user_id": id, "login": format!("user{id}")})
 }
 
-pub(super) fn agent() -> Value {
+pub(crate) fn agent() -> Value {
     json!({"kind": "machine", "principal": "agent"})
 }
 
-pub(super) fn reply(id: &str, author: Value, sent: Option<u64>) -> Value {
+pub(crate) fn reply(id: &str, author: Value, sent: Option<u64>) -> Value {
     let mut reply = json!({
         "id": id, "author": author, "body": format!("body of {id}"),
         "created_at": "2026-12-11T01:00:00Z",
@@ -24,7 +27,7 @@ pub(super) fn reply(id: &str, author: Value, sent: Option<u64>) -> Value {
 }
 
 /// An unsent comment by reviewer 5 at content version 2, with `changes` applied to its fields.
-pub(super) fn thread(id: &str, changes: Value) -> Value {
+pub(crate) fn thread(id: &str, changes: Value) -> Value {
     let mut thread = json!({
         "id": id, "author": reviewer(5), "content_version": 2, "version": 5,
         "body": format!("body of {id}"),
@@ -38,7 +41,7 @@ pub(super) fn thread(id: &str, changes: Value) -> Value {
     thread
 }
 
-pub(super) fn parsed(thread: Value) -> ReviewComment {
+pub(crate) fn parsed(thread: Value) -> ReviewComment {
     serde_json::from_value(thread).unwrap()
 }
 
@@ -46,15 +49,15 @@ fn sent_in(first: u64, last: u64) -> Value {
     json!({"content_version": 2, "first": first, "last": last})
 }
 
-pub(super) fn submission(number: u64, user: u64, verdict: &str) -> Value {
+pub(crate) fn submission(number: u64, user: u64, verdict: &str) -> Value {
     json!({"number": number, "author": reviewer(user), "verdict": verdict, "threads": 1})
 }
 
-pub(super) fn ledger(submissions: Value, deleted: Value) -> ReviewLedger {
+pub(crate) fn ledger(submissions: Value, deleted: Value) -> ReviewLedger {
     serde_json::from_value(json!({"submissions": submissions, "deleted": deleted})).unwrap()
 }
 
-pub(super) fn review(threads: Vec<Value>, ledger: ReviewLedger) -> ReviewDoc {
+pub(crate) fn review(threads: Vec<Value>, ledger: ReviewLedger) -> ReviewDoc {
     let mut doc = test_support::doc();
     doc.comments = threads.into_iter().map(parsed).collect();
     doc.reviewers = None;
@@ -65,7 +68,11 @@ pub(super) fn review(threads: Vec<Value>, ledger: ReviewLedger) -> ReviewDoc {
 /// The submission numbers, `(thread, original)` pairs and deletion count after `since`.
 type Range<'a> = (Vec<u64>, Vec<(&'a str, Option<SentOriginal>)>, usize);
 fn range(doc: &ReviewDoc, since: Option<u64>) -> Range<'_> {
-    let range = sent_since(doc, since).unwrap();
+    let range = SubmissionRange {
+        after: since,
+        through: u64::MAX,
+    };
+    let range = sent_in_range(doc, range).unwrap();
     let threads = range.threads.iter();
     (
         range.submissions.iter().map(|s| s.number).collect(),
@@ -265,5 +272,53 @@ fn a_range_from_submission_zero_differs_from_everything() {
 
 #[test]
 fn a_review_without_a_ledger_has_no_range() {
-    assert_eq!(sent_since(&test_support::doc(), None), None);
+    let any = SubmissionRange::only(1);
+    assert_eq!(sent_in_range(&test_support::doc(), any), None);
+}
+
+/// A repeated notification is about its own submission, whatever was submitted since.
+#[test]
+fn a_range_of_one_submission_leaves_out_what_came_before_and_after() {
+    let doc = review(
+        vec![
+            thread("before", json!({"sent": sent_in(1, 1)})),
+            thread("new", json!({"sent": sent_in(2, 3)})),
+            thread("edited", json!({"sent": sent_in(1, 2)})),
+            thread(
+                "replied",
+                json!({"sent": sent_in(1, 3), "replies": [reply("r", reviewer(6), Some(2))]}),
+            ),
+            thread("reopened", json!({"sent": sent_in(1, 1), "reopened_in": 2})),
+            thread("after", json!({"sent": sent_in(3, 3)})),
+        ],
+        ledger(
+            json!([
+                submission(1, 5, "comment"),
+                submission(2, 5, "comment"),
+                submission(3, 5, "approve"),
+            ]),
+            json!([{"id": "x", "last_sent": 1}, {"id": "y", "last_sent": 2}, {"id": "z", "last_sent": 3}]),
+        ),
+    );
+    let sent = sent_in_range(&doc, SubmissionRange::only(2)).unwrap();
+    let threads: Vec<_> = sent.threads.iter().map(|t| (t.id, t.original)).collect();
+    assert_eq!(
+        threads,
+        [
+            ("new", Some(SentOriginal::New)),
+            ("edited", Some(SentOriginal::Edited)),
+            ("replied", None),
+            ("reopened", None),
+        ]
+    );
+    let numbers: Vec<_> = sent.submissions.iter().map(|s| s.number).collect();
+    assert_eq!((numbers, sent.deleted), (vec![2], 1));
+}
+
+/// Upgraded records can have a submission 0.
+#[test]
+fn a_range_of_only_submission_zero_has_just_that_one() {
+    let range = SubmissionRange::only(0);
+    assert!(range.contains(0) && !range.contains(1));
+    assert!(!SubmissionRange::only(1).contains(0));
 }

@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use history::AgentHistory;
 use serde::{Deserialize, Serialize};
 
-pub(super) mod history;
+pub(crate) mod history;
 
 /// The submitted part of a review.
 #[derive(Clone, Debug)]
@@ -22,19 +22,16 @@ pub struct AgentView {
     /// The threads `reviewers` selected, in the same order. With a ledger, every thread in which
     /// a reviewer submitted something, in the order of `ReviewDoc::comments`.
     pub threads: Vec<AgentThread>,
+    /// Whether a reviewer submitted anything, which can be only a verdict or a message.
+    pub ready: bool,
     /// Who submitted what. `None` for a review without a ledger.
-    pub(super) history: Option<AgentHistory>,
+    pub(crate) history: Option<AgentHistory>,
 }
 
 impl AgentView {
-    /// Whether a reviewer submitted anything, which can be only a verdict or a message.
-    pub(crate) fn has_feedback(&self) -> bool {
-        let history = self.history.as_ref();
-        self.has_prompt_feedback() || history.is_some_and(|history| !history.submissions.is_empty())
-    }
-
-    /// Whether the prompt text has something to say. It doesn't know submissions yet, and calls a
-    /// review without comments an approval, so it mustn't be sent for only a verdict or a message.
+    /// Whether the text that `wait` prints has something to say. It doesn't know submissions yet,
+    /// and calls a review without comments an approval, so it mustn't be printed for only a verdict
+    /// or a message.
     pub(crate) fn has_prompt_feedback(&self) -> bool {
         !self.threads.is_empty() || !self.reviewers.is_empty()
     }
@@ -115,12 +112,14 @@ pub fn agent_view(doc: &ReviewDoc) -> AgentView {
     let ledger = doc.ledger.as_ref();
     let mut view = AgentView {
         reviewers: Vec::new(),
+        ready: ledger.is_some_and(|ledger| !ledger.submissions.is_empty()),
         history: ledger.map(|ledger| AgentHistory::new(ledger, &threads)),
         threads,
     };
     for (ready, selected) in ready_selections(doc) {
         view.threads.extend(selected.into_iter().map(ready_thread));
         view.reviewers.push(ready.clone());
+        view.ready = true;
     }
     view
 }
@@ -381,9 +380,9 @@ mod tests {
         let mut doc = test_support::doc();
         doc.comments = vec![comment("mine", 5, false), comment("edited", 5, false)];
         select(&mut doc, 5, &[("mine", 2), ("edited", 2)]);
-        assert!(agents_can_see(&doc, "mine") && agent_view(&doc).has_feedback());
+        assert!(agents_can_see(&doc, "mine") && agent_view(&doc).ready);
         select(&mut doc, 5, &[("mine", 2), ("edited", 1)]);
-        assert!(!agents_can_see(&doc, "mine") && !agent_view(&doc).has_feedback());
+        assert!(!agents_can_see(&doc, "mine") && !agent_view(&doc).ready);
     }
 
     /// GitHub logins can change; the user id can't.

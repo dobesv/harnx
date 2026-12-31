@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Submitting a review that has a ledger: one request sends everything the reviewer hasn't sent
-//! yet, with a verdict and an optional message. Linked agents aren't notified yet.
+//! yet, with a verdict and an optional message, and tells the linked agents about it.
 
 mod check;
 
@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     auth::BrowserActor,
+    delivery::News,
     error::{Error, Result},
     model::ReviewTarget,
     plan_source::{PlanSource, PlanUrl},
@@ -100,8 +101,27 @@ const PLAN_CHANGED: Error = Error::new(
 
 impl ReviewStore {
     /// Submits what `actor` hasn't submitted yet, or finds the submission that an earlier request
-    /// with the same key made.
+    /// with the same key made. Agents linked to a pushed or plan review are told in the background.
+    ///
+    /// That includes a replay. The first request may have been saved without anyone noticing: when
+    /// the store can't confirm a write, the reviewer gets `review_unavailable` and agents get
+    /// nothing. Sessions that already have the prompt don't get another. It's best
+    /// effort for the others, see `Delivery::deliver_submission`.
     pub(super) async fn submit_unsent(
+        &self,
+        target: &ReviewTarget,
+        actor: &BrowserActor,
+        call: SubmitCall<'_>,
+    ) -> Result<Submitted> {
+        let submitted = self.save_submission(target, actor, call).await?;
+        if matches!(submitted.outcome, SubmitOutcome::Submitted) {
+            let news = News::Submission(submitted.submission.number);
+            self.deliver_submitted(&submitted.version, news);
+        }
+        Ok(submitted)
+    }
+
+    async fn save_submission(
         &self,
         target: &ReviewTarget,
         actor: &BrowserActor,

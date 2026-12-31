@@ -6,7 +6,10 @@
 
 use super::{push_plan_comment, Current};
 use crate::{
-    delivery::plan_quote::{has_quote, QUOTE_NOTICE},
+    delivery::{
+        cut::cut,
+        plan_quote::{has_quote, QUOTE_NOTICE},
+    },
     reviews::{agent_view::AgentThread, model::AnchorLocation, projection::MACHINE_BYTES},
 };
 use std::{collections::BTreeMap, fmt::Write as _};
@@ -16,21 +19,19 @@ use std::{collections::BTreeMap, fmt::Write as _};
 const MIN_COMMENT_BYTES: usize = 1024;
 /// Part of a comment's share its quote may use; the body is the reviewer's request.
 const QUOTE_SHARE_DIVISOR: usize = 4;
-/// Room kept for the marker that ends cut text.
-const CUT_MARKER_BYTES: usize = 64;
 
 pub(super) fn compact_plan_feedback(
-    head: String,
+    head: &str,
     comments: &[AgentThread],
     current: &BTreeMap<String, Current>,
     instructions: &str,
 ) -> String {
-    let mut text = head;
+    let mut text = head.to_owned();
     let _ = writeln!(
         text,
         "\n{} submitted comment(s), larger than 64 KiB together: long bodies and quotes are \
-         cut short. Read complete feedback with reviews_feedback using the exact arguments above \
-         before acting; it includes comments left out below.",
+         cut short. Read complete feedback with reviews_feedback as described above before \
+         acting; it includes comments left out below.",
         comments.len()
     );
     if comments.iter().any(has_quote) {
@@ -72,31 +73,10 @@ fn shortened(comment: &AgentThread, current: &BTreeMap<String, Current>, share: 
     piece
 }
 
-/// `text` if it fits in `max` bytes, else its start and a marker saying how much was cut.
-/// Text the marker wouldn't shorten stays whole.
-fn cut(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let mut end = max.saturating_sub(CUT_MARKER_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cut = format!(
-        "{}\n[cut short: {} more bytes in the review]",
-        &text[..end],
-        text.len() - end
-    );
-    if cut.len() < text.len() {
-        cut
-    } else {
-        text.to_owned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delivery::cut::CUT_MARKER_BYTES;
 
     fn comment(body: &str, quote: &str) -> AgentThread {
         serde_json::from_value(serde_json::json!({
@@ -151,7 +131,8 @@ mod tests {
         let none = BTreeMap::new();
         // With no room at all, the output is the head, the header, the "more" line and the
         // instructions; that measures the header.
-        let tiny = compact_plan_feedback("h".repeat(MACHINE_BYTES), &comments, &none, instructions);
+        let tiny =
+            compact_plan_feedback(&"h".repeat(MACHINE_BYTES), &comments, &none, instructions);
         let more = "\n... and 1 more\n";
         assert!(tiny.contains(more), "{tiny}");
         let header = tiny.len() - MACHINE_BYTES - more.len() - instructions.len();
@@ -159,27 +140,12 @@ mod tests {
         // line here would push the only comment out.
         let piece = shortened(&comments[0], &none, MIN_COMMENT_BYTES);
         let head = "h".repeat(MACHINE_BYTES - header - instructions.len() - piece.len());
-        let text = compact_plan_feedback(head, &comments, &none, instructions);
+        let text = compact_plan_feedback(&head, &comments, &none, instructions);
         assert_eq!(text.len(), MACHINE_BYTES);
         assert!(
             text.contains("comment_id: c0") && !text.contains(" more\n"),
             "{text}"
         );
         assert!(text.ends_with(instructions));
-    }
-
-    #[test]
-    fn cut_never_lengthens_text() {
-        let short = "x".repeat(CUT_MARKER_BYTES / 2);
-        assert_eq!(cut(&short, 1), short);
-    }
-
-    #[test]
-    fn cut_keeps_whole_characters_and_reports_the_rest() {
-        assert_eq!(cut("short", 10), "short");
-        let long = "é".repeat(100);
-        let text = cut(&long, CUT_MARKER_BYTES + 5);
-        assert!(text.starts_with("éé\n[cut short: 196 more bytes"), "{text}");
-        assert!(text.len() <= CUT_MARKER_BYTES + 5);
     }
 }

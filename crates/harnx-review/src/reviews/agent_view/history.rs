@@ -11,20 +11,20 @@ use crate::reviews::{
 use serde::Serialize;
 
 #[derive(Clone, Debug)]
-pub(in crate::reviews) struct AgentHistory {
+pub(crate) struct AgentHistory {
     /// Oldest first.
-    pub submissions: Vec<PublicSubmission>,
+    pub(in crate::reviews) submissions: Vec<PublicSubmission>,
     pub standing: Vec<AgentVerdict>,
 }
 
 /// A reviewer's standing verdict.
 #[derive(Clone, Debug, Serialize)]
-pub(in crate::reviews) struct AgentVerdict {
-    author: ReviewAuthor,
-    verdict: ReviewVerdict,
-    submission: u64,
+pub(crate) struct AgentVerdict {
+    pub author: ReviewAuthor,
+    pub verdict: ReviewVerdict,
+    pub submission: u64,
     /// How many of the reviewer's submitted comments are open.
-    open_threads: usize,
+    pub open_threads: usize,
     /// The plan text an approval was given for, if that's known.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_version: Option<String>,
