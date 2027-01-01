@@ -301,6 +301,65 @@ setup and a [Kubernetes example](review.md#kubernetes-deployment).
 
 For filesystem and shell execution in Kubernetes, deploy `harnx-k8s-sandbox-tools`. It manages isolated agent sandboxes dynamically via Kubernetes Agent Sandboxes. See [Kubernetes Sandbox Tool Gateway](../kubernetes-sandbox-tools.md).
 
+Where `harnx-fs-tools` does run against a broker with restricted accounts, such as on a
+workstation or VM, its `create_attachment` tool needs write access beyond what the other
+file tools use. Let its user subscribe to `_INBOX.>` for replies and publish on:
+
+| Subject | Used for |
+| --- | --- |
+| `$O.harnx_attachments.>` | The file's chunks and metadata |
+| `$JS.API.STREAM.INFO.OBJ_harnx_attachments` | Opening the object store |
+| `$JS.API.STREAM.MSG.GET.OBJ_harnx_attachments`, `$JS.API.DIRECT.GET.OBJ_harnx_attachments.>` | Looking for an earlier copy of the file |
+| `$JS.API.STREAM.CREATE.OBJ_harnx_attachments` | Creating the object store. Every call tries this first, even when it exists |
+
+These grants cover the whole object store, not one session's files. Whoever holds the
+credential can read and overwrite the attachments of every session.
+
+The rest are optional:
+
+- `$JS.API.STREAM.INFO.KV_harnx_sessions`, `$JS.API.STREAM.MSG.GET.KV_harnx_sessions` and
+  `$KV.harnx_sessions.*` together let the tool record that the session is active. It needs
+  all three, and the `harnx_sessions` bucket must already exist: these grants don't let the
+  tool create it. They aren't limited to activity records:
+  - `STREAM.MSG.GET` can read every record in the bucket, including all sessions'
+    metadata, even if you leave out the write grant.
+  - `$KV.harnx_sessions.*` can overwrite every record. NATS can't grant the activity
+    records alone: the keys look like `sessions/<storage key>/activity` and
+    `sessions/<storage key>/meta`, with no dots for a wildcard to match between.
+
+  For least privilege leave out all three. The file is still stored, but the server logs a
+  warning and attaching a file doesn't count as session activity.
+- `$JS.API.STREAM.PURGE.OBJ_harnx_attachments` lets the tool clear an older version's
+  chunks when it replaces one, for example after `nats object del` left a deletion record.
+  The cleanup is best-effort: if it fails, the old chunks can stay in the store. The grant
+  can also purge any or all attachments in the store.
+- `$JS.API.STREAM.UPDATE.OBJ_harnx_attachments` lets the tool raise the replica count of an
+  existing object store when `HARNX_NATS_REPLICAS` is higher. The grant allows any change to
+  the store's configuration. If the update fails, the server logs a warning and uses the
+  store as it is.
+
+NATS doesn't answer a refused request, so a missing grant shows up as a delay in the calls
+that would have used it. With the client's default timeouts, a test against a single local
+server measured these:
+
+| Missing | Extra time |
+| --- | --- |
+| All three session grants | 20 seconds |
+| Only `$KV.harnx_sessions.*` | 5 seconds |
+| `STREAM.CREATE`, on an existing store | 10 seconds |
+| `STREAM.MSG.GET` on the object store | 15 seconds |
+| `DIRECT.GET`, when the file isn't already stored | 10 seconds |
+| `STREAM.PURGE`, when there's an older version to clear | 10 seconds |
+| `STREAM.UPDATE`, when the replica count should be raised | 10 seconds |
+
+The file was stored in each of these cases. The session delays repeat on every call,
+because only a successful update is remembered: after one, the server doesn't update that
+session again for an hour.
+
+`HARNX_NATS_REPLICAS` is the replica count for an object store the tool creates. For an
+existing store with fewer replicas, the tool tries to raise it as described above. It never
+lowers the count.
+
 ### External MCP servers: harnx-mcp-bridge
 
 To use external Model Context Protocol (MCP) servers that communicate over stdio, run `harnx-mcp-bridge` in a container that installs the external MCP tool. `harnx-mcp-bridge` wraps the stdio process and exposes it as a native tool server on NATS within `HARNX_SERVER_SCOPE`.

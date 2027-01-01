@@ -14,6 +14,8 @@ use crate::message::{Message, MessageContent, MessageContentPart, MessageContent
 
 /// Prefix marking a content reference in `ImageUrl.url`.
 pub const CID_PREFIX: &str = "cid:";
+/// A multiple of three, so only the last chunk's base64 is padded.
+const BASE64_CHUNK_BYTES: usize = 48 * 1024;
 const MIME_METADATA_EXTENSION: &str = "mime";
 
 #[derive(Clone, Copy)]
@@ -301,6 +303,31 @@ pub fn cid_for_data_url_with_session(
     url.to_string()
 }
 
+/// [`cid_for_data_url_with_session`] of `data:<mime_type>;base64,<bytes>`,
+/// without holding the encoded copy of a large file in memory.
+pub fn cid_for_bytes_with_session(
+    session: &crate::cid_url::SessionRef,
+    mime_type: &str,
+    bytes: &[u8],
+) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("data:{mime_type};base64,"));
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(BASE64_CHUNK_BYTES) {
+        encoded.clear();
+        base64::engine::general_purpose::STANDARD.encode_string(chunk, &mut encoded);
+        hasher.update(&encoded);
+    }
+    let url = crate::cid_url::CidUrl::Media {
+        session: session.clone(),
+        hash: crate::crypto::hex_encode(&hasher.finalize()),
+    };
+    url.to_string()
+}
+
 pub fn collect_cid_refs(messages: &[Message]) -> Vec<String> {
     let mut refs = Vec::new();
     for message in messages {
@@ -336,6 +363,34 @@ mod tests {
 
     use crate::message::{ImageUrl, MessageRole};
     use crate::tool::{ToolCall, ToolResult};
+
+    #[test]
+    fn hashing_bytes_matches_hashing_their_data_url() {
+        use base64::Engine as _;
+
+        let session = crate::cid_url::SessionRef::new(None, "abc123".into()).unwrap();
+        for size in [
+            0,
+            1,
+            2,
+            3,
+            BASE64_CHUNK_BYTES - 1,
+            BASE64_CHUNK_BYTES,
+            BASE64_CHUNK_BYTES + 1,
+            3 * BASE64_CHUNK_BYTES + 2,
+        ] {
+            let bytes: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            assert_eq!(
+                cid_for_bytes_with_session(&session, "image/png", &bytes),
+                cid_for_data_url_with_session(
+                    &session,
+                    &format!("data:image/png;base64,{encoded}")
+                ),
+                "{size} bytes"
+            );
+        }
+    }
 
     #[test]
     fn attachment_cache_hit_without_expiry() {

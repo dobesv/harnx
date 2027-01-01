@@ -20,6 +20,7 @@ use_tools:
 - fs_ls
 - fs_grep
 - fs_find
+- fs_create_attachment
 - fetch_fetch_markdown
 - plans_add_note
 - plans_get_note

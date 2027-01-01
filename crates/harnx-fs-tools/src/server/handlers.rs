@@ -29,7 +29,9 @@ impl FsServer {
 
     pub(crate) fn progress_location_for_args(&self, tool: &str, args: &Value) -> Option<PathBuf> {
         match tool {
-            "read" | "ls" => validate_path(args.get("path")?.as_str()?, &self.allowlist).ok(),
+            "read" | "ls" | "create_attachment" => {
+                validate_path(args.get("path")?.as_str()?, &self.allowlist).ok()
+            }
             "write" | "write_attachment" | "write_bytes" | "edit" | "insert" | "re_replace" => {
                 validate_write_path(args.get("path")?.as_str()?, &self.allowlist).ok()
             }
@@ -48,6 +50,8 @@ impl FsServer {
         Self {
             allowlist: Arc::new(allowlist),
             attachment_resolver: None,
+            attachment_store: None,
+            invoking_session: None,
             sandbox_transport: false,
             history: Arc::new(HistoryManager::new()),
             repo_locks: Arc::new(Mutex::new(HashMap::new())),

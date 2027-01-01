@@ -68,6 +68,7 @@ Path lists can also come from `HARNX_TOOLS_ALLOW_READ`, `HARNX_TOOLS_ALLOW_WRITE
 - `read`: Read file contents with pagination, grep filtering, and truncation, discover structure with `view: "outline"`, or read one section/definition with `select`. Lines are prefixed with their number (`1: text`); pass `line_numbers: false` to omit them.
 - `write`: Create or overwrite a file. To copy attachment bytes (including binary), use `write_attachment`.
 - `write_attachment`: Copy exact bytes from a `cid:media:` attachment, or rendered Markdown from a `cid:plan:` URL, to a file. Creates or overwrites destination without text decoding.
+- `create_attachment`: Store the exact bytes of one file as an attachment of the calling session and return its `cid:` URL. See [Storing a file as an attachment](#storing-a-file-as-an-attachment).
 - `edit`: Perform exact-text replacement.
 - `insert`: Insert text at a line and column.
 - `re_replace`: Replace text using regular expressions.
@@ -425,6 +426,37 @@ and `cache_hit`. `fs_read --select 'Guide > Setup'` prints selected source;
 JSON adds `selected_id`, `complete` and `next_byte_offset` to ordinary read
 fields. The same result mapping applies through the MCP bridge and sandbox
 gateway. `help fs_read` lists the concise parameters and result fields.
+
+### Storing a file as an attachment
+
+`create_attachment(path, mime_type?)` stores a regular file of up to 100 MiB from
+under a readable path. The session comes from the caller's identity, never from an
+argument. The reply holds the `cid:` URL but none of the file's bytes, and scripts
+get `message`, `url`, `mime_type` and `size`.
+
+An explicit `mime_type` wins, except that a text type is refused for a file that
+isn't UTF-8. Otherwise the extension suggests the type, and the bytes can correct it:
+
+| Extension suggests | Bytes are UTF-8 | Bytes aren't UTF-8 |
+| --- | --- | --- |
+| a text type | that type | `application/octet-stream` |
+| a binary type | `text/plain` | that type |
+| nothing | `text/plain` | `application/octet-stream` |
+
+This keeps a TypeScript `.ts` file from being stored as video, but it also stores
+an all-ASCII binary with a binary extension, such as a text-only PDF, as
+`text/plain`. Pass `mime_type` for those.
+
+The tool needs the caller's session identity and a NATS connection, which it has when
+the server runs as a native toolset server. In the MCP modes it's listed but returns an
+error that starts "create_attachment needs the caller's session identity". With
+`--sandbox-transport` it isn't offered, and the Kubernetes sandbox gateway doesn't
+have it yet.
+
+[Attaching command output](../../docs/agents/tools.md#attaching-command-output) has a
+recipe for saving a command's output where this server can read it.
+[Deployment](../../docs/deployment/tools.md#filesystem-and-shell-tools-use-sandbox-gateway)
+lists the NATS permissions the tool needs.
 
 ### Attachment resolution
 

@@ -23,6 +23,7 @@ use_tools:
 - fs_ls
 - fs_grep
 - fs_find
+- fs_create_attachment
 - fetch_fetch_markdown
 - grep_grep_query
 - plans_add_note

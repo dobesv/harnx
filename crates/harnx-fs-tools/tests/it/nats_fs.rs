@@ -155,9 +155,19 @@ async fn invoke(
     tool: &str,
     args: Value,
 ) -> Result<ToolReply> {
+    invoke_with(client, instance_id, (tool, args), |_| {}).await
+}
+
+/// `invoke`, with a chance to set what a worker adds beside the arguments.
+async fn invoke_with(
+    client: &async_nats::Client,
+    instance_id: &ServerScope,
+    (tool, args): (&str, Value),
+    prepare: impl FnOnce(&mut ToolRequest),
+) -> Result<ToolReply> {
     let request_id = uuid::Uuid::new_v4();
     let call_id = format!("fs-{tool}-{request_id}");
-    let request = ToolRequest {
+    let mut request = ToolRequest {
         user_id: None,
         input_responses: None,
         request_state: None,
@@ -174,6 +184,7 @@ async fn invoke(
         capabilities: Default::default(),
         tool_round: None,
     };
+    prepare(&mut request);
     let message = client
         .request_with_headers(
             instance_id.tool_subject("____fs", tool),
@@ -195,7 +206,7 @@ fn assert_content_envelope(value: &Value) {
 async fn assert_registration(client: &async_nats::Client, instance_id: &ServerScope) -> Result<()> {
     let registration = wait_for_registration(client, instance_id).await?;
     assert_eq!(registration.server, "fs");
-    assert_eq!(registration.tools.len(), 10);
+    assert_eq!(registration.tools.len(), 11);
     let tool_hints: HashMap<_, _> = registration
         .tools
         .iter()
@@ -207,6 +218,7 @@ async fn assert_registration(client: &async_nats::Client, instance_id: &ServerSc
             ("read", true),
             ("write", false),
             ("write_attachment", false),
+            ("create_attachment", false),
             ("edit", false),
             ("insert", false),
             ("re_replace", false),
@@ -411,6 +423,7 @@ fn first_nats_client_url(dir: &std::path::Path) -> Option<String> {
 }
 
 mod attachment_host;
+mod create_attachment;
 mod image_budget;
 mod listing_budget;
 
@@ -419,9 +432,7 @@ async fn write_attachment_over_nats_preserves_binary_and_empty_media() -> Result
     use harnx_blob_store::media::{ensure_attachments_bucket, put_media};
     use harnx_core::cid_url::CidUrl;
 
-    let Some(host) = attachment_host::AttachmentHost::start().await? else {
-        return Ok(());
-    };
+    let host = attachment_host::AttachmentHost::start().await?;
     let store = ensure_attachments_bucket(&host.jetstream, 1).await?;
     let path = host.root.path().join("nested/image.png");
     for (hash, bytes) in [
@@ -441,9 +452,7 @@ async fn write_attachment_over_nats_writes_rendered_plan_markdown() -> Result<()
     use harnx_blob_store::plans::{create_document, serialize_plan, PlanDocument, PlanFrontMatter};
     use harnx_core::cid_url::CidUrl;
 
-    let Some(host) = attachment_host::AttachmentHost::start().await? else {
-        return Ok(());
-    };
+    let host = attachment_host::AttachmentHost::start().await?;
     let store = harnx_blob_store::ensure_plans_bucket(&host.jetstream, 1).await?;
     let url = CidUrl::parse("cid:plan:_temp/abcdef/attachment-test")?;
     let document = PlanDocument {
@@ -470,9 +479,7 @@ async fn write_attachment_over_nats_writes_rendered_plan_markdown() -> Result<()
 #[tokio::test(flavor = "multi_thread")]
 async fn write_attachment_over_nats_missing_media_is_recoverable_and_preserves_destination(
 ) -> Result<()> {
-    let Some(host) = attachment_host::AttachmentHost::start().await? else {
-        return Ok(());
-    };
+    let host = attachment_host::AttachmentHost::start().await?;
     harnx_blob_store::media::ensure_attachments_bucket(&host.jetstream, 1).await?;
     let path = host.root.path().join("existing.bin");
     std::fs::write(&path, b"\xfforiginal\0")?;

@@ -15,6 +15,7 @@ use_tools:
 - fs_ls
 - fs_grep
 - fs_find
+- fs_create_attachment
 - harnx_agent_session_history_read
 description: Feature design adversary — stress-tests whether designs are feasible, accessible (WCAG 2.1
   AA), appropriately scoped, and build on existing components. Challenges complexity, reuse, usability,

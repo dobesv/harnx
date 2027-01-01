@@ -19,6 +19,7 @@ glob = { workspace = true }
 harnx-blob-store = { path = "../harnx-blob-store" }
 harnx-core = { path = "../harnx-core" }
 harnx-git-history = { workspace = true }
+harnx-nats-common = { path = "../harnx-nats-common" }
 harnx-tool-allow = { path = "../harnx-tool-allow" }
 harnx-toolset = { path = "../harnx-toolset" }
 harnx-toolset-server = { path = "../harnx-toolset-server" }
@@ -36,7 +37,6 @@ rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 futures-util = { workspace = true }
-harnx-nats-common = { path = "../harnx-nats-common" }
 harnx-toolset-server = { path = "../harnx-toolset-server", features = ["test-support"] }
 harnx-test-bins = { path = "../harnx-test-bins" }
 reqwest = { workspace = true }

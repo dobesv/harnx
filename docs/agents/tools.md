@@ -225,6 +225,8 @@ The `harnx-attachment-tools` server provides tools for reading and storing NATS-
     ```
     `/tmp/x.png` must already exist in the script VFS. Server/package prefixes follow the tool's actual declaration; schemas without compatible `encoding` support don't advertise this idiom.
 
+The filesystem server's `create_attachment(path, mime_type?)` stores a file on disk instead, see [Attaching a file](#attaching-a-file).
+
 > **Note**: Agents list these tools in `use_tools` as `attachments_attachment_read` and `attachments_attachment_create`. The prefix (`attachments`) is the server's registered name, which by convention matches `tool_servers/attachments.yaml`.
 
 ### Session Metadata Tools
@@ -307,3 +309,38 @@ When a single preflight finds both an agent request and the hard threshold excee
 `attachment_create` stores content in the NATS object store and returns a `cid:` URL. By default, `encoding` is `"utf-8"`, preserving the text-only MIME type restriction. Set `encoding` to `"base64"` to create binary attachments with any MIME type; `content` must then be strict standard base64. Text MIME types require UTF-8 decoded bytes; charset parameters do not change how `attachment_read` decodes text. Non-UTF-8 files can be stored as `application/octet-stream`, but that binary type cannot be displayed by `attachment_read`.
 
 The 5 MiB decoded limit is a handler ceiling, not the effective transport limit. The complete JSON tool request must fit the broker's NATS `max_payload` (default 1 MiB). Base64 occupies `4 * ceil(decoded_bytes / 3)` bytes, leaving less than 768 KiB of binary capacity after request/header overhead with the default broker; script mode also reserves 1 KiB for the envelope. Exact capacity depends on the serialized request. Requests are not chunked or offloaded before dispatch. A 5 MiB binary attachment needs 6,990,508 base64 bytes plus overhead, so requires a higher broker limit (for example, 8 MiB). Script mode preflights request size and returns a recoverable error before dispatch; other NATS calls can fail at publish time. Invalid base64 and unsupported encoding values return clear tool errors.
+
+### Attaching a file
+
+`fs_create_attachment(path, mime_type?)` stores the exact bytes of one local file for the calling session and returns its `cid:` URL. Use it for a file that already exists, for binary files and for anything too large for `attachment_create`: the bytes never pass through the conversation or a tool request. The bundled agents that have both `fs_read` and `attachments_attachment_create` have it.
+
+```text
+fs_create_attachment(path="/repo/mockup.html")
+fs_create_attachment(path="/repo/dump.bin", mime_type="application/octet-stream")
+```
+
+Limits:
+
+- The path must be a regular file of at most 100 MiB that the filesystem server may read.
+- Without `mime_type`, the type comes from the file extension, corrected by whether the bytes are valid UTF-8. A binary format whose bytes all happen to be ASCII is therefore stored as `text/plain`, whatever its extension, so pass `mime_type` for such a file.
+- `attachment_read` can't display every stored type. Files such as archives and PDFs are stored intact, and `fs_write_attachment` copies them back to disk. An SVG image is shown as its XML source, not as a picture.
+- The tool needs a filesystem server connected to NATS. The Kubernetes sandbox gateway doesn't offer it yet.
+
+### Attaching command output
+
+`max_output_bytes` and the other output limits only shorten what a tool returns. They don't create an attachment. To keep a command's output, write it to a file that the filesystem server can read, then attach that file. Run this with a host shell tool such as `bash_exec`, with your command in place of `cmd`. Files written by the in-process `bash` script tool never reach the host.
+
+```bash
+set -o pipefail
+mkdir -p ~/.cache/harnx-attachment-staging
+d=$(mktemp -d ~/.cache/harnx-attachment-staging/XXXXXXXX) || exit
+cmd | tee "$d/stdout.txt"; rc=$?
+echo "$d/stdout.txt (exit $rc)"
+exit "$rc"
+```
+
+`tee` still shows the output. With `pipefail` and the final `exit`, the call reports the command's own exit status. Add `2>&1` before the pipe to include stderr. Pass the printed path to `fs_create_attachment`, then delete the directory the recipe created. Nothing else cleans it up, and command output may hold secrets.
+
+The recipe uses `~/.cache` because the bundled bash server can write there and the bundled filesystem server can read it (`--allow-dev-tools`). With your own allowlists, use any directory both servers can reach. The filesystem server can't read the bash server's temporary logs by default.
+
+If `~/.cache` doesn't exist, the recipe fails at `mkdir` on a sandboxed bash server: the sandbox skips paths that are missing when a command starts, and your home directory itself isn't writable. Run `mkdir -p ~/.cache` once in your own shell. The next command picks it up without a restart.

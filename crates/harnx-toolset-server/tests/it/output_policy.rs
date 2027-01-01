@@ -2,6 +2,7 @@
 //! attachment storage and the real `attachment_read` handler.
 
 mod excerpt;
+mod text_types;
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};

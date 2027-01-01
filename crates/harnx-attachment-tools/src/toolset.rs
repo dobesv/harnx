@@ -54,7 +54,12 @@ read in bounded pages. Binary content that is not a supported image type
 will return an error.
 ";
 
-const ATTACHMENT_CREATE_DESCRIPTION: &str = "Create an attachment in the NATS object store.
+const ATTACHMENT_CREATE_DESCRIPTION: &str =
+    "Create an attachment in the NATS object store from content passed in the call.
+
+To attach a file on disk, use the filesystem server's create_attachment tool
+(usually named fs_create_attachment) if you have it. It takes a path, so the
+file's bytes don't have to fit in the request.
 
 Returns the cid: URL for the created attachment. Optional encoding is 'utf-8'
 (default, text MIME types only) or 'base64' (strict base64 input, any MIME type).

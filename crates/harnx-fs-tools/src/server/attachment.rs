@@ -1,8 +1,15 @@
-use super::{internal_error, invalid_params, validate_write_path, FsServer, WriteAttachmentParams};
-use crate::script_result::ResultStyle;
+use super::{
+    format_size, internal_error, invalid_params, json, parse_arguments, validate_write_path,
+    CreateAttachmentParams, FsServer, Map, Value, WriteAttachmentParams,
+};
+use crate::script_result::{script_result, ResultStyle};
 use crate::AttachmentResolver;
-use harnx_core::{cid_url::CidUrl, safety::WRITE_MAX_BYTES};
-use rmcp::model::{CallToolResult, ErrorData};
+use harnx_blob_store::file_attachment::{FileUpload, StoreFileError, StoredFile};
+use harnx_blob_store::FileAttachmentStore;
+use harnx_core::cid_url::{CidUrl, SessionRef};
+use harnx_core::safety::WRITE_MAX_BYTES;
+use harnx_toolset::SessionRef as CallerSession;
+use rmcp::model::{CallToolResult, ContentBlock, ErrorData, Resource};
 use std::sync::Arc;
 
 impl FsServer {
@@ -37,4 +44,123 @@ impl FsServer {
             .map_err(|error| internal_error(error.to_string()))?;
         self.write_bytes_at(&params.path, &bytes, None, style).await
     }
+}
+
+pub(crate) const CREATE_ATTACHMENT_DESCRIPTION: &str = "Store the exact bytes of one local file (up to 100 MiB) as an attachment of this session and return its cid: URL. Use it for any file you want to share, link from a plan or pass to a sub-agent, including binary files: the bytes never pass through the conversation. mime_type is optional and otherwise comes from the file name and contents. Files must be under a readable path.
+
+To attach command output, save it to a file this server can read, attach that file, then delete it. With the bundled configs, run this with the host shell tool, such as bash_exec, replacing cmd:
+
+```bash
+set -o pipefail
+mkdir -p ~/.cache/harnx-attachment-staging
+d=$(mktemp -d ~/.cache/harnx-attachment-staging/XXXXXXXX) || exit
+cmd | tee \"$d/stdout.txt\"; rc=$?
+echo \"$d/stdout.txt (exit $rc)\"
+exit \"$rc\"
+```
+
+If mkdir fails because ~/.cache doesn't exist, ask the user to create it outside the sandbox. Add 2>&1 before the pipe to include stderr. Attach the printed path, then delete that directory: nothing else cleans it up, and output may hold secrets.";
+
+impl FsServer {
+    /// Configure the storage `create_attachment` writes to.
+    pub(crate) fn with_attachment_store(mut self, store: FileAttachmentStore) -> Self {
+        self.attachment_store = Some(store);
+        self
+    }
+
+    /// Bind this clone to the session a call came from. `create_attachment`
+    /// reports a missing or malformed identity.
+    pub(crate) fn with_invoking_session(mut self, session: Option<&CallerSession>) -> Self {
+        self.invoking_session = session.map(|session| {
+            SessionRef::new(session.agent.clone(), session.session_id.clone())
+                .map_err(|error| format!("{error:#}"))
+        });
+        self
+    }
+
+    pub(super) async fn invoke_attachment_tool(
+        &self,
+        tool: &str,
+        arguments: Option<Map<String, Value>>,
+        style: ResultStyle,
+    ) -> Result<CallToolResult, ErrorData> {
+        match tool {
+            "write_attachment" => {
+                let params = parse_arguments::<WriteAttachmentParams>(arguments)?;
+                self.write_attachment_impl(params, style).await
+            }
+            // A sandbox pod can never complete this, so there it is an unknown
+            // tool like any other it doesn't list.
+            "create_attachment" if !self.sandbox_transport_enabled() => {
+                let params = parse_arguments::<CreateAttachmentParams>(arguments)?;
+                self.create_attachment_impl(params, style).await
+            }
+            _ => Err(invalid_params(format!("unknown tool: {tool}"))),
+        }
+    }
+
+    async fn create_attachment_impl(
+        &self,
+        params: CreateAttachmentParams,
+        style: ResultStyle,
+    ) -> Result<CallToolResult, ErrorData> {
+        let session = match &self.invoking_session {
+            Some(Ok(session)) => session,
+            Some(Err(error)) => {
+                return Err(invalid_params(format!(
+                    "create_attachment can't use the caller's session identity: {error}"
+                )))
+            }
+            None => {
+                return Err(invalid_params(
+                    "create_attachment needs the caller's session identity, which direct MCP connections don't provide.",
+                ))
+            }
+        };
+        let store = self.attachment_store.as_ref().ok_or_else(|| {
+            internal_error(
+                "Attachment storage unavailable: this filesystem server has no NATS connection.",
+            )
+        })?;
+        let bytes = self
+            .read_regular_file(&params.path, WRITE_MAX_BYTES)
+            .await?;
+        let upload = FileUpload {
+            path: params.path.into(),
+            mime_type: params.mime_type,
+            bytes,
+        };
+        let stored = store
+            .store(session, upload)
+            .await
+            .map_err(|error| match error {
+                StoreFileError::Storage(_) => internal_error(error.to_string()),
+                _ => invalid_params(error.to_string()),
+            })?;
+        Ok(created_result(&stored, style))
+    }
+}
+
+fn created_result(stored: &StoredFile, style: ResultStyle) -> CallToolResult {
+    let url = stored.url.to_string();
+    let message = format!("Created attachment: {url}");
+    if style == ResultStyle::Script {
+        let fields = json!({
+            // The shell prints this verbatim, so it ends its own line.
+            "message": format!("{message}\n"),
+            "url": url,
+            "mime_type": stored.mime_type,
+            "size": stored.size,
+        });
+        return script_result(fields, message);
+    }
+    let link = Resource::new(url, "attachment").with_mime_type(stored.mime_type.clone());
+    CallToolResult::success(vec![
+        ContentBlock::text(format!(
+            "{message} ({}, {})",
+            stored.mime_type,
+            format_size(stored.size)
+        )),
+        ContentBlock::resource_link(link),
+    ])
 }

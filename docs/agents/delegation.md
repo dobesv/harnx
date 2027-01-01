@@ -372,6 +372,6 @@ Harnx validates each URL before launching the sub-agent turn and drops duplicate
 
 Agents and sub-agents should return canonical `cid:` URLs when producing files, reports, or plans:
 
-1. **Create media attachments**: Call `attachment_create(content, mime_type, encoding?)` to store text payloads (markdown summaries, logs, JSON reports) in NATS Object Storage (`harnx_attachments`). For binary payloads, pass `encoding: "base64"`. The tool returns a canonical `cid:media:<agent>/<session-id>/<hash>` URL.
+1. **Create media attachments**: Call `attachment_create(content, mime_type, encoding?)` to store text payloads (markdown summaries, logs, JSON reports) in NATS Object Storage (`harnx_attachments`). For binary payloads, pass `encoding: "base64"`. For a file on disk, call `fs_create_attachment(path)` where the agent has it (see [Attaching a file](tools.md#attaching-a-file)). Each tool returns a canonical `cid:media:<agent>/<session-id>/<hash>` URL.
 2. **Create or update plans**: Call `plans_add_plan`, `plans_add_task`, or `plans_add_note` to record structured planning items. The tools return and accept canonical `cid:plan:<agent>/<session-id>/<slug>` URLs.
 3. **Return the URL**: Return the canonical `cid:` URL in the final response. Parent agents, sub-agents, or users can read the content with `attachment_read`, inspect it with `harnx dump attachment <url>`, or open it in the default system viewer with `harnx open attachment <url>`.

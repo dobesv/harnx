@@ -43,8 +43,9 @@ its exact meaning depends on the tool server:
 
 Bash attaches an observation after `exec`, `spawn`, `wait`, `terminate`,
 `rollback_file`, and template calls; `read_exec_log` does not attach one.
-Filesystem `read`, `write`, `edit`, `insert`, `re_replace`, `ls`, `grep`,
-`find`, and `rollback_file` calls attach one. Observing after execution is
+Filesystem `read`, `write`, `write_attachment`, `create_attachment`, `edit`,
+`insert`, `re_replace`, `ls`, `grep`, `find`, and `rollback_file` calls attach
+one. Observing after execution is
 important: a bash `exec` that checks out another branch reports the new branch.
 Repository and branch fields are present only if the effective target is in a
 Git worktree; a detached worktree has no symbolic branch.

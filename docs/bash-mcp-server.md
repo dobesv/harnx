@@ -127,7 +127,7 @@ before porting a script written for the map form.
 
 `spawn`, `status` and `wait` reject arguments they do not declare. In particular, `wait` no longer takes `timeout_secs` (use `seconds`), and a nested `wait` object does not either.
 
-Output filters (`head_lines`, `tail_lines`, `max_output_bytes`) shape the returned text across `exec`, `spawn` wait, `status`, `wait`, `read_exec_log`, and command templates. Per-line clipping is off by default across all bash tools and the in-process `bash` script tool, allowing long single lines to be returned in full subject to the byte cap and line window.
+Output filters (`head_lines`, `tail_lines`, `max_output_bytes`) shape the returned text across `exec`, `spawn` wait, `status`, `wait`, `read_exec_log`, and command templates. Per-line clipping is off by default across all bash tools and the in-process `bash` script tool, allowing long single lines to be returned in full subject to the byte cap and line window. They don't create an attachment; to make one from the output, see [Attaching command output](agents/tools.md#attaching-command-output).
 
 ### Deadlines versus waits
 

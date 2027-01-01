@@ -163,7 +163,9 @@ fn validate_selection(params: &AttachmentReadParams) -> Result<(), String> {
 /// outline ID or path shown in a preview resolves when read back here.
 fn language(hint: Option<&str>, mime: &str, source: &str) -> Result<Format, String> {
     let base = crate::handlers::normalize_mime_base(mime);
-    if !crate::handlers::is_text_mime(&base) && harnx_structure::mime_format(&base).is_none() {
+    if !harnx_core::text_mime::is_text_mime_type(&base)
+        && harnx_structure::mime_format(&base).is_none()
+    {
         return Err(
             "Structural reads require a supported text attachment, not image or binary content"
                 .into(),

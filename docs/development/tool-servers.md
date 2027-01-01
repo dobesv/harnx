@@ -279,6 +279,20 @@ Native toolsets declare their tool categorization (`Read`, `Edit`, `Search`, `Ex
   - `Other` — uncategorized (time tools; subagent: `session_new`)
 - Add a test asserting expected kinds (see `harnx-fs-tools/src/toolset.rs:all_fs_tools_declare_correct_kind`)
 
+In `harnx-fs-tools`, adding a tool also requires updating `spec()` and
+`progress_patch()` (`crates/harnx-fs-tools/src/toolset.rs`),
+`FsServer::progress_location_for_args()`
+(`crates/harnx-fs-tools/src/server/handlers.rs`), and (if the target path
+uses an argument other than `path` or `repo_path`) `location_args()`
+(`crates/harnx-fs-tools/src/server/sandbox_transport.rs`). Each falls through
+silently to `None` or an empty map. Because `FsServer::observation_for_args()`
+calls `progress_location_for_args()`, omitting a tool there drops both progress
+locations and `dev.harnx.execution_context` observations.
+`all_fs_tools_declare_correct_kind` checks only `builtin_tool_specs()`, so
+tools appended in `FsToolset::tools()` need their own test asserting kind,
+progress, and observation (see `nats_create_attachment_reports_edit_progress_and_file_repository`
+in `crates/harnx-fs-tools/src/server/tests/create_attachment.rs`).
+
 **Non-goal:** Kind is presentation-only. Access control, rate limiting, or policy gating must not rely on `ToolKind` — a malicious MCP server can return any kind it wants.
 
 ### Coalescing repeated calls (`harnx:coalesce`)

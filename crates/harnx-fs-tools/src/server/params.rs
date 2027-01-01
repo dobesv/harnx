@@ -60,6 +60,18 @@ pub struct WriteAttachmentParams {
     pub url: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct CreateAttachmentParams {
+    /// Path to the regular file to store, up to 100 MiB. A relative path
+    /// resolves the same way as for read.
+    pub path: String,
+    /// MIME type to record, for example text/html. Omit to choose it from the
+    /// file name and contents. Text types need UTF-8 contents.
+    pub mime_type: Option<String>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
@@ -124,7 +136,7 @@ impl JsonSchema for ReadFileParams {
                 ("grep", "Filter lines by regex pattern before returning.", grep),
                 ("head_lines", "Return only the first N lines. Prefer this over piping through head.", head_lines),
                 ("tail_lines", "Return only the last N lines. Prefer this over piping through tail.", tail_lines),
-                ("max_output_bytes", "Truncate output to at most this many bytes.", max_output_bytes),
+                ("max_output_bytes", "Truncate output to at most this many bytes. This only limits the reply; it doesn't create an attachment.", max_output_bytes),
                 ("line_numbers", "Prefix each line with its number. Defaults to true, and to false when called from a bash script.", line_numbers),
                 ("view", "content (default) or outline for Markdown, Rust, TypeScript/TSX, Python, JSON, YAML, NDJSON or mixed prose/JSON. Outline offset/limit page entries.", view),
                 ("select", "Read a section/definition by outline ID, qualified path or unique name. JSON/YAML use exact JSON Pointers: /key/0; YAML starts with /document_index. Empty string selects root. Escape ~ as ~0 and / as ~1; IDs disambiguate duplicate keys.", select),

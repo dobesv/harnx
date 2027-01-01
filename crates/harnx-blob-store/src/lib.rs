@@ -2,6 +2,7 @@
 //!
 //! This crate provides data access for `cid:` URLs over NATS:
 //! - Media object store operations
+//! - Storing a local file as media (`file_attachment`)
 //! - Plans document models and revision-CAS KV operations
 //! - Plan document markdown rendering (`render`)
 //! - GitHub pull request watch records (`pr_watches`)
@@ -20,6 +21,7 @@
 
 mod activity;
 mod delete;
+pub mod file_attachment;
 mod kv_bucket;
 mod limits;
 pub mod media;
@@ -29,6 +31,7 @@ mod resolve;
 
 pub use activity::{touch_activity, ActivityGuard};
 pub use delete::delete_owner;
+pub use file_attachment::FileAttachmentStore;
 pub use limits::BlobTooLarge;
 pub use media::{
     ensure_attachments_bucket as create_or_open_attachments_bucket, get_media,

@@ -383,3 +383,6 @@ async fn missing_binding_uses_effective_sandbox_toolset_name() -> Result<()> {
 
 #[path = "proxy/attachment_write.rs"]
 mod attachment_write;
+
+#[path = "proxy/attachment_create.rs"]
+mod attachment_create;

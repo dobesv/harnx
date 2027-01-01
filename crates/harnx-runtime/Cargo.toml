@@ -94,10 +94,12 @@ arboard = { workspace = true }
 crc32fast = "1"
 harnx-claude-hook-tools = { path = "../harnx-claude-hook-tools" }
 harnx-attachment-tools = { path = "../harnx-attachment-tools" }
+harnx-fs-tools = { path = "../harnx-fs-tools" }
 harnx-grep-tools = { path = "../harnx-grep-tools" }
 harnx-test-bins = { path = "../harnx-test-bins" }
 harnx-telemetry = { workspace = true, features = ["testing"] }
 harnx-time-tools = { path = "../harnx-time-tools" }
+harnx-tool-allow = { path = "../harnx-tool-allow" }
 insta = { workspace = true, features = ["yaml"] }
 metrics-util = { workspace = true }
 opentelemetry = { workspace = true }

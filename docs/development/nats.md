@@ -135,6 +135,19 @@ Any other `STREAM.INFO` that races a stream's creation has the same gap and
 waits the client's full timeout. Bound it the same way if it can run while
 another process creates the stream.
 
+### Refused requests go unanswered
+
+On a restricted NATS account, a JetStream or KV request published without
+permission gets no reply either, so a missing grant shows up as a client request
+timeout instead of a fast permission error. Best-effort operations can even
+succeed with extra latency while the missing grant goes unnoticed (see the
+measured delays for `create_attachment` in
+[Deployment](../deployment/tools.md#filesystem-and-shell-tools-use-sandbox-gateway)).
+In tests against a restricted broker, watch `async_nats::Event::ServerError`
+through `ConnectOptions::event_callback` to detect refused publishes directly
+(`crates/harnx-blob-store/tests/it/nats_restricted_account.rs`,
+`crates/harnx-a2a-server/tests/it/operations/permissions.rs`).
+
 ### Reading KV state that was just written
 
 async-nats creates every KV bucket with `allow_direct`, so `kv::Store::get`

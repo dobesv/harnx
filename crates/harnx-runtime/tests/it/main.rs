@@ -35,6 +35,7 @@ mod nats_connect;
 mod nats_control;
 mod nats_deadline_admission;
 mod nats_event_fanout;
+mod nats_file_attachments;
 mod nats_fixed_admission;
 mod nats_interaction_decision;
 mod nats_lease;
