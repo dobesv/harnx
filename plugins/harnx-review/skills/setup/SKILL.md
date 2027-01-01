@@ -92,11 +92,27 @@ only if the user's own server entry lists them in `env_vars`. If the user sets
 any of them, show them the Codex entry in the plugin's `README.md`, two
 directories above this `SKILL.md`.
 
-Check it with `ls -l FILE` outside the sandbox, since a sandbox may hide it.
-That shows whether the file exists and its mode without reading it. If the mode
-isn't `-rw-------`, offer to run `chmod 600 FILE`.
+Check it with `ls -lL FILE` outside the sandbox, since a sandbox may hide it.
+That shows whether the file exists and its mode without reading it, and follows
+a link to the file it points to. If the mode isn't `-rw-------`, offer to run
+`chmod 600 FILE`.
 
-If the file doesn't exist, ask the user to create it in their own terminal:
+If the file doesn't exist, ask whether the user already keeps a token file for
+harnx-review somewhere else, as someone who runs it with harnx may. Don't look
+for one yourself. To use that file, the user does one of these in their own
+terminal, with its path as `TOKEN_FILE`:
+
+- link the default path to it. On Linux:
+
+  ```sh
+  mkdir -p ~/.config/harnx-review
+  ln -s TOKEN_FILE ~/.config/harnx-review/github-token
+  ```
+
+- set `HARNX_REVIEW_GITHUB_TOKEN_FILE` to its path in the environment the
+  harness is started with.
+
+Otherwise, ask the user to create the file in their own terminal:
 
 1. Make a GitHub personal access token at
    https://github.com/settings/personal-access-tokens. It needs read access to
@@ -129,8 +145,9 @@ Skip the restart if you changed nothing in steps 1 to 3 and the tools are
 there. Otherwise ask the user to reconnect the server, since it looks for
 the review page, the token and the plan directory only when it starts:
 
-- Claude Code: run `/mcp`, choose the `harnx-review` server and reconnect it. If
-  it isn't listed, or `PATH` changed, restart Claude Code.
+- Claude Code: run `/mcp`, choose the plugin's server, listed as
+  `plugin:harnx-review:harnx-review`, and reconnect it. If it isn't listed, or
+  `PATH` changed, restart Claude Code.
 - Codex: restart Codex.
 
 Then call `reviews_feedback` for a review that doesn't exist:
@@ -143,7 +160,7 @@ Then call `reviews_feedback` for a review that doesn't exist:
 | --- | --- |
 | `session_not_linked` | The server runs and GitHub accepted the token. This is the answer you want. |
 | `initializing` | The server is still starting. Call it again after a few seconds. |
-| `github_token_unavailable` | The server can't read the token file. The message has the path it uses. Go back to step 2. |
+| `github_token_unavailable` | The server can't read the token file. Go back to step 2. The message names the default path. If it names no path, the program is older than this plugin and has no default: replace it as in step 1, then reconnect the server. |
 | `github_identity_failed` | GitHub rejected the token or didn't answer. The user should check the token and the network, then reconnect the server. |
 | The tool is missing | The server didn't start. Go back to step 1, then ask the user what the harness shows for it. |
 

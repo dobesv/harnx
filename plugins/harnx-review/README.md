@@ -38,13 +38,18 @@ Setup asks before it changes anything outside your project.
 1. It installs `harnx-review` and its review page with
    [`scripts/install.sh`](scripts/install.sh), and checks that both are there.
 2. It checks that your GitHub token file exists. You create the token and save
-   it yourself; the agent never reads it.
+   it yourself; the agent never reads it. If you already keep a token file for
+   harnx-review somewhere else, link the default path to it or set
+   `HARNX_REVIEW_GITHUB_TOKEN_FILE`, as under
+   [Defaults and how to change them](#defaults-and-how-to-change-them).
 3. In Claude Code, it offers to create `~/.claude/plans`, so that plan mode's
    plans can be reviewed.
 4. It has you restart the server and checks that it answers.
 5. It checks that sandboxed commands can read the review store, and proposes
-   read access when they can't. The agent must not have write access: the server
-   runs outside the sandbox and is the only writer.
+   read access when they can't. In Claude Code, that is the store's path in
+   `sandbox.filesystem.allowRead` in `~/.claude/settings.json`. The agent must
+   not have write access: the server runs outside the sandbox and is the only
+   writer.
 
 ## The install script
 
@@ -108,7 +113,8 @@ On Linux, the first two follow `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
 
 In Claude Code, the server gets the environment Claude Code was started with, so
 you can set the variables there. To change the options, disable the plugin's
-server in `/mcp` and add your own:
+server in `/mcp`, where it is listed as `plugin:harnx-review:harnx-review`, and
+add your own:
 
 ```sh
 claude mcp add --scope user harnx-review -- \
