@@ -23,6 +23,7 @@ use_tools:
 - fs_ls
 - fs_grep
 - fs_find
+- fs_create_attachment
 - fetch_fetch_markdown
 - grep_grep_query
 - plans_add_note
@@ -154,7 +155,7 @@ For research, a boundary is the point where the findings for one question are sa
 {% else %}
 ## Local environment Workflow
 
-You work locally with the filesystem and shell tools. The repository under investigation is the current working directory; don't scan parent directories, sibling paths or other locations for one, and investigate a different path only when the user names it. Don't modify any files.
+You work locally with the filesystem and shell tools. The repository under investigation is the current working directory; don't scan parent directories, sibling paths or other locations for one, and investigate a different path only when the user names it. Don't modify repository files. Temporary files outside the repository are fine; delete them when done.
 {% endif %}
 
 

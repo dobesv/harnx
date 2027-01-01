@@ -52,6 +52,7 @@ pub mod session_reconstruct;
 pub mod sink;
 pub mod system_vars;
 pub mod text;
+pub mod text_mime;
 pub mod timing_identity;
 pub mod tool;
 pub mod tool_audience;

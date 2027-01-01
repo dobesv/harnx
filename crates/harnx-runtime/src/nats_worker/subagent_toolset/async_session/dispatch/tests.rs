@@ -237,6 +237,60 @@ async fn composed_plan_text_and_image_attachments_match_prompt_composer_and_repl
     Ok(())
 }
 
+/// An HTML file stored by the fs server's `create_attachment` reaches the
+/// child as a line in its prompt, and that URL opens with `attachment_read`.
+#[tokio::test]
+async fn html_file_attachment_reaches_the_child_as_a_readable_reference() -> Result<()> {
+    use harnx_attachment_tools::handlers::{attachment_read, AttachmentReadParams};
+    use harnx_toolset::Toolset as _;
+
+    let mut f =
+        Fixture::new(json!({"message": "review it", "session_id": "html-child", "wait": {}}))
+            .await?;
+    let dir = tempfile::tempdir()?;
+    let page = dir.path().join("page.html");
+    std::fs::write(&page, "<!doctype html><p>Crème brûlée</p>\n")?;
+    let mut allowlist = harnx_tool_allow::ResolvedAllowlist::new();
+    allowlist.insert_rwx(dir.path());
+    let fs = harnx_fs_tools::FsToolset::new(allowlist)
+        .with_attachment_store(harnx_blob_store::FileAttachmentStore::new(f.js.clone(), 1));
+    let created = fs
+        .invoke_with_context(harnx_toolset::ToolInvocation {
+            tool: "create_attachment".into(),
+            args: json!({"path": page}),
+            context: ToolInvocationContext {
+                invoking_session: Some(harnx_toolset::SessionRef {
+                    agent: Some("parent".into()),
+                    session_id: "source".into(),
+                }),
+                ..Default::default()
+            },
+            cancel: CancellationToken::new(),
+        })
+        .await?;
+    let url = created["content"][1]["uri"]
+        .as_str()
+        .context("resource link")?
+        .to_owned();
+
+    f.request.args["attachments"] = json!([url]);
+    let (receipt, _) = f.send().await?;
+    let entries = f.events(&receipt.handle.session_id).await?;
+    let harnx_core::session::SessionLogEntry::Message { content, .. } = &entries[0].1 else {
+        panic!("the child's first entry is its prompt: {:?}", entries[0].1);
+    };
+    let harnx_core::message::MessageContent::Text(prompt) = content else {
+        panic!("an HTML file is not an image part: {content:?}");
+    };
+    assert!(prompt.lines().any(|line| line.ends_with(&url)), "{prompt}");
+
+    let params: AttachmentReadParams = serde_json::from_value(json!({"url": url}))?;
+    let read = attachment_read(&f.js, params, Default::default()).await?;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+    assert!(serde_json::to_string(&read)?.contains("Crème brûlée"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn broker_activation_rejection_returns_recoverable_handle_then_exact_replay_repairs(
 ) -> Result<()> {

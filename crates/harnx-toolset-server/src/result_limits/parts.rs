@@ -2,6 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use harnx_core::cid_url::CidUrl;
+use harnx_core::text_mime::is_text_mime_type;
 use harnx_core::tool_audience::is_user_only_block;
 use serde_json::{json, Value};
 
@@ -10,6 +11,8 @@ use super::{
     serialized_len, Normalization,
 };
 use crate::output_policy::ResultShape;
+
+const OCTET_STREAM: &str = "application/octet-stream";
 
 #[derive(Clone)]
 struct ContentPart {
@@ -80,14 +83,14 @@ impl ContentPart {
         Some((encoded, bytes))
     }
 
-    fn link(&self, url: &CidUrl, mime: &str, size: usize) -> Value {
+    fn link(&self, url: &CidUrl, mime: &str, bytes: &[u8]) -> Value {
         let name = match self.kind {
             PartKind::Resource => "resource",
             _ => self.original["type"].as_str().unwrap_or("media"),
         };
-        let mut replacement = json!({"type": "resource_link", "uri": url.to_string(), "name": format!("{name} attachment"), "mimeType": mime, "size": size});
+        let mut replacement = json!({"type": "resource_link", "uri": url.to_string(), "name": format!("{name} attachment"), "mimeType": mime, "size": bytes.len()});
         if let Some(uri) = self.payload().get("uri").and_then(Value::as_str) {
-            let hint = recovery_hint(&url.to_string(), mime);
+            let hint = recovery_hint(&url.to_string(), readable_as(mime, bytes));
             replacement["description"] = Value::String(format!("Original resource: {uri}. {hint}"));
         }
         for field in ["annotations", "_meta"] {
@@ -97,6 +100,16 @@ impl ContentPart {
         }
         replacement
     }
+}
+
+/// The MIME type that says how `attachment_read` can show `bytes`. The
+/// declared type may claim text the bytes don't hold, and a text read of
+/// those fails.
+fn readable_as<'a>(declared: &'a str, bytes: &[u8]) -> &'a str {
+    if is_text_mime_type(declared) && std::str::from_utf8(bytes).is_err() {
+        return OCTET_STREAM;
+    }
+    declared
 }
 
 /// Whether [`replace_part`] will replace `original` within `budget`. It
@@ -167,7 +180,7 @@ impl BinaryPlan {
         let (encoded, bytes) = part.binary()?;
         let raw_resource =
             normalization.policy.shape == ResultShape::Raw && part.kind == PartKind::Resource;
-        let declared = part.declared_mime().unwrap_or("application/octet-stream");
+        let declared = part.declared_mime().unwrap_or(OCTET_STREAM);
         let (mime, url) = match raw_resource {
             true => {
                 let mime = raw_mime(&bytes);
@@ -184,7 +197,7 @@ impl BinaryPlan {
     }
 
     fn link(&self, part: &ContentPart) -> Value {
-        part.link(&self.url, &self.mime, self.bytes.len())
+        part.link(&self.url, &self.mime, &self.bytes)
     }
 }
 

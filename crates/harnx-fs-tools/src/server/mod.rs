@@ -44,6 +44,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 #[cfg(test)]
 mod allowlist_tests;
 mod attachment;
+pub(crate) use attachment::CREATE_ATTACHMENT_DESCRIPTION;
 mod handler;
 mod handlers;
 mod mutation_result;
@@ -51,6 +52,7 @@ mod overflow;
 mod params;
 mod ranked;
 mod ranking;
+mod regular_file;
 mod sandbox_transport;
 mod search_input;
 mod structural_read;
@@ -73,6 +75,10 @@ use crate::tool_templates;
 pub struct FsServer {
     allowlist: Arc<ResolvedAllowlist>,
     attachment_resolver: Option<Arc<dyn crate::AttachmentResolver>>,
+    attachment_store: Option<harnx_blob_store::FileAttachmentStore>,
+    /// The session a dispatch runs for. Only the per-call clone that
+    /// `with_invoking_session` makes has one.
+    invoking_session: Option<Result<harnx_core::cid_url::SessionRef, String>>,
     sandbox_transport: bool,
     history: Arc<HistoryManager>,
     repo_locks: Arc<Mutex<HashMap<PathBuf, Weak<RwLock<()>>>>>,

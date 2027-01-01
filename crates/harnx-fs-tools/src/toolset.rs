@@ -17,8 +17,9 @@ use rmcp::model::{CallToolResult, ErrorData, Tool};
 use rmcp::schemars::JsonSchema;
 use serde_json::{Map, Value};
 use std::path::Path;
-use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+mod attachments;
 
 tokio::task_local! {
     /// Native dispatch will finalize metadata and consume deferred result budgets.
@@ -26,7 +27,7 @@ tokio::task_local! {
 }
 
 /// Toolset exposing the filesystem tools (read, write, write_attachment,
-/// edit, insert, re_replace, ls, grep, find, rollback_file) backed by [`FsServer`].
+/// create_attachment, edit, insert, re_replace, ls, grep, find, rollback_file) backed by [`FsServer`].
 /// Wraps the shared handler logic so the same `*_impl` methods serve both the
 /// toolset path and the `--mcp-stdio` back-compat path.
 #[derive(Clone)]
@@ -42,23 +43,10 @@ impl FsToolset {
         }
     }
 
-    /// Use the same resolver for every dispatch through the shared filesystem server.
-    pub fn with_attachment_resolver(
-        mut self,
-        resolver: Arc<dyn crate::AttachmentResolver>,
-    ) -> Self {
-        self.server = self.server.with_attachment_resolver(resolver);
-        self
-    }
-
     /// Expose the private byte transport only on sandbox pod servers.
     pub fn with_sandbox_transport(mut self) -> Self {
         self.server = self.server.with_sandbox_transport();
         self
-    }
-
-    pub fn attachment_resolver(&self) -> Option<&Arc<dyn crate::AttachmentResolver>> {
-        self.server.attachment_resolver()
     }
 }
 
@@ -80,8 +68,8 @@ fn spec<T: JsonSchema + 'static>(
     // Determine kind based on tool name
     let kind = match name {
         "read" | "ls" => Some(ToolProgressKind::Read),
-        "write" | "write_attachment" | "write_bytes" | "edit" | "insert" | "re_replace"
-        | "rollback_file" => Some(ToolProgressKind::Edit),
+        "write" | "write_attachment" | "create_attachment" | "write_bytes" | "edit" | "insert"
+        | "re_replace" | "rollback_file" => Some(ToolProgressKind::Edit),
         "grep" | "find" => Some(ToolProgressKind::Search),
         _ => None,
     };
@@ -123,6 +111,7 @@ fn progress_patch(server: &FsServer, tool: &str, args: &Value) -> Option<ToolPro
             format!("Writing attachment to {path}"),
             ToolProgressKind::Edit,
         ),
+        "create_attachment" => (format!("Attaching {path}"), ToolProgressKind::Edit),
         "write_bytes" => (format!("Writing bytes to {path}"), ToolProgressKind::Edit),
         "grep" => (
             format!(
@@ -213,7 +202,9 @@ fn grep_locations(root: &Path, text: &str) -> Vec<ToolProgressLocation> {
         })
         .collect()
 }
-/// Canonical specifications for the filesystem tools.
+
+/// Canonical specifications for the filesystem tools every fs server offers,
+/// including the Kubernetes gateway.
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     vec![
         spec::<ReadFileParams>(
@@ -276,6 +267,8 @@ impl Toolset for FsToolset {
                 false,
                 tool_templates::WRITE_BYTES_CALL,
             ));
+        } else {
+            tools.push(attachments::create_attachment_spec());
         }
         tools
     }
@@ -306,10 +299,16 @@ impl Toolset for FsToolset {
         } else {
             ResultStyle::Model
         };
+        // The session comes only from the trusted invocation context, never
+        // from arguments, so each call gets its own clone of the server.
+        let server = self
+            .server
+            .clone()
+            .with_invoking_session(invocation.context.invoking_session.as_ref());
         let result = NATIVE_DISPATCH
             .scope(
                 (),
-                self.server.invoke_tool_value_presented(
+                server.invoke_tool_value_presented(
                     &invocation.tool,
                     invocation.args,
                     style,
@@ -339,6 +338,7 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use uuid::Uuid;
 
     struct TestDir(PathBuf);
@@ -447,7 +447,7 @@ mod tests {
 
     fn assert_tool_specs(toolset: &FsToolset) {
         let tools = toolset.tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for tool in tools {
             assert_eq!(
                 tool.read_only_hint,

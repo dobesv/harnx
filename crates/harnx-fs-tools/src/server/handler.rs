@@ -31,7 +31,7 @@ impl ServerHandler for FsServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Filesystem MCP server with read (text and local images), write, write_attachment, edit, insert, re_replace, listing, grep, and glob tools.",
+                "Filesystem MCP server with read (text and local images), write, edit, insert, re_replace, listing, grep, glob, and attachment tools.",
             )
     }
 
@@ -82,13 +82,7 @@ impl ServerHandler for FsServer {
                     .with_meta(make_tool_meta(tool_templates::ROLLBACK_FILE_CALL)),
             ];
 
-        if self.sandbox_transport_enabled() {
-            tools.push(
-                Tool::new("write_bytes", WRITE_BYTES_DESCRIPTION, Map::new())
-                    .with_input_schema::<WriteBytesParams>()
-                    .with_meta(make_tool_meta(tool_templates::WRITE_BYTES_CALL)),
-            );
-        }
+        tools.push(self.transport_dependent_tool());
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -104,9 +98,29 @@ impl ServerHandler for FsServer {
 }
 
 impl FsServer {
+    /// A sandbox pod has neither the caller's session nor NATS, so it offers
+    /// the gateway's byte transport in place of `create_attachment`.
+    fn transport_dependent_tool(&self) -> Tool {
+        if self.sandbox_transport_enabled() {
+            return Tool::new("write_bytes", WRITE_BYTES_DESCRIPTION, Map::new())
+                .with_input_schema::<WriteBytesParams>()
+                .with_meta(make_tool_meta(tool_templates::WRITE_BYTES_CALL));
+        }
+        Tool::new(
+            "create_attachment",
+            CREATE_ATTACHMENT_DESCRIPTION,
+            Map::new(),
+        )
+        .with_input_schema::<CreateAttachmentParams>()
+        .with_meta(make_tool_meta(tool_templates::CREATE_ATTACHMENT_CALL))
+    }
+
     fn tool_enabled(&self, tool: &str) -> bool {
         if tool == "write_bytes" {
             return self.sandbox_transport_enabled();
+        }
+        if tool == "create_attachment" {
+            return !self.sandbox_transport_enabled();
         }
         BUILTIN_TOOL_NAMES.contains(&tool)
     }
@@ -226,9 +240,8 @@ impl FsServer {
                 let params = parse_arguments::<WriteBytesParams>(arguments)?;
                 self.write_base64_impl(params).await
             }
-            "write_attachment" => {
-                let params = parse_arguments::<WriteAttachmentParams>(arguments)?;
-                self.write_attachment_impl(params, style).await
+            "write_attachment" | "create_attachment" => {
+                self.invoke_attachment_tool(tool, arguments, style).await
             }
             "edit" => {
                 let params = parse_arguments::<EditFileParams>(arguments)?;

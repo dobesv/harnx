@@ -135,7 +135,8 @@ async fn test_fs_server_list_tools() {
             "ls",
             "grep",
             "find",
-            "rollback_file"
+            "rollback_file",
+            "create_attachment"
         ]
     );
 

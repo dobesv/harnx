@@ -7,6 +7,7 @@ use harnx_blob_store::{media::AttachmentsBucket, media_cid_url, put_media, resol
 use harnx_core::cid_url::CidUrl;
 use harnx_core::crypto::hex_encode;
 use harnx_core::safety::{format_size, truncate_output, TruncateOpts};
+use harnx_core::text_mime::is_text_mime_type;
 use harnx_toolset_server::content::WithAudience;
 use rmcp::model::{CallToolResult, ContentBlock, Role};
 use serde::Deserialize;
@@ -22,26 +23,6 @@ pub(crate) const DEFAULT_BYTE_LIMIT: usize = harnx_core::safety::DEFAULT_MAX_BYT
 
 /// Image MIME types that return as image content blocks.
 const IMAGE_MIME_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
-
-/// Text-like MIME types that return as truncated text.
-const TEXT_MIME_TYPES: &[&str] = &[
-    "text/plain",
-    "text/markdown",
-    "text/html",
-    "text/csv",
-    "text/yaml",
-    "application/json",
-    "application/typescript",
-    "application/x-rust",
-    "application/x-python",
-    "application/xml",
-    "application/yaml",
-    "application/x-yaml",
-    "application/x-ndjson",
-    "application/ndjson",
-    "application/jsonl",
-    "application/x-jsonlines",
-];
 
 /// Parameters for `attachment_read`.
 #[derive(Debug, Deserialize)]
@@ -206,7 +187,7 @@ fn content_attachment_result(
         }
         return Ok(result);
     }
-    if is_text_mime(&normalized_mime) {
+    if is_text_mime_type(&normalized_mime) {
         // Dispatch to byte paging if byte selectors present, else line-based
         if has_byte {
             return byte_text_attachment_result(
@@ -501,13 +482,13 @@ fn attachment_mime_error(
     mime_type: &str,
     bytes: &[u8],
 ) -> Option<CallToolResult> {
-    if encoding.unwrap_or("utf-8") == "utf-8" && !is_text_mime(mime_type) {
+    if encoding.unwrap_or("utf-8") == "utf-8" && !is_text_mime_type(mime_type) {
         return Some(CallToolResult::error(vec![ContentBlock::text(format!(
             "attachment_create only accepts text MIME types; got {}",
             mime_type
         ))]));
     }
-    if is_text_mime(&normalize_mime_base(mime_type)) && std::str::from_utf8(bytes).is_err() {
+    if is_text_mime_type(mime_type) && std::str::from_utf8(bytes).is_err() {
         return Some(CallToolResult::error(vec![ContentBlock::text(format!(
             "attachment_create text MIME types require UTF-8 content; got {}",
             mime_type
@@ -530,12 +511,6 @@ fn create_success_result(url: &str, mime_type: &str, style: ResultStyle) -> Call
             ])
         }
     }
-}
-
-/// Check if a MIME type is text-like (suitable for text/block output).
-pub(crate) fn is_text_mime(mime: &str) -> bool {
-    let lower = mime.to_lowercase();
-    lower.starts_with("text/") || TEXT_MIME_TYPES.iter().any(|t| lower == *t)
 }
 
 /// Filter lines by regex pattern and truncate.
@@ -563,22 +538,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn text_mime_detection() {
-        for (mime, expected) in [
-            ("text/plain", true),
-            ("text/markdown", true),
-            ("application/json", true),
-            ("APPLICATION/JSON", true),
-            ("application/yaml", true),
-            ("application/x-yaml", true),
-            ("image/png", false),
-            ("application/octet-stream", false),
-        ] {
-            assert_eq!(is_text_mime(mime), expected, "{mime}");
-        }
-    }
-
-    #[test]
     fn image_mime_detection() {
         for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
             assert!(IMAGE_MIME_TYPES.contains(&mime), "{mime}");
@@ -596,7 +555,6 @@ mod tests {
             ("application/yaml; charset=utf-8", "application/yaml"),
         ] {
             assert_eq!(normalize_mime_base(mime), expected);
-            assert!(is_text_mime(&normalize_mime_base(mime)), "{mime}");
         }
     }
 

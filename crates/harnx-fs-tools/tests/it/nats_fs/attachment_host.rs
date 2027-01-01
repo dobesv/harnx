@@ -17,10 +17,10 @@ impl Drop for AttachmentHost {
 }
 
 impl AttachmentHost {
-    pub async fn start() -> Result<Option<Self>> {
-        let Some(nats) = harnx_test_bins::spawn_nats_server().await? else {
-            return Ok(None);
-        };
+    pub async fn start() -> Result<Self> {
+        let nats = harnx_test_bins::spawn_nats_server()
+            .await?
+            .context("nats-server required")?;
         let root = tempfile::tempdir()?;
         let scope = ServerScope::new();
         let client = async_nats::connect(nats.url()).await?;
@@ -42,7 +42,7 @@ impl AttachmentHost {
             }
             return Err(error);
         }
-        Ok(Some(host))
+        Ok(host)
     }
 
     pub async fn write_attachment(&self, path: &Path, url: &str) -> Result<Value> {

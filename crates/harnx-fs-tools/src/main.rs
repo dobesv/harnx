@@ -1,5 +1,6 @@
 //! harnx-fs-tools: Filesystem toolset server, with MCP stdio back-compat.
 
+use harnx_blob_store::FileAttachmentStore;
 use harnx_fs_tools::{FsToolset, NatsAttachmentResolver};
 use harnx_tool_allow::{resolve_allowlist, AllowEnv, AllowInputs, ResolvedAllowlist};
 use std::path::PathBuf;
@@ -26,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
 
     harnx_toolset_server::run_toolset_main_with_factory_and_http_options(
         move |client| {
-            let toolset = build_toolset(allowlist, client);
+            let toolset = build_toolset(allowlist, client)?;
             Ok(if sandbox_transport {
                 toolset.with_sandbox_transport()
             } else {
@@ -38,14 +39,19 @@ async fn main() -> anyhow::Result<()> {
     .await
 }
 
-fn build_toolset(allowlist: ResolvedAllowlist, client: Option<async_nats::Client>) -> FsToolset {
+fn build_toolset(
+    allowlist: ResolvedAllowlist,
+    client: Option<async_nats::Client>,
+) -> anyhow::Result<FsToolset> {
     let toolset = FsToolset::new(allowlist);
-    match client {
-        Some(client) => toolset.with_attachment_resolver(Arc::new(NatsAttachmentResolver::new(
-            async_nats::jetstream::new(client),
-        ))),
-        None => toolset,
-    }
+    let Some(client) = client else {
+        return Ok(toolset);
+    };
+    let jetstream = async_nats::jetstream::new(client);
+    let replicas = harnx_nats_common::connect::parse_replicas_env()?.unwrap_or(1);
+    Ok(toolset
+        .with_attachment_store(FileAttachmentStore::new(jetstream.clone(), replicas))
+        .with_attachment_resolver(Arc::new(NatsAttachmentResolver::new(jetstream))))
 }
 
 fn sandbox_http_options(enabled: bool) -> harnx_toolset_server::McpHttpOptions {
@@ -259,7 +265,7 @@ mod tests {
 
     #[test]
     fn mcp_toolset_has_no_attachment_resolver() {
-        let toolset = build_toolset(ResolvedAllowlist::new(), None);
+        let toolset = build_toolset(ResolvedAllowlist::new(), None).unwrap();
         assert!(toolset.attachment_resolver().is_none());
     }
 
@@ -269,7 +275,7 @@ mod tests {
             return Ok(());
         };
         let client = async_nats::connect(server.url()).await?;
-        let toolset = build_toolset(ResolvedAllowlist::new(), Some(client));
+        let toolset = build_toolset(ResolvedAllowlist::new(), Some(client))?;
         let resolver = toolset
             .attachment_resolver()
             .expect("NATS resolver configured");

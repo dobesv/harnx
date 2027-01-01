@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use harnx_core::text_mime::is_text_mime_type;
 use serde_json::Value;
 
 use super::{
@@ -12,20 +13,6 @@ use super::{
 use crate::output_policy::{OutputPolicy, ResultShape};
 
 const PLAIN: &str = "text/plain";
-/// MIME types `attachment_read` reads as text besides `text/*`.
-const READABLE: &[&str] = &[
-    "application/json",
-    "application/typescript",
-    "application/x-rust",
-    "application/x-python",
-    "application/xml",
-    "application/yaml",
-    "application/x-yaml",
-    "application/x-ndjson",
-    "application/ndjson",
-    "application/jsonl",
-    "application/x-jsonlines",
-];
 /// MIME types `attachment_read` can outline and `select` from.
 const STRUCTURED: &[&str] = &[
     "application/json",
@@ -54,7 +41,7 @@ pub fn text_mime(shape: ResultShape, declared: Option<&str>, text: &str) -> Stri
 
 fn auto_mime(declared: Option<&str>, text: &str) -> String {
     match declared {
-        Some(mime) if !is_plain(mime) && readable(mime) => mime.to_owned(),
+        Some(mime) if !is_plain(mime) && is_text_mime_type(mime) => mime.to_owned(),
         Some(mime) if !is_plain(mime) => PLAIN.to_owned(),
         _ => detected_mime(text).unwrap_or(PLAIN).to_owned(),
     }
@@ -76,11 +63,6 @@ fn is_plain(mime: &str) -> bool {
 fn base_mime(mime: &str) -> String {
     let base = mime.split(';').next().unwrap_or_default();
     base.trim().to_ascii_lowercase()
-}
-
-fn readable(mime: &str) -> bool {
-    let lower = base_mime(mime);
-    lower.starts_with("text/") || READABLE.contains(&lower.as_str())
 }
 
 /// The notice that heads an oversized result's preview. `subject` names what
@@ -111,7 +93,7 @@ pub fn recovery_hint(url: &str, mime: &str) -> String {
     if STRUCTURED.contains(&lower.as_str()) {
         return "Read it with attachment_read: view=outline, or select=<ID or path> for one part; grep for matching lines; offset/limit or byte_offset/byte_limit for ranges.".into();
     }
-    if readable(mime) {
+    if is_text_mime_type(mime) {
         return "Read it with attachment_read using grep, offset/limit (lines) or byte_offset/byte_limit.".into();
     }
     if lower.starts_with("image/") {
@@ -228,6 +210,19 @@ mod tests {
             text_mime(ResultShape::Auto, Some("text/csv"), json),
             "text/csv"
         );
+        for mime in [
+            "application/javascript",
+            "application/ld+json",
+            "application/problem+json; charset=utf-8",
+            "image/svg+xml",
+        ] {
+            assert_eq!(text_mime(ResultShape::Auto, Some(mime), json), mime);
+        }
+        // Not a MIME type, so the text can't be stored under it.
+        assert_eq!(
+            text_mime(ResultShape::Auto, Some("+json"), json),
+            "text/plain"
+        );
         assert_eq!(
             text_mime(ResultShape::Auto, Some("application/x-custom"), "x"),
             "text/plain"
@@ -247,8 +242,19 @@ mod tests {
     fn hints_only_name_operations_the_mime_supports() {
         let url = "cid:media:a/b/c";
         assert!(recovery_hint(url, "application/json").contains("select="));
-        let text = recovery_hint(url, "text/plain");
-        assert!(text.contains("grep") && !text.contains("select"), "{text}");
+        for mime in [
+            "text/plain",
+            "application/javascript",
+            "application/ld+json",
+            "image/svg+xml",
+        ] {
+            let text = recovery_hint(url, mime);
+            assert!(
+                text.contains("grep") && !text.contains("select") && !text.contains("image"),
+                "{mime}: {text}"
+            );
+        }
+        assert!(recovery_hint(url, "image/png").contains("as an image"));
         let binary = recovery_hint(url, "application/octet-stream");
         assert!(binary.contains("/attachments/cid:media:a/b/c"), "{binary}");
         assert!(!binary.contains("grep"), "{binary}");

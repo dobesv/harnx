@@ -16,6 +16,7 @@ futures-util = { workspace = true }
 harnx-core = { path = "../harnx-core" }
 harnx-nats-common = { path = "../harnx-nats-common" }
 log = { workspace = true }
+mime_guess = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }

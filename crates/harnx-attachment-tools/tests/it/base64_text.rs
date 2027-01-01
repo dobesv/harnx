@@ -27,6 +27,44 @@ async fn attachment_create_base64_rejects_non_utf8_text() {
 }
 
 #[tokio::test]
+async fn attachment_create_treats_javascript_json_and_svg_as_text() {
+    let Some(ctx) = TestContext::start().await else {
+        return;
+    };
+    for (mime, source) in [
+        ("image/svg+xml", "<svg><title>café</title></svg>"),
+        ("application/javascript", "export default 'café';"),
+        ("application/json; charset=utf-8", "{\"name\": \"café\"}"),
+    ] {
+        let created = ctx
+            .invoke(
+                "attachment_create",
+                json!({"content": source, "mime_type": mime}),
+                Some(tool_session()),
+            )
+            .await;
+        assert_eq!(created["isError"], false, "{mime}: {created}");
+        let url = first_text(&created)
+            .strip_prefix("Created attachment: ")
+            .unwrap();
+        let read = ctx
+            .invoke("attachment_read", json!({"url": url}), None)
+            .await;
+        assert_eq!(read["isError"], false, "{mime}: {read}");
+        assert!(first_text(&read).contains(source), "{mime}: {read}");
+
+        let rejected = ctx
+            .invoke(
+                "attachment_create",
+                json!({"content": STANDARD.encode(b"caf\xe9"), "mime_type": mime, "encoding": "base64"}),
+                Some(tool_session()),
+            )
+            .await;
+        assert_error_contains(&rejected, "text MIME types require UTF-8 content");
+    }
+}
+
+#[tokio::test]
 async fn attachment_create_base64_preserves_non_utf8_binary() {
     let Some(ctx) = TestContext::start().await else {
         return;

@@ -141,7 +141,7 @@ impl JsonSchema for ReadExecLogParams {
                 ("tail_lines", "Return only the last N lines.", tail_lines),
                 (
                     "max_output_bytes",
-                    "Truncate output to this many bytes. Per-line clipping is off by default; long lines are bounded by the byte cap and line window.",
+                    "Truncate output to this many bytes. This only limits the reply; it doesn't create an attachment. Per-line clipping is off by default; long lines are bounded by the byte cap and line window.",
                     max_output_bytes,
                 ),
                 (
@@ -290,7 +290,7 @@ impl WaitOptions {
         vec![
             ("head_lines", "Return only the first N lines of output. Prefer this over post-processing with head.", head_lines),
             ("tail_lines", "Return only the last N lines of output. Prefer this over post-processing with tail.", tail_lines),
-            ("max_output_bytes", "Truncate output to this many bytes. Per-line clipping is off by default; long lines are bounded by the byte cap and line window.", max_output_bytes),
+            ("max_output_bytes", "Truncate output to this many bytes. This only limits the reply; it doesn't create an attachment. Per-line clipping is off by default; long lines are bounded by the byte cap and line window.", max_output_bytes),
             ("on_overflow", "Model overflow: auto (default), head_tail, outline, error (fail instead of truncating, including scripts). Explicit selections disable auto; scripts retain streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline","error",null]})),
             ("grep", "Filter output lines by regex.", grep),
         ]

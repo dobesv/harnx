@@ -58,10 +58,11 @@ Harnx automatically manages the following JetStream resources:
   turns that on for an older bucket. A2A records keep permanent tombstones,
   since they are created with strict creates that only a standing marker
   stops from reviving a deleted record. Keys separate their
-  parts with `/`, not `.`, so a whole key is one subject token: a consumer
-  can't select one kind of key, such as every session's `meta`, and NATS never
-  filters on values. Session listings therefore read the whole bucket in one
-  pass (`store/listing.rs`) and filter in memory. The
+  parts with `/`, not `.`, so a whole key is one subject token: a consumer or
+  publish/subscribe permission rule can't select one kind of key, such as every
+  session's `meta` or `activity`, and NATS never filters on values. Session
+  listings therefore read the whole bucket in one pass (`store/listing.rs`) and
+  filter in memory. The
   `sessions/{storage_key}/read/{viewer}` key
   stores session-level unread state (see [Session Unread State](unread.md#session-unread-state)):
   - `viewer="default"` — the only viewer in current use; session-level (global) unread.

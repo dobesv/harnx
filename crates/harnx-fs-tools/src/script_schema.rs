@@ -39,6 +39,25 @@ pub(crate) fn write_attachment_tool(spec: ToolSpec) -> ToolSpec {
         ))
 }
 
+/// `create_attachment` prints the same confirmation line as the attachment
+/// server's own create tool.
+pub(crate) fn create_attachment_tool(spec: ToolSpec) -> ToolSpec {
+    spec.with_script_output(ScriptOutput {
+        stdout: Some("message".to_string()),
+        summary: Some("a confirmation line with the cid: URL".to_string()),
+        ..Default::default()
+    })
+    .with_output_schema(json!({
+        "type": "object",
+        "properties": {
+            "message": output_field("string", "the confirmation line with the cid: URL"),
+            "url": output_field("string", "the cid: URL of the stored file"),
+            "mime_type": output_field("string", "the MIME type stored with it"),
+            "size": output_field("integer", "the file size in bytes"),
+        }
+    }))
+}
+
 fn write_schema() -> Value {
     schema_with_diff("the change at the requested --diff level; absent when nothing changed or the file is not in a git repository")
 }
@@ -130,13 +149,17 @@ pub(crate) fn grep_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{builtin_tool_specs, FsToolset};
+    use crate::FsToolset;
     use harnx_tool_allow::ResolvedAllowlist;
     use harnx_toolset::{ToolInvocation, ToolInvocationContext, Toolset};
     use tokio_util::sync::CancellationToken;
 
+    fn tool_specs() -> Vec<ToolSpec> {
+        FsToolset::new(ResolvedAllowlist::new()).tools()
+    }
+
     fn declared(name: &str) -> Value {
-        builtin_tool_specs()
+        tool_specs()
             .into_iter()
             .find(|spec| spec.name == name)
             .and_then(|spec| spec.output_schema().cloned())
@@ -154,7 +177,7 @@ mod tests {
 
     #[test]
     fn mapped_tools_declare_their_fields() {
-        for spec in builtin_tool_specs() {
+        for spec in tool_specs() {
             let Some(output) = spec.script_output() else {
                 assert!(spec.output_schema().is_none(), "{}", spec.name);
                 continue;

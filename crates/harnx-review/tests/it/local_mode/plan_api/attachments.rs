@@ -211,3 +211,55 @@ async fn unreadable_attachment_store_lists_attachments_as_unavailable() {
     assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
     assert_eq!(body(response).await["error"], "attachment_unavailable");
 }
+
+/// `create_attachment` stores files through `FileAttachmentStore`, so what it stores must open
+/// in this preview like any other HTML attachment. The media type has no charset, and the
+/// response is the file's own bytes.
+#[tokio::test]
+async fn html_stored_from_a_file_opens_in_the_preview() {
+    use harnx_blob_store::file_attachment::FileUpload;
+    let fx = Fixture::start().await;
+    let page = "<!doctype html><meta charset=utf-8><p>Crème brûlée</p>\n".as_bytes();
+    let stored = harnx_blob_store::FileAttachmentStore::new(fx._f.js.clone(), 1)
+        .store(
+            &session(),
+            FileUpload {
+                path: "page.html".into(),
+                mime_type: None,
+                bytes: page.to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    let note = plan_cid(&session(), "review-me", PlanItem::Note("page".into()));
+    let content = plans::serialize_note(&plans::NoteDocument {
+        front: plans::NoteFrontMatter {
+            id: "page".into(),
+            summary: None,
+            author: None,
+            created_at: "2026-01-03T00:00:00Z".into(),
+            updated_at: None,
+        },
+        body: format!("See [the page]({}).\n", stored.url),
+    })
+    .unwrap();
+    plans::create_document(&fx.s.kv, &note, &content)
+        .await
+        .unwrap();
+    link(&fx.local, &fx.s.plan).await;
+
+    let view = fx.view().await;
+    let listed = attachment(&view, &stored.url);
+    assert_eq!(listed["eligible"], true, "{listed}");
+    let response = fx.fetch(&href_path(&view, &stored.url)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers[header::CONTENT_TYPE], "text/html");
+    assert_eq!(headers[header::CONTENT_DISPOSITION], "inline");
+    assert_eq!(
+        headers[header::CONTENT_SECURITY_POLICY],
+        "sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'none'"
+    );
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(&bytes[..], page);
+}
