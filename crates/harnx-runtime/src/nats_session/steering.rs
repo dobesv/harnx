@@ -17,28 +17,57 @@ impl NatsSession {
     /// join whose bound turn provably ended before this prompt's message was
     /// appended can never deliver — the append backstop refuses terminal
     /// invocations — so it is recovered by re-deciding instead of handing
-    /// back a dead invocation (issue #2672, review F1/M-A). External steering
-    /// keeps today's behavior.
+    /// back a dead invocation (issue #2672, review F1/M-A).
+    ///
+    /// This can't add a prompt twice. A row is only ever appended at the tail
+    /// of a snapshot that doesn't have it, and the binding only moves once a
+    /// snapshot shows the bound turn ended without the row, after which no
+    /// append under that turn can succeed.
+    ///
+    /// One state stays refused: the prompt reserved its own invocation, was
+    /// never appended, and the turn another prompt ran under that invocation
+    /// ended. The prompt's id is the invocation's id, and the log scan counts
+    /// a prompt under the invocation it's named after whatever its binding
+    /// says, so the binding can't take it elsewhere. Moving it to a new turn
+    /// is unsafe: attach repair can append its saved text under the new id while
+    /// a retry appends it under the old one. The old prompt's deadline timer can
+    /// also cancel the new turn.
     pub(super) async fn replay_prompt_admission(
         &self,
-        user_msg_id: &str,
+        prompt: ReplayedPrompt<'_>,
         saved: &InvocationAdmission,
-        content: Option<&MessageContent>,
     ) -> Result<String> {
-        if saved.invocation_id.as_str() != user_msg_id
-            && matches!(
-                self.admission_authority.as_ref(),
-                Some(AdmissionAuthority::Inherited { .. })
-            )
-        {
+        if self.may_leave_ended_turn(&prompt, saved) {
             if let Some(target) = self
-                .recover_undelivered_steering(user_msg_id, saved, content)
+                .recover_undelivered_steering(prompt.id, saved, prompt.content)
                 .await?
             {
                 return Ok(target);
             }
         }
         Ok(saved.invocation_id.as_str().to_owned())
+    }
+
+    /// Whether this caller may move the prompt off the invocation it joined.
+    /// An external caller may if it steers: one that doesn't never asked to
+    /// join a turn. The prompt of a fixed admission stays with its ticket,
+    /// whose owner decides what happens to it.
+    fn may_leave_ended_turn(
+        &self,
+        prompt: &ReplayedPrompt<'_>,
+        saved: &InvocationAdmission,
+    ) -> bool {
+        let joined = saved.invocation_id.as_str() != prompt.id;
+        let ticketed = saved
+            .fixed_ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.prompt_id() == prompt.id);
+        let allowed = match self.admission_authority {
+            Some(AdmissionAuthority::Inherited { .. }) => true,
+            Some(AdmissionAuthority::External { .. }) => prompt.steering,
+            None => false,
+        };
+        joined && !ticketed && allowed
     }
 
     /// Recover a steering join whose bound turn provably ended before this
@@ -108,6 +137,11 @@ impl NatsSession {
                 target: &target,
             })
             .await?;
+        log::info!(
+            "nats session: prompt {user_msg_id} left ended invocation {} for {bound} storage_key={}",
+            saved.invocation_id.as_str(),
+            self.storage_key
+        );
         Ok(Some(bound))
     }
 
@@ -337,6 +371,14 @@ impl std::fmt::Display for SteeredContentMismatch {
     }
 }
 impl std::error::Error for SteeredContentMismatch {}
+
+/// A prompt whose admission is already bound, delivered again.
+pub(super) struct ReplayedPrompt<'a> {
+    pub(super) id: &'a str,
+    /// This delivery may join an active turn.
+    pub(super) steering: bool,
+    pub(super) content: Option<&'a MessageContent>,
+}
 
 /// One steering delivery attempt. The fault field exists only in test builds;
 /// production callers always pass `Default::default()`.

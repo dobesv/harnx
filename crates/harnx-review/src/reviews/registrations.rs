@@ -170,6 +170,15 @@ impl Registrations {
         self.list_prefix(&Self::target_prefix(target)?).await
     }
 
+    /// The storage keys of the sessions linked to `target`, from every generation. Unlike
+    /// [`Self::list_for`] this reads no rows, so none can be left out because its read failed.
+    pub async fn sessions_for(&self, target: &ReviewTarget) -> Result<Vec<String>> {
+        let prefix = Self::target_prefix(target)?;
+        let keys = self.bucket.keys(&prefix).await?;
+        let sessions = keys.iter().filter_map(|key| key.strip_prefix(&prefix));
+        Ok(sessions.map(str::to_owned).collect())
+    }
+
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<Registration>> {
         let keys = self.bucket.keys(prefix).await?;
         let entries =

@@ -246,8 +246,10 @@ A submit opens a thread it reopens. It also opens one it adds text to, unless a 
 thread. Opening a thread settles another reviewer's pending reopening of it; otherwise that stays
 pending.
 
-Each submission to a pushed commit or a plan is sent to the linked agents, as best effort. A
-replay tries again for the agents that don't have the submission yet. See
+Each submission to a pushed commit or a plan is sent to the linked agents in the background. The
+response doesn't wait for that or say whether it worked. A failed send is tried again for a
+few minutes, unless the server stops. A replay also tries again, for the agents that don't
+have the submission yet. See
 [Submit delivery](../../../docs/deployment/review.md#submit-delivery-in-the-new-review-format).
 
 Ledger reviews add these fields. All of them are in every response that contains the review:

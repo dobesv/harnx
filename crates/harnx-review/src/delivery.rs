@@ -8,8 +8,9 @@
 //! Each session is prompted the way any external harnx client prompts one: the text is appended
 //! to the session's log under an admission id, then the session's worker is woken on its
 //! activation subject. A session whose worker is gone keeps the prompt in its log until a worker
-//! next picks the session up, as with any prompt. Delivery is best effort: failures are logged,
-//! never retried, and never fail the submit.
+//! next picks the session up, as with any prompt. Delivery never delays or fails the submit. In a
+//! review with a ledger, a failed send is tried again for a few minutes ([`notify`]). In others
+//! it's logged and not repeated, since the next submit sends everything again.
 
 use crate::{
     model::ReviewTarget,
@@ -17,22 +18,25 @@ use crate::{
     reviews::{
         agent_view::{agent_view, AgentThread, SubmittedReview},
         feedback::{feedback_revision, retrieval_args, retrieval_notice},
-        ledger::range::SubmissionRange,
         model::{AnchorLocation, ReviewAuthor, ReviewVersion},
         projection::{submitted_projection, MACHINE_BYTES},
         registrations::{Registration, Registrations, Route},
     },
 };
-use admission::{submission_admission_id, target_fields};
 use frame::commit_instructions;
 use harnx_session_delivery::{DeliveryOutcome, DeliveryRoute, DeliveryTarget, SessionDelivery};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, sync::Arc};
+use tokio::sync::Semaphore;
 
 mod admission;
 mod cut;
 mod fence;
 mod frame;
+mod line;
+mod notify;
+#[cfg(test)]
+mod notify_tests;
 #[cfg(test)]
 mod ordering_tests;
 mod outbox;
@@ -48,7 +52,7 @@ pub(crate) use submission::submissions_text;
 const ADMISSION_PREFIX: &str = "review-v1-";
 
 pub struct Delivery {
-    outbox: Box<dyn outbox::Outbox>,
+    outbox: Arc<dyn outbox::Outbox>,
     /// Prompt URLs use this instance's base, as browser responses do (`ReviewState::present`):
     /// the instance that stored them may be a local port that has since closed, or another
     /// deployment.
@@ -57,6 +61,12 @@ pub struct Delivery {
     /// comment was made. Only delivery tests run without one.
     plans: Option<Arc<dyn PlanSource>>,
     fence: fence::Fence,
+    /// The submissions on their way to each review's sessions, in order.
+    reviews: line::Lines,
+    /// The same for each session of each review.
+    sessions: line::Lines,
+    /// Shared by all tries to tell a session about a submission, whatever the review.
+    tries: Semaphore,
 }
 
 /// What to tell the linked sessions about.
@@ -68,6 +78,12 @@ pub(crate) enum News {
     Submission(u64),
 }
 
+/// A delivery whose place among those of its review is settled.
+enum Queued {
+    Selections(fence::Reserved),
+    Submission(notify::Submission),
+}
+
 /// Delivers `news` of `committed` in a background task. Only pushed and plan reviews are delivered;
 /// local and worktree reviews have no linked sessions.
 pub(crate) fn spawn(delivery: &Arc<Delivery>, committed: ReviewVersion, news: News) {
@@ -77,14 +93,14 @@ pub(crate) fn spawn(delivery: &Arc<Delivery>, committed: ReviewVersion, news: Ne
     ) {
         return;
     }
-    let Some(reserved) = delivery.reserve(&committed) else {
+    let Some(queued) = delivery.queue(&committed, news) else {
         return;
     };
     let delivery = Arc::clone(delivery);
-    tokio::spawn(async move { delivery.deliver_reserved(committed, news, reserved).await });
+    tokio::spawn(async move { delivery.deliver_queued(committed, queued).await });
 }
 
-/// The fence key of a delivered review's target, which also names it in logs.
+/// What names a delivered review's target in the fence, in the lines of submissions and in logs.
 fn target_label(target: &ReviewTarget) -> Option<String> {
     match target {
         ReviewTarget::Commit { repo_id, head_sha } => Some(format!("repo {repo_id} @ {head_sha}")),
@@ -114,35 +130,45 @@ impl Delivery {
         plans: Option<Arc<dyn PlanSource>>,
     ) -> Self {
         Self {
-            outbox,
+            outbox: outbox.into(),
             url_base,
             plans,
             fence: fence::Fence::default(),
+            reviews: line::Lines::default(),
+            sessions: line::Lines::default(),
+            tries: Semaphore::new(notify::TRIES_AT_ONCE),
         }
     }
 
-    /// Reserves the review's target in the fence before the task does anything else, so its
-    /// record outlives pruning while the task prepares its prompt.
-    fn reserve(&self, committed: &ReviewVersion) -> Option<fence::Reserved> {
-        target_label(&committed.review.target).map(|label| self.fence.reserve(&label))
+    /// Takes the delivery's place before its task does anything. Submissions then go out in the
+    /// order of these calls, and the fence's record outlives pruning while a task prepares its
+    /// prompt.
+    fn queue(&self, committed: &ReviewVersion, news: News) -> Option<Queued> {
+        let label = target_label(&committed.review.target)?;
+        Some(match news {
+            News::Selections => Queued::Selections(self.fence.reserve(&label)),
+            News::Submission(number) => {
+                let place = self.reviews.take_place(&label);
+                let outbox = Arc::clone(&self.outbox);
+                Queued::Submission(notify::Submission::new(number, &label, place, outbox))
+            }
+        })
     }
 
     #[cfg(test)]
     async fn deliver(&self, committed: ReviewVersion, news: News) {
-        if let Some(reserved) = self.reserve(&committed) {
-            self.deliver_reserved(committed, news, reserved).await;
+        if let Some(queued) = self.queue(&committed, news) {
+            self.deliver_queued(committed, queued).await;
         }
     }
 
-    async fn deliver_reserved(
-        &self,
-        committed: ReviewVersion,
-        news: News,
-        reserved: fence::Reserved,
-    ) {
-        if let News::Submission(number) = news {
-            return self.deliver_submission(committed, number, reserved).await;
-        }
+    async fn deliver_queued(&self, committed: ReviewVersion, queued: Queued) {
+        let reserved = match queued {
+            Queued::Selections(reserved) => reserved,
+            Queued::Submission(submission) => {
+                return self.deliver_submission(committed, submission).await;
+            }
+        };
         match committed.review.target.clone() {
             ReviewTarget::Commit { repo_id, head_sha } => {
                 self.deliver_commit(committed, reserved, repo_id, &head_sha)
@@ -190,39 +216,6 @@ impl Delivery {
         let revision = committed.revision;
         self.fenced_send(reserved, &committed, &text, |storage_key| {
             plan::plan_admission_id(plan_url, generation, revision, storage_key)
-        })
-        .await;
-    }
-
-    /// Sends what submission `number` sent, however many later ones already went out: each prompt
-    /// has only its own. No later prompt repeats it, so what fails here is only in
-    /// `reviews_feedback`, unless the reviewer sends the same submit again.
-    ///
-    /// A submission announced again keeps its admission id, so a session that already has the
-    /// prompt doesn't get another. That id can also be stuck: when a session's turn ends between
-    /// the admission of the prompt to it and the append, the append is refused, and so is every
-    /// later one under the same id.
-    async fn deliver_submission(
-        &self,
-        committed: ReviewVersion,
-        number: u64,
-        reserved: fence::Reserved,
-    ) {
-        let Some(target) = target_fields(&committed.review.target) else {
-            return;
-        };
-        let label = format!("submission {number} to {}", reserved.key());
-        let range = SubmissionRange::only(number);
-        let plans = self.plans.as_deref();
-        let Some(text) = submissions_text(&committed, &self.url_base, plans, range).await else {
-            eprintln!("harnx-review delivery failed: {label} can't be described");
-            return;
-        };
-        let _turn = reserved.turn().await;
-        let rows = self.outbox.linked(&committed.review.target).await;
-        let generation = &committed.review.generation;
-        self.send(&label, rows, generation, &text, |storage_key| {
-            submission_admission_id(&target, generation, number, storage_key)
         })
         .await;
     }
@@ -294,15 +287,11 @@ impl Delivery {
                         );
                     }
                 }
-                Ok(DeliveryOutcome::Missing) => eprintln!(
-                    "harnx-review delivery warning: {label} skipped session {} ({}): it no longer \
-                     exists",
-                    row.session_id, row.storage_key
-                ),
-                Ok(DeliveryOutcome::Recreated) => eprintln!(
-                    "harnx-review delivery warning: {label} skipped session {} ({}): it was deleted \
-                     and recreated since it linked, and has to link again",
-                    row.session_id, row.storage_key
+                Ok(outcome) => eprintln!(
+                    "harnx-review delivery warning: {label} skipped session {} ({}): {}",
+                    row.session_id,
+                    row.storage_key,
+                    gone(&outcome).unwrap_or_default()
                 ),
                 Err(error) => eprintln!(
                     "harnx-review delivery failed: {label} to session {} ({}): {error:#}",
@@ -311,6 +300,17 @@ impl Delivery {
             }
         }
         sent
+    }
+}
+
+/// Why a session can't get this prompt, now or later.
+fn gone(outcome: &DeliveryOutcome) -> Option<&'static str> {
+    match outcome {
+        DeliveryOutcome::Enqueued { .. } => None,
+        DeliveryOutcome::Missing => Some("it no longer exists"),
+        DeliveryOutcome::Recreated => {
+            Some("it was deleted and recreated since it linked, and has to link again")
+        }
     }
 }
 

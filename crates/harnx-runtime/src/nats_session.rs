@@ -1207,9 +1207,12 @@ impl NatsSession {
             .prompt_admission(&self.storage_key, user_msg_id)
             .await?
         {
-            return self
-                .replay_prompt_admission(user_msg_id, &saved, content)
-                .await;
+            let prompt = steering::ReplayedPrompt {
+                id: user_msg_id,
+                steering,
+                content,
+            };
+            return self.replay_prompt_admission(prompt, &saved).await;
         }
         let authority = self.admission_authority.as_ref().context(
             "execution admission requires explicit frontend authority or inherited run context",

@@ -874,6 +874,9 @@ Points the manifests depend on:
   link call during a redeploy can fail and the agent has to retry it.
   `terminationGracePeriodSeconds` (30 seconds by default) only bounds when Kubernetes kills
   the pod; raising it gives slow HTTP requests more time but doesn't extend the tool drain.
+  Prompts to linked sessions that are still being sent are dropped, see
+  [Submit delivery](#submit-delivery). That is logged only for reviews in the
+  [new format](#submit-delivery-in-the-new-review-format).
 - **Secret ownership.** `defaultMode: 0400` makes the mounted files readable only by their
   owner, root unless you set `fsGroup`. The image runs harnx-review as root; if you run it as
   another user, set `securityContext.fsGroup` and `defaultMode: 0440`, or the process can't read
@@ -1187,7 +1190,7 @@ same selection prompts nobody, and each committed revision is appended at most o
 session. Links from an earlier generation of the review, and sessions that no longer exist,
 are skipped, as are links made by an earlier session with the same id. A session that's
 already gone when delivery looks it up isn't created again; one deleted between that lookup
-and the append can be. Delivery is best effort and doesn't affect
+and the append can be. Delivery doesn't affect
 the Submit response: failures are logged to stderr and not retried.
 
 #### Submit delivery in the new review format
@@ -1202,16 +1205,41 @@ has only what that submission sent:
 - how many threads from other submissions are still open, and the `reviews_feedback` arguments
   that read everything.
 
-Prompts for one review are sent one at a time but can arrive out of order, and none replaces
-another, so `reviews_feedback` is authoritative. Commit and plan prompts over 64 KiB are both
-shortened: first the threads, then the messages. Threads that still don't fit are counted.
+None of these prompts replaces another. An instance sends a session the submissions to a review in
+the order it saved them. Prompts for submissions saved at the same moment or by different instances,
+and repeated ones, can arrive out of order, so `reviews_feedback` is authoritative. Commit and plan
+prompts over 64 KiB are both shortened: first the threads, then the messages. Threads that still
+don't fit are counted.
 
-Delivery is best effort here too, and no later prompt repeats a submission. A session that missed
-one can still read it with `reviews_feedback`, and later prompts count its open threads. Sending
-the same submit request again, for example after `503 review_unavailable`, tries the linked
-sessions that don't have that submission yet; the others get nothing. A session whose turn ended
-just as the prompt was being added to it refuses that prompt every time. Approving again when the
-approval already stands prompts nobody.
+No later prompt repeats a submission, so a send that fails is tried again in the background. Each
+session gets up to five tries, with pauses of 2, 15, 60 and 120 seconds. That's a bit over 3 minutes
+if every try fails at once, and up to about 13 minutes if every try hangs until its limit of 2
+minutes. Listing the linked sessions comes first and has five tries of its own with the same pauses,
+so it gives up after 3 to 6 minutes. An instance tells at most 4 sessions at a time, over all
+reviews, and waiting for that comes on top of these times. A session that can't be reached uses one
+of the 4 only while a try runs. Its own later prompts for that review wait until the earlier one
+arrived or was given up. These retry times start when each submission gets its turn; a listing that
+keeps failing also holds up later submissions to that review. A session gets each submission at most
+once, however often it's sent. Sessions that no longer exist or were created again aren't tried
+again.
+
+Two cases can still leave a session without the prompt:
+
+- Every try failed. The line `harnx-review delivery failed: submission <number> to ...` on stderr
+  has the reason. If the line says that the session has the submission in its log, only waking its
+  worker failed: the prompt isn't lost, and runs when a worker next picks the session up. A session
+  whose turn was started over A2A takes no such prompt until the turn ends, so it's missed if that
+  takes longer than the tries. In rare cases a session refuses every try: when an earlier one was cut
+  off after it had started a turn for the prompt, and that turn ran for another prompt.
+- The instance stopped first. Tries are kept in memory, and shutdown doesn't wait for them or hand
+  them to another instance. An orderly stop logs the same line with `stopped before it was
+  confirmed`; a killed process logs nothing.
+
+The session can still read the submission with `reviews_feedback`, and later prompts count its open
+threads. Sending the same submit request again, for example after `503 review_unavailable`, tries the
+linked sessions that don't have that submission yet; the others get nothing. Resubmitting won't
+help a session that refuses this submission on every try. Approving again when the approval already
+stands prompts nobody.
 
 <a id="plan-review-local-mode-only"></a>
 

@@ -7,6 +7,7 @@ use crate::nats_test_common::{spawn_nats_server, NatsServerHandle};
 use crate::nats_worker::SessionActivate;
 use serde_json::json;
 
+mod external_steering;
 mod round2;
 mod round3;
 mod round4;

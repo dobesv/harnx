@@ -145,7 +145,7 @@ async fn submissions_to_one_review_go_out_one_at_a_time() {
 
 /// The id is all that keeps a session from getting a prompt twice. The record's revision can have
 /// changed by the time a submit is repeated.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_repeated_announcement_keeps_its_admission_id() {
     let fake = Fake::new();
     let delivery = delivery(&fake);

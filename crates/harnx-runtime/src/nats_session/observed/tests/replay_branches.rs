@@ -241,3 +241,33 @@ async fn observer_append_with_a_committed_id_returns_the_existing_receipt() {
     assert!(second.execution_id.is_some());
     assert_eq!(log.load_events_latest_async().await.unwrap().len(), 1);
 }
+
+/// The row landed after the caller looked for it and before its own append.
+/// It has another JetStream message id, so the broker doesn't drop a second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_observer_append_finds_a_row_added_since_the_caller_looked() {
+    let (_server, session, log) = fixture("observer-competing-row").await;
+    let session = session
+        .with_external_admission()
+        .with_observer_reads_pinned(None)
+        .await
+        .unwrap();
+    session
+        .admit_prompt("raced", true, Some(&MessageContent::Text("raced".into())))
+        .await
+        .unwrap();
+    let row = SessionLogEntry::Message {
+        id: Some("raced".into()),
+        role: MessageRole::User,
+        content: MessageContent::Text("raced".into()),
+        timestamp: None,
+        fence_token: None,
+    };
+    let landed = log.append_event_async(&row).await.unwrap();
+    let found = session
+        .append_observer_prompt(&log, &row, "raced", false)
+        .await
+        .unwrap();
+    assert_eq!(found, landed);
+    assert_eq!(log.load_events_latest_async().await.unwrap().len(), 1);
+}
