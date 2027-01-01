@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>How a lazy skill loads and unloads</title>
+<style>:root{--bg:#fff;--box:#f4f4f4;--t:#08060d;--l:#6b6375;--a:#9020e0;--e:#b42318}@media (prefers-color-scheme:dark){:root{--bg:#16171d;--box:#2a2a2a;--t:#f3f4f6;--l:#9ca3af;--a:#c084fc;--e:#ff8a80}}
+body{margin:0;background:var(--bg);color:var(--t);font:16px/1.45 system-ui,sans-serif}main{max-width:1000px;margin:auto;padding:24px 16px}h1{font-size:24px}svg{width:100%;height:auto;min-width:760px}.wrap{overflow-x:auto}
+rect{fill:var(--box);stroke:var(--l)}rect.k{stroke:var(--a);stroke-width:2}rect.e{stroke:var(--e)}text{fill:var(--t);font:14px system-ui,sans-serif;text-anchor:middle}text.s{fill:var(--l);font-size:12.5px}path{stroke:var(--l);fill:none;stroke-width:1.5;marker-end:url(#m)}marker path{fill:var(--l);stroke:none;marker-end:none}</style></head><body><main>
+<h1>How a lazy skill loads and unloads</h1>
+<p>Harnx keeps no separate list of loaded skills. The instructions are stored in the load's tool result. A skill is loaded while that result is in the active conversation and the agent still lists the skill as lazy.</p>
+<div class="wrap"><svg viewBox="0 0 960 765" role="img" aria-label="Flow from a skill call, through validation, saving and the next model request, to compaction">
+<defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z"/></marker></defs>
+<rect class="k" x="330" y="10" width="300" height="56" rx="8"/><text x="480" y="33">Model calls skill(name)</text><text class="s" x="480" y="53">confirmation and middleware apply as usual</text>
+<path d="M480 66V104"/>
+<rect x="330" y="106" width="300" height="56" rx="8"/><text x="480" y="129">Is it a listed lazy skill</text><text x="480" y="149">that isn't loaded?</text>
+<path d="M330 134H262"/><text class="s" x="296" y="126">unknown</text>
+<rect class="e" x="20" y="106" width="240" height="56" rx="8"/><text x="140" y="129">Error lists valid names</text><text class="s" x="140" y="149">no instructions message</text>
+<path d="M630 134H698"/><text class="s" x="664" y="126">loaded</text>
+<rect x="700" y="106" width="240" height="56" rx="8"/><text x="820" y="129">Result: already loaded</text><text class="s" x="820" y="149">also always and template skills</text>
+<path d="M480 162V200"/><text class="s" x="502" y="186">yes</text>
+<rect x="330" y="202" width="300" height="56" rx="8"/><text x="480" y="225">Copy supporting files to NATS</text><text class="s" x="480" y="245">if any changed; a failure is a tool error</text>
+<path d="M480 258V296"/>
+<rect x="330" y="298" width="300" height="56" rx="8"/><text x="480" y="321">All calls in the step finish</text><text class="s" x="480" y="341">including any that wait for approval</text>
+<path d="M480 354V392"/>
+<rect class="k" x="330" y="394" width="300" height="56" rx="8"/><text x="480" y="417">Save results with instructions</text><text class="s" x="480" y="437">one log entry: both are saved or neither is</text>
+<path d="M480 450V488"/>
+<rect class="k" x="270" y="490" width="420" height="70" rx="8"/><text x="480" y="513">Next request, in this order:</text><text x="480" y="533">tool results, skill instructions, queued user messages</text><text class="s" x="480" y="552">the skill's tools can be called from here on</text>
+<path d="M480 560V598"/>
+<rect x="330" y="600" width="300" height="56" rx="8"/><text x="480" y="623">Compaction: is the load step</text><text x="480" y="643">in the part that is kept?</text>
+<path d="M330 628H262"/><text class="s" x="296" y="620">yes</text><rect x="20" y="600" width="240" height="56" rx="8"/><text x="140" y="633">Skill stays loaded</text>
+<path d="M630 628H698"/><text class="s" x="664" y="620">no</text><rect x="700" y="600" width="240" height="56" rx="8"/><text x="820" y="623">Skill is unloaded</text><text class="s" x="820" y="643">summary names it; it can load again</text>
+<text class="s" x="480" y="700">How the skill's tools reach the model:</text>
+<text class="s" x="480" y="722">no native late loading: they join the tool list, at the cost of one cache miss</text>
+<text class="s" x="480" y="744">native late loading: Claude tool references or OpenAI additional_tools, so the cached prefix stays the same</text>
+</svg></div></main></body></html>
