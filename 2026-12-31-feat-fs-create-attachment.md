@@ -156,11 +156,21 @@ None. PR 2 starts after PR 1 merges.
 ### PR 1 review fixes
 - **Session activity can't be granted alone.** `harnx_sessions` keys use slashes (`sessions/<key>/activity`, `sessions/<key>/meta`), so each is one NATS token and no wildcard separates them. `$KV.harnx_sessions.*` let the restricted user overwrite metadata. Only one session's exact key works. The docs make the grant optional and state the tradeoff.
 - **Refused requests time out; they don't fail fast.** Measured per call on a restricted account: no session read grants 20 s, no activity write 5 s, no `STREAM.CREATE` 10 s, no `DIRECT.GET` 10 s, no `MSG.GET` 15 s, no `PURGE` after a deletion 10 s, no `UPDATE` with higher replicas 10 s. The file was stored each time. No consumer API is needed to store. A possible follow-up is to touch activity in the background or remember a refusal.
-- **Permanent test**: `crates/harnx-blob-store/tests/nats_restricted_account.rs` runs the documented subjects.
+- **Permanent test**: `crates/harnx-blob-store/tests/it/nats_restricted_account.rs` runs the documented subjects.
 - **Timeout**: `create_attachment` advertises 600 s (800 serial chunk acks at 100 MiB, 0.75 s each).
 - **Digest**: `harnx_core::attachments::cid_for_bytes_with_session` streams the base64. PR 2's gateway path can use it through `FileAttachmentStore`.
 - **Validation**: the command is `harnx validate`; there is no `harnx config check`. The installed 0.37.6 reports 17 `unknown-tool` errors for the bundled packages.
 - `cargo xtask test` exits 1 with every test passing when a file changes during the run.
+
+### PR 1 delivery and follow-up review fixes
+- Initial PR 1 delivery pushed `f62b506630339c935eb0f8075f0e091bffe6d4b9` on `feat/fs-create-attachment`, referencing #3865 without closing it. T3 starts on `feat/fs-create-attachment-2` from updated `main` after PR 1 merges and closes #3865.
+- The file store, `attachment_read` and `attachment_create` share `harnx_core::text_mime::is_text_mime_type`. SVG now reads as XML source. `harnx dump attachment` (`crates/harnx/src/main.rs`) and the TUI (`subagent_sessions.rs`) still have their own `is_text_mime` lists, without `+json`/`+xml` or TypeScript; not changed here.
+- `nats_restricted_account` moved to `crates/harnx-blob-store/tests/it/`.
+- The sandbox helpers skip grants for paths missing when a command starts (read from code, not run), so the recipe needs `~/.cache` to exist. Creating it takes effect on the next command.
+- Windows/macOS lint check from Linux: asdf's `cargo` shadows rustup's, and the local mingw headers are incomplete. Using a throwaway `RUSTUP_HOME` in `/tmp` with `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`, that toolchain's `bin` first in `PATH`, and a `zig cc` wrapper as `CC_<target>`/`CXX_<target>` (writing an empty object when macOS SDK headers are missing), `RUSTFLAGS='--deny warnings' cargo check --all-targets --target ...` reproduced CI's `unused-mut` error.
+- Follow-up: the Windows junction race shared by `read`, `grep` and `create_attachment`.
+- `harnx-toolset-server`'s result limits (`result_limits/presentation.rs`) now use the shared check too, so oversized JavaScript, `+json` and `+xml` results keep their type. An oversized resource `blob` is stored under its declared type even when its bytes aren't UTF-8; `readable_as` in `parts.rs` makes the recovery hint point to `/attachments/` in that case, because a text read would fail.
+- `is_text_mime_type` needs a non-empty type and subtype: `+json`, `foo+json`, `application/+json` and `text/` aren't text.
 
 ### Knowledge maintenance (PR 1)
 - Updated `docs/nats/storage.md`: noted that `/`-separated keys prevent publish/subscribe permission rules as well as consumers from selecting `meta` or `activity` alone.
