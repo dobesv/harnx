@@ -1,125 +1,95 @@
 # Implement GitHub-style review submission and clear comment status in harnx-review
 
-Implementation plan for issue #3802: 15 small pull requests, from the stored send history through agent delivery to the new submit panel (plus PR 7b for reliable notification delivery and PR 7c for Markdown rendering of comments).
+**Summary:** Implementation plan for issue #3802: 15 small pull requests (plus PR 7b and PR 7c), from stored send history through agent delivery to the new submit panel.
 
-Issue: https://github.com/dobesv/harnx/issues/3802
+## Issue
 
-## Summary
+https://github.com/dobesv/harnx/issues/3802
+
+## Overview
 
 Reviewers in harnx-review can't tell what has reached the agent, and submitting again or saving a comment silently withdraws earlier feedback. After this work, a submit sends everything the reviewer hasn't sent yet, with a verdict (Comment, Approve, Request changes) and an optional message. Earlier threads stay sent, and agents get explicit verdicts and only submitted text.
 
-The approved spec (`review-comment-status-ux`) defines AC1-AC43 and user decisions D1-D14. If this plan and the spec disagree, the spec applies.
+The approved spec is `review-comment-status-ux` (AC1-AC43, D1-D14).
 
-## Context
-
-### Goals and Non-Goals
-
-Goals: AC1-AC43 and user decisions D1-D14.
-
-Example: Alice sends 3 threads with Request changes, then saves one comment and replies in one of the 3. The button reads "Submit review (2 threads)". She submits Comment. The agent is notified about 2 threads, told that Request changes still stands, and told how many earlier threads are open. All 4 threads are Sent.
-
-Failure example: Alice's submit is saved but the response is lost. She retries. The page shows the original success and the agent isn't notified again. A comment she saved between the two attempts stays Not sent.
-
-Non-goals: carrying comments across commits, holding back single comments, sticky submit bar (#3564), showing agent link or delivery status, event sourcing, history of every text revision, a second storage bucket, generated TypeScript types, and changing how `feedback_changed` restarts paging. (Delivery retries for new-format reviews were added in T7b.)
-
-### Design Visuals
+### Visuals
 
 - [Submit panel and thread status mockup](visual-7efc2a604134c4b8a16e04968bc1f767edce3c8cc87b42a7ccf1676c8f2924e4.html)
 - [Submit decision flow](visual-3d9048f6ec9fca6877a396f8f15b5734ab68d5f272faa38ab7e2623d2ba5094d.html)
 
-### Key Design
+### Key Design Points
 
-**Switching on by review kind.** `ReviewPolicy` adds `submission_reviews: None | Plans | All`, defaulting to `None` until T12 (`Plans`) and T14 (`All`). The setting decides only whether records of a kind are created in, or upgraded to, the new format. A stored record's own format always wins over the setting: existing new-format records keep following the new rules and old `/submit` returns `400 page_outdated`.
+- **Switching by review kind:** `ReviewPolicy` has `submission_reviews: None | Plans | All`, default `None`. A stored record's own format wins over the setting; old `/submit` returns `400 page_outdated` on new-format records. T12 changes the default to `Plans` and T14 to `All`.
+- **Stored model:** Optional `ledger` marks the new format (`submissions`, `deleted`) and omits `reviewers`. Each comment tracks `sent`, `reopened_by`, `reopened_in`, `completed_by`, and `agent_version`; each reply tracks `sent`.
+- **Invariants:**
+  1. Unsent text is never returned to an agent (`AgentThread` has no field for unsent text).
+  2. The server decides what is unsent.
+  3. A thread is visible to agents when any human message in it has been sent.
+  4. Standing verdict is derived from the reviewer's latest Approve or Request changes, otherwise Commented.
+  5. An empty list never means approval; only `verdict: approve` does.
+  6. Ledger entries are never evicted; full records refuse writes (AC33).
+- **Submit endpoint:** `POST .../submissions` with required `Idempotency-Key` and 256 KiB body limit. Checks run in order: replay (including on retry after plan load), plan version check for Approve on a plan, changed content against browser's acknowledged list (`expected`), nothing-to-send, write and notify.
+- **Plan text version (AC14):** SHA-256 over length-prefixed title, summary, body, dependencies, and note summary/body (prefix `v1-nats-` or `v1-file-`). Leaves out status, timestamps, tags, assignee, executor, and branch.
+- **Agent feedback and notifications:** New-format reviews return submissions, standing verdicts, and `AgentThread` lists; `current_plan_version` and `approval_note` sit in the envelope outside paged `text`. Notifications cover a submission range, never drop deliveries, and serialize per review/session within 64 KiB.
+- **Wait cursors:** `2.<number>.<32-char hash>`; old 32-char cursors remain valid within 10,000 submissions.
+- **Mixed versions and rollback:** Pre-T3 binaries fail to decode new-format records with `503 review_unavailable`. Upgrade all instances and CLIs together; rolling back one step from T12/T14 keeps converted reviews working.
 
-**Stored model.** One optional field, `ledger`, marks the new format and holds the submit history (`submissions`, `deleted`). `ReviewDoc` carries either `reviewers` (legacy) or `ledger` (new), never both or neither. Send state lives on each comment (`sent`, `reopened_by`, `reopened_in`, `completed_by`, `agent_version`) and reply (`sent`). `SentText.body` keeps the last sent text only while current text differs from it.
+## Tasks and Statuses
 
-**Invariants.**
-1. Unsent text is never returned to an agent; all agent output is built from `AgentThread`.
-2. The server is the only place that computes what is unsent.
-3. A thread is visible to agents when any human message in it has been sent.
-4. Standing verdict is derived: latest Approve or Request changes, otherwise Commented.
-5. An empty list never means approval; only `verdict: approve` does.
-6. Ledger entries are never evicted; full writes are refused (AC33).
-
-**`agent_version` and completion rules.** A submit raises `version` on every thread it sends. That submit, an agent reply/resolve, and a visible human completion set `agent_version` to the new `version`. An unsent edit, reply, or reopening raises only `version` (first pinning `agent_version` to the pre-change version if `None`). Human reopening of a sent thread sets `reopened_by` so browsers show it open and unsent while agents still see it completed until that reviewer submits. Agent resolve on an already-completed thread records agent completion while keeping a pending reopening pending; agent `completed=false` clears any pending reopening. Changes submitted in a thread completed by an agent or unknown (upgraded) reopen it; human-completed threads stay completed unless reopened by that reviewer.
-
-**Browser view.** `public_review` stays the single serializer for browsers, stripping kept sent text, keys, digests, `agent_version`, and `completed_by`. New-format reviews add `submissions`, `standing`, empty `reviewers`, and per-comment `sent`, `original_sent`, and `unsent`.
-
-**Submit endpoint.** `POST .../submissions` on commit and plan route trees with required `Idempotency-Key` and a 256 KiB body limit. Checks run in order: (1) replay by author and key (before plan load, inside each CAS attempt, and once more before any plan error), (2) plan version check for Approve on a plan (`409 plan_changed`), (3) expected-content check inside CAS (`409 submission_changed`), (4) nothing-to-send (`422 nothing_to_submit` or `already_approved`), (5) write and notify for pushed commits or plans.
-
-**Plan text version (AC14).** SHA-256 over length-prefixed fields sorted by URL covering title, summary, and body of plan and tasks, task dependencies, and note summary/body. Leaves out status, timestamps, tags, assignee, executor, branch, issue links, and author. Prefixed `v1-nats-` or `v1-file-`.
-
-**Agent feedback, ranges, and reliable delivery.** `reviews_feedback` returns `submissions`, standing `reviewers` (with `open_threads` and optional `plan_version`), and sent-only `AgentThread` entries. `current_plan_version` and `approval_note` sit outside paged `text` when a plan approval stands. Ranges list submissions in order, include each changed thread once with last sent text, count deleted threads with `last_sent` above N, report standing verdicts and open-thread counts, and fit within 64 KiB (cutting threads first, then messages, keeping up to 50 newest submissions' reviewer and verdict). New-format deliveries are ordered per session without dropping (`delivery/line.rs`) and retried in the background (`delivery/notify.rs`), with at most 4 session tries running at once. External steering prompts move off ended turns in the runtime (`nats_session/steering.rs`).
-
-**`wait` position.** New cursors are `2.<number>.<32-char hash>`. Old 32-char cursors stay valid input (compared against current count and prior 10,000). Position 0 is distinct from none.
-
-**Mixed versions and rollback.** New-format records omit `reviewers`, so pre-T3 binaries fail to decode them with `503 review_unavailable` instead of corrupting send history. All instances and CLI installs sharing a store must upgrade together. Going back one step from T12/T14/T15 keeps converted reviews working.
-
-## Tasks
-
-- [x] T1 (PR 1, #3804, completed): Build all agent output from a dedicated type (`AgentThread` / `agent_view`).
-- [x] T2 (PR 2, #3812, completed): Compute plan text version (`PlanContent::version()`) and return `plan_version` with plan page.
-- [x] T3 (PR 3, #3816, completed): Add ledger model, upgrade, derived state, and `ReviewPolicy.submission_reviews` switch (default off).
-- [x] T4 (PR 4, #3817, closed): Apply new comment, edit, delete, reply, and completion rules for ledger reviews (`agent_version`, `comment_deleted`, leak test).
-- [x] T5 (PR 5, #3819, completed): Add `POST .../submissions`, browser send-state serializer, `comment_id`/`reply_id`/`replayed`, and 128-byte KV update headroom.
-- [x] T6 (PR 6, #3821, completed): Return submissions, standing verdicts, and sent threads from `reviews_feedback`; update agent guidance and plugin skill.
-- [x] T7 (PR 7, #3862, completed): Notify linked agents of each submission with its verdict and message (`submissions_text`), never drop new-format deliveries, keep prompts within 64 KiB (including long plan URLs).
-- [x] T7b (PR 7b, #3867, completed): Recover external steering prompts refused by an ended turn in the runtime, and retry failed new-format submission notifications in the background with per-session ordering and a 4-session concurrency cap (`delivery/notify.rs`, `delivery/line.rs`).
-- [x] T7c (PR 7c, closed): Render comment and reply text as Markdown on plan, commit, and local pages using shared `SafeMarkdown` / `CommentMarkdown` without dropping writer text.
-- [ ] T8 (PR 8): Update `harnx-review wait` and standalone link tool for new-format submission ranges and `2.<n>.<hash>` cursors.
-- [ ] T9 (PR 9): Add browser types and thread status badge text (AC40).
-- [ ] T10 (PR 10): Build `ReviewSubmitPanel`, `SubmitConfirm`, and pure `submitBaseline.ts`.
-- [ ] T11 (PR 11): Connect panel and badges to plan page (`PlanWorkspace`, `CommentThread`).
-- [ ] T12 (PR 12): Switch default `submission_reviews` to `Plans` with e2e tests, deployment docs, and changeset.
-- [ ] T13 (PR 13): Connect panel and badges to commit and local pages (`App`, `DiffWorkspace`, `PrAction`).
-- [ ] T14 (PR 14): Switch default `submission_reviews` to `All` with e2e tests, deployment docs, and changeset.
-- [ ] T15 (PR 15): Remove old path, legacy switch, unused helpers, and finish remaining docs.
+- [x] **T1 (PR 1): Build all agent output from a dedicated type** (`completed`) — Added `AgentThread` and `agent_view(&ReviewDoc)` in `reviews/agent_view.rs`; all agent outputs switched without changing bytes.
+- [x] **T2 (PR 2): Plan text version** (`COMPLETED`) — Added `PlanContent::version()` in `plan_source/version.rs` and `plan_version` in `PlanReviewView`.
+- [x] **T3 (PR 3): Add the ledger, the upgrade, the derived state and the policy switch** (`COMPLETED`) — Added `ReviewLedger`, `upgrade`, `unsent`, `ReviewPolicy.submission_reviews`, and `serde_compat` tests.
+- [x] **T4 (PR 4): Apply the new rules when a review has a ledger** (`closed`) — Applied ledger mutation, completion, `agent_version`, and `comment_deleted` rules.
+- [x] **T5 (PR 5): Add `POST .../submissions` and the browser's view of send state** (`COMPLETED`) — Added `POST .../submissions`, 256 KiB limit, `UPDATE_HEADROOM` (128 bytes), `public_view.rs` serializer, and `comment_id`/`reply_id`/`replayed` fields.
+- [x] **T6 (PR 6): `reviews_feedback` for ledger reviews and agent guidance** (`COMPLETED`) — Returned submissions, standing verdicts, `AgentThread`, and plan envelope fields; updated agent guidance and `plugins/harnx-review/skills/review/SKILL.md`.
+- [x] **T7 (PR 7): Send only what a submit contains, with its verdict and message** (`COMPLETED`) — Added `delivery::submissions_text`, `SubmissionRange`, `delivery/line.rs`, and `PlanNaming` for long plan URLs.
+- [x] **T7b (PR 7b): Reliable submission notifications** (`COMPLETED`) — Recovered external steering after an ended turn (`replay_prompt_admission`), added bounded retries in `notify.rs` (5 tries, 197 s backoff, `TRIES_AT_ONCE = 4`), and serialized order via `delivery/line.rs`.
+- [x] **T7c (PR 7c): Show comment and reply text as Markdown** (`COMPLETED`) — Extracted `SafeMarkdown` and exported `CommentMarkdown` in `review-web/src/components/PlanMarkdown.tsx`; updated `CommentThread.tsx`, `PlanWorkspace.tsx`, `review.css`, `docs/development/web.md`, changeset, unit tests, and Playwright e2e tests. T10 and T11 reuse `CommentMarkdown` for submission messages.
+- [ ] **T8 (PR 8): `harnx-review wait` for new-format reviews** (`open`) — Not started.
+- [ ] **T9 (PR 9): Thread status badges** (`open`) — Not started.
+- [ ] **T10 (PR 10): Submit panel and acknowledged list** (`open`) — Not started.
+- [ ] **T11 (PR 11): Plan page can show new-format reviews** (`open`) — Not started.
+- [ ] **T12 (PR 12): Switch plan reviews** (`open`) — Not started.
+- [ ] **T13 (PR 13): Commit and local pages can show new-format reviews** (`open`) — Not started.
+- [ ] **T14 (PR 14): Switch commit and local reviews** (`open`) — Not started.
+- [ ] **T15 (PR 15): Remove the old path and finish the docs** (`open`) — Not started.
 
 ## Decisions and learnings
 
-### Delivery history
-- PR 1 (T1) merged as #3804 (`bd4c78262`).
-- PR 2 (T2) merged as #3812 (`f9a8664e6`).
-- PR 3 (T3) merged as #3816 (`633c8dccd`).
-- PR 4 (T4) merged as #3817.
-- PR 5 (T5) merged as #3819.
-- PR 6 (T6) merged as #3821 (`78c8af5b4`).
-- PR 7 (T7) merged as #3862 on 2026-12-31.
-- PR 7b (T7b) merged as #3867 on 2027-01-02 (`b4aeceba1`).
-- Note on flaky unrelated test observed during PR 4: `harnx-runtime nats_worker::activation_agent_tests::nats_experiment_lost_lease_before_successor_metadata_write_cannot_enroll` occasionally times out on `acquire_lease`.
-- Note on CI macOS runners observed during PR 2: `.github/workflows/ci-rerun.yaml` automatically retries runner-acquisition failures up to 6 attempts.
+### Decisions
+- User decisions D1-D14 and AC1-AC43 are in `review-comment-status-ux`.
+- Older versions intentionally cannot read new-format records (returns 503 rather than dropping history or exposing drafts).
+- Browser keeps a separate acknowledged list so live updates cannot silently approve another tab's change (AC31).
+- Connecting the UI and flipping `submission_reviews` are separate PRs.
+- Reply after agent completion reopens the thread; task dependencies count as plan text; deliveries are never dropped.
 
-### Planner decisions
-- Older versions cannot read new-format records (`reviewers` omitted) to avoid losing verdicts/messages or exposing unsent replies.
-- Browsers track a separate acknowledged list so live updates cannot silently confirm another tab's changes (AC31).
-- Connecting UI and enabling each review kind are split into separate PRs behind `ReviewPolicy.submission_reviews`.
-- No per-revision comment text history is stored; ranges show each thread once with its last sent text.
-- Readable `wait` cursors encode the submission number; legacy hashes search a 10,000-step window.
-- Replying after an agent completed a thread reopens it on submit; task dependencies count as plan text; new-format deliveries are never dropped.
+### Delivery History
+- **PR 1 (T1):** Merged as #3804 (`bd4c78262`).
+- **PR 2 (T2):** Merged as #3812 (`f9a8664e6`).
+- **PR 3 (T3):** Merged as #3816 (`633c8dccd`).
+- **PR 4 (T4):** Merged as #3817. Noted pre-existing flaky runtime test `nats_experiment_lost_lease_before_successor_metadata_write_cannot_enroll`.
+- **PR 5 (T5):** Merged as #3819.
+- **PR 6 (T6):** Merged as #3821 (`78c8af5b4`).
+- **PR 7 (T7):** Merged as #3862.
+- **PR 7b (T7b):** Merged as #3867 (`b4aeceba1`).
+- **PR 7c (T7c):** Delivered 2027-01-02 (PR #3877, open). Follow-up commit wraps submit-bar selection actions on narrow viewports (320px) and fails closed when `onSelectCidUrl` is passed without `knownCidUrls`. Flaky e2e test noted as #3874. Left open: limit on total table rows; screen-reader name of tables shown as source. Next: PR 8 (T8) after merge.
 
-### Repository knowledge (checked at `82d7b7121`)
-- All mutations go through `ReviewStore::mutate` / `mutate_changed` (16 CAS attempts, 512 KiB record cap, 16 KiB comment body cap, 300 comments, 100 replies per comment, 128 KiB default HTTP body, 64 KiB notification cap, 32 KiB feedback page).
-- `cargo xtask quality` enforces 300 production lines/file, 60 lines/function, 5 parameters.
-- Withdrawal on edit/add came from #3449; `wait`/cursor from #3727; PR link from #3720; file store from #3721. #3564 (sticky submit bar) overlaps `SubmitBar.tsx` and waits for this work.
-
-### T1-T6 summary
-- T1 (`reviews/agent_view.rs`): `agent_view(&ReviewDoc)` builds `AgentView { reviewers, threads }` with `AgentThread` and `AgentReply`. `AgentThread` field order matters for feedback page byte slicing.
-- T2 (`plan_source/version.rs`): `PlanContent::version()` uses `PlanOrigin::{Nats, File}` for `v1-nats-`/`v1-file-`. Dependency order counts; issue links, `author`, and unknown front matter stay excluded.
-- T3 (`reviews/ledger.rs`): `ReviewPolicy::submission_reviews` controls creation/upgrade; behavior always follows `doc.ledger.is_some()`. Never set `ReviewReply.sent` on agent replies.
-- T4 (`reviews/ledger/changes.rs`, `reviews/threads.rs`): `mark_visible_change` increments `version` and clears `agent_version`; `mark_unsent_change` pins `agent_version` first. `edit_text` clears `sent.body` when text reverts. Left for T12: note in `reply`/`resolve` tool descriptions that unsubmitted reviewer changes don't affect the version.
-- T5 (`reviews/submission.rs`, `reviews/public_view.rs`): `submit_unsent` validates `expected`, stores untrimmed messages, digests `(user_id, key)` without eviction. `UPDATE_HEADROOM` reserves 128 bytes for NATS revision headers. New broker-backed test modules must be added to both profiles in `.config/nextest.toml`.
-- T6 (`reviews/feedback.rs`, agent guidance): `read_feedback` is async, loads `PlanSource::text_version` only when a plan approval stands, and returns `feedback_revision` on ledger reviews. `unsubmitted_by` names only reviewers with unsent text. Open for T12: align `wait` and server `submission_reviews` settings; consider file-store plan root differences; measure NATS plans-bucket key scan latency.
-
-### T7 & T7b summary
-- T7 (`delivery/submission.rs`, `delivery/frame.rs`): `submissions_text` renders any `SubmissionRange` within 64 KiB; `submission_admission_id` hashes target fields, generation, submission number, and session; `PlanNaming` bounds very long plan URLs.
-- T7b (`nats_session/steering.rs`, `delivery/notify.rs`, `delivery/line.rs`): `replay_prompt_admission` moves bindings off ended turns for external steering callers using a broker-side tail fence. New-format delivery retries up to 5 times (2, 15, 60, 120 s pauses) for listing keys (`sessions_for`, 30 s per try) and sending per session (120 s per try, max 4 concurrent tries via `TRIES_AT_ONCE`), keeping per-session order via `delivery/line.rs`. Remaining gaps documented in `docs/deployment/review.md` and `docs/github-pr-tools.md`. Follow-ups left for T8 in `t7b-reliable-delivery`.
-
-### T7c learnings (`review-web/src/components/PlanMarkdown.tsx`, `CommentThread.tsx`, `review.css`)
-- Extracted `SafeMarkdown` in `PlanMarkdown.tsx` and exported `CommentMarkdown` (both wrapped in `React.memo`). `PlanMarkdown` keeps `stripFrontMatter`, standard CommonMark line breaks, and heading levels. `CommentMarkdown` keeps leading `---` text intact, converts single line breaks to `<br>`, and remaps `#`–`######` to `h3`–`h6` with compact styling.
-- Security and link rules in `SafeMarkdown`: raw HTML stays escaped (no `rehype-raw`), blocked/empty URLs render as `<span class="rv-markdown-blocked-link">` with `InsideLinkContext` set to `true`, images never mount `<img>`, and `cid:` links open eligible HTML attachments or invoke `onSelectCidUrl` when present in `knownCidUrls` (`CidLinkProps` requires `knownCidUrls` whenever `onSelectCidUrl` is passed) and render as inert spans otherwise. Each instance gets a unique `useId()`-based `clobberPrefix` for GFM footnotes.
-- No silent text loss in `CommentMarkdown`: preserves block HTML/JSX indentation via `data.hChildren` (avoiding `trimLines`), tables with surplus body cells as source `<pre><code>`, unused/duplicate link and footnote definitions, code fence info-line meta (`.rv-markdown-code-meta`, shown once even in nested footnotes), and non-sequential ordered-list numbers (`<li value={n}>`). Single leading `\uFEFF` BOM is stripped before parsing so source slices stay aligned.
-- Single reachability and binding pass (`collectFirstBindings` + `resolveReachableAndCapTables`, O(nodes)): caps document-wide GFM table padding at `MAX_PADDED_TABLE_CELLS = 2_000` across rendered flow and reachable footnotes before `remark-rehype`, hoisting active first bindings out of unused or duplicate footnotes. Genuine unpadded tables still render as `<table>`.
-- Layout, overflow, and DOM stability: module-level `ScrollablePre`, `MarkdownTable`, and `MarkdownOl` strip `react-markdown`'s `node` prop via `ExtraProps` destructuring and preserve DOM nodes across CID prop refreshes. Overflowing code blocks and tables update `tabIndex={0}`, `role="region"`, and `aria-label` via `ResizeObserver` and `MutationObserver`. `.rv-ol-wide` adds hanging-indent padding only for ordered lists whose largest rendered number has 3+ digits (`--rv-ol-digits`), keeping ordinary lists at default `1.5em`. Mixed GFM task lists keep bullets on non-task items, and `footnoteLabelProperties` uses `rv-sr-only`.
-- `CommentThread.tsx` renders `comment.body` and `reply.body` with `CommentMarkdown` and forwards `CidLinkProps` (passed by `PlanWorkspace.tsx`, omitted by `DiffWorkspace.tsx`). Edit boxes and `.rv-edit-conflict-body` stay raw source.
-- For T10 and T11: reuse `<CommentMarkdown content={message} onSelectCidUrl={...} knownCidUrls={...} htmlAttachmentUrls={...} />` for submission messages (omit CID props on commit/local pages).
-- Verification: `tsc -b`, `oxlint`, `vitest` (234 tests), `pnpm build`, Playwright e2e (19 tests), `check_changesets`, `git diff --check`. No Rust files touched.
+### Technical Learnings by Task
+- **Repository knowledge:** `ReviewStore::mutate`/`mutate_changed` uses 16-attempt CAS. `public_review` is the single browser serializer. Limits: 512 KiB review, 16 KiB comment, 300 comments, 100 replies, 128 KiB default HTTP body (256 KiB on `/submissions`), 64 KiB notification, 32 KiB feedback page. Quality limits: 300 lines/file, 60 lines/fn, 5 params.
+- **T1 (`t1-agent-view`):** `agent_thread` and `agent_reply` destructure exhaustively; `AgentThread` field order matters for byte-range paging.
+- **T2 (`t2-plan-version`):** `PlanContent::version()` uses `PlanOrigin::{Nats,File}` prefixes; issue links, `author`, and unknown front matter stay excluded. `versions_of_stored_text_are_pinned` pins hashes; any format change requires a new `v<N>` prefix.
+- **T3 (`t3-ledger`):** `ReviewStore::decode_doc` checks format and upgrades in memory when covered by `submission_reviews`. Rules check `doc.ledger.is_some()`, never the policy. `sent.body` is `Some` only while current text differs from sent text.
+- **T4 (`t4-rules`, `t4-docs-fix`):** `mark_visible_change` increments `version` and clears `agent_version`; `mark_unsent_change` pins `agent_version` first. `public_review` shows `completed && reopened_by.is_none()`. T12 must add "Changes that reviewers haven't submitted don't affect the version" to `reply` and `resolve` tool descriptions.
+- **T5 (`t5-submissions`):** NATS counts revision headers toward the 512 KiB record cap; `UPDATE_HEADROOM` reserves 128 bytes. `413` responses name the limit. Submissions store key digests in the ledger and never evict them.
+- **T6 (`t6-feedback`, `t6-plugin-skill-guidance`):** `feedback_revision` hashes unfiltered agent JSON (excluding plan fields) for ledger reviews. `unsubmitted_by` names only reviewers with unsent text. `PlanSource::text_version` avoids loading attachments.
+- **T7 (`t7-notifications`, `t7-followup-long-plan-url`):** Admission id hashes `target_fields`, generation, submission number, and session. `submissions_text` caps threads then messages within 64 KiB; `PlanNaming` avoids repeating long plan URLs.
+- **T7b (`t7b-reliable-delivery`):** External steering recovers from ended turns via broker-side tail fence. `notify.rs` runs up to 5 tries per step (2/15/60/120 s pauses), max 4 concurrent session deliveries (`TRIES_AT_ONCE`). Remaining gaps: long A2A fixed turns, in-memory retries, empty/used-up reservations. T8 follow-ups: shutdown test assertion, `sessions_for` unreadable-row test, queued follow-up concurrency test.
+- **T7c (`t7c-comment-markdown`):**
+  - `SafeMarkdown` extracted in `review-web/src/components/PlanMarkdown.tsx`; `CommentMarkdown` exported for comments, replies, and future submission messages (T10/T11).
+  - `PlanMarkdown` retains front-matter stripping, CommonMark line breaks, and heading levels. `CommentMarkdown` keeps leading `---`, turns single line breaks into `<br>`, and remaps `#`-`######` to `h3`-`h6`.
+  - Raw HTML stays escaped; blocked/empty links render as inert `<span>` with `InsideLinkContext`; images never mount `<img>`; footnote IDs use `useId()`. `CidLinkProps` requires `knownCidUrls` with `onSelectCidUrl`, and runtime `canSelectCidUrl` fails closed (`Boolean(onSelectCidUrl && knownCidUrls?.has(url))`).
+  - Preserves block HTML/JSX indentation via `data.hChildren`, surplus-cell tables as `<pre><code>`, unused/duplicate link and footnote definitions, code fence info-line meta, and non-sequential ordered-list numbers (`<li value={n}>`). Strips a single leading BOM for source-slice alignment.
+  - `collectFirstBindings` and `resolveReachableAndCapTables` run one reachability/binding pass capping document-wide GFM table padding at `2_000` missing cells and hoisting active bindings from unused/duplicate footnotes.
+  - Module-level `ScrollablePre`, `MarkdownTable`, and `MarkdownOl` strip `react-markdown`'s `node` prop and preserve wrapper DOM nodes across CID prop updates; `useHorizontalScrollable` keeps `tabIndex`/`role`/`aria-label` accurate via `ResizeObserver` and `MutationObserver`.
+  - Ordered lists with 3+ digit markers get `.rv-ol-wide` and `--rv-ol-digits` so markers keep hanging indent without clipping. Non-task items in mixed task lists keep bullets. `.rv-submit-select-actions` wraps (`flex-wrap: wrap`) so buttons do not overflow 320px viewports. Footnotes heading uses `rv-sr-only`.
+  - Checks recorded on approved head: `tsc -b`, `oxlint`, `vitest` (235), `build`, `e2e` (19), `check_changesets`, `git diff --check`.
