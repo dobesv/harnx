@@ -52,17 +52,17 @@ The reviewed spec (`agent-skills-support`) is the source of truth for behavior, 
 
 ## Prerequisites
 
-- T1 and T15 make paid requests; T1 plus T12/T13 live checks share a 1,000,000 input-token limit (cached included). T15 has its own 1,000,000 limit.
+- T1 and T15 make paid requests; T1 plus T12/T13 live checks share a 1,000,000 input-token limit (cached included). T15 has its own 1,000,000 limit. **110,975 input tokens used so far** by T1 direct Anthropic probes (889,025 remaining for remaining probes, T12, and T13).
 - T12 needs T1 Anthropic results; T13 needs T1 OpenAI results; T15 needs T12 or T13.
 - Every PR branches from `main` after the previous merges, adds a changeset if user-visible, and passes `docs/development/verification.md`: `cargo build --workspace --all-targets`, `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo xtask test`, `cargo xtask quality`, `python3 scripts/check_changesets.py`. Web changes also run `tsc -b`, `oxlint`, `vitest run`, and `test:e2e`.
 
 ## Tasks
 
 ### PR 1: Provider probes (evidence only; no product code)
-- [ ] **T1** (`status: blocked`): Test provider behavior with live requests.
+- [ ] **T1** (`status: blocked`): Test provider behavior with live requests (PR #3873).
   - Files: `scripts/probe_late_tools.py`, `scripts/test_probe_late_tools.py`.
   - Covers: (1) Anthropic deferred tool + `tool_reference` + text + trailing user message (single/parallel), (2) Anthropic/Bedrock changed tool list with replayed thinking (`drop_block` retry on rejection), (3) Bedrock Converse consecutive vs merged user turns, (4) OpenAI Responses (`store: false`) `additional_tools` (single/parallel + Codex), (5) Vertex Claude repeat of Q1.
-  - Status note: Script, offline unit tests (48 passing), and `--dry-run` are ready. Live run is blocked because the agent sandbox lacks usable provider credentials; the user must run it on the host and record results in a `provider-probes` note.
+  - Status note: Direct Anthropic API results collected on 2027-01-02 (see `Decisions and learnings`). Mythos 5.1/5.2 returned HTTP 404 (unavailable). Bedrock, OpenAI, Codex, and Vertex still need host-side runs with credentials. PR #3873 review fixes applied (51 + 36 offline tests passing; `--dry-run` exits 0).
 
 ### PR 2: Skill files
 - [ ] **T2** (`status: PENDING`): Parse and locate skills (`harnx-core/src/skills.rs`, shared front matter splitter, `harnx-runtime/src/config/skills.rs`, `config_paths.rs`).
@@ -138,13 +138,26 @@ Note on L3: on Claude with `native`, confirmation text follows all tool results 
 - Second design used an optional field on tool results. Plan review flagged that every finalizer and display path would need updates. The adopted design stores instructions in the `skill` tool's ordinary JSON output and splits them out only in `expand_skill_loads` during request building.
 - On 2027-01-01 the user confirmed all four assumptions (including current-version `cid:skill:` URLs), approved copying skill files into NATS at load, approved paid runs up to 1M input tokens each for T1 and T15, removed `late_tools: fixed` / criterion P3 in favor of `drop_block`, and authorized implementation starting with PR 1.
 
-### Current status of T1 (probe script and credentials)
-- **Sandbox credentials (2027-01-01):** No Anthropic/OpenAI keys or env file (APIs return 401), no Codex login file, and the container Bedrock credential endpoint returns HTTP 500. The probe script is built for host-side execution outside the sandbox.
-- **Empty optional credentials fix:** `Credentials.check` in `scripts/probe_late_tools.py` treats empty `session` and `organization` values as `None` (unset). Offline tests verify empty `AWS_SESSION_TOKEN` omits `x-amz-security-token` after signing and empty `organization_id` omits `openai-organization`.
-- **Offline verification recorded:** `python3 scripts/test_probe_late_tools.py` (48 pass), `python3 scripts/probe_late_tools.py --dry-run` (exit 0), `git diff --check` clean. No live requests were sent.
+### Live Anthropic probe results (2027-01-02)
+- Run from 03:43Z against the direct Anthropic API using an Anthropic Console key (script at `9c2d71a8d`). One conversation per case unless noted.
+- **Input tokens used: 110,975 of the 1,000,000 shared with T12 and T13** (cached included). Pass `--already-used 110975` to subsequent runs.
+- **Question 1 (`defer_loading` + `tool_reference`-only result):** Pass (single and parallel) on `claude-fable-5-1`, `claude-fable-5-2`, `claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-sonnet-5-5`, `claude-sonnet-5-6`, and `claude-haiku-5-5`. Each model called exactly the loaded tools and read back every cached token written by the first request. No thinking mismatch reported (Opus 5, Opus 5.5, and Sonnet 5.5 return no mismatch field).
+  - Note: Haiku 5.5 single passed 3 of 4 times; once the tool loaded and cache held, but Haiku ended the turn because the skill's instruction to act "isn't something you asked for." Keep this wording risk in mind for T12, T13, and pilots.
+- **Question 2 (tool list changed with signed thinking replayed):**
+  - **Need `drop_block` added:** `claude-opus-5-5`, `claude-sonnet-5-5`. Shipped settings return HTTP 400 `Invalid signature in thinking block. The block is bound to a different conversation`. Adding `drop_block` with the beta header succeeds and lists dropped thinking.
+  - **Shipped `drop_block` works (drop confirmed):** `claude-fable-5-1`, `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`.
+  - No tested model merely accepted the changed list without `drop_block`.
+  - Follow-up read 0 cached tokens in every case (changing the tool list loses the cache, as expected).
+- **Untested:** `claude-mythos-5-1` and `claude-mythos-5-2` (HTTP 404, unavailable on this account). Bedrock (Q2, Q3), OpenAI and Codex (Q4), and Vertex (Q5) still need credentials on the host.
 
-### Provider documentation findings (not tested live)
-- **Anthropic Messages:** `defer_loading: true` + `tool_reference` (`tool_name`) works on Claude 4.5+, Bedrock InvokeModel, and Vertex (not Bedrock Converse) with no beta header. `tool_reference` cannot share a `tool_result` with text/images/documents (400). At least one non-deferred tool is required (`skill` qualifies). `cache_control` on deferred tools and references to undeclared tools return 400. Changed tool lists with replayed thinking return 400 on several newer Claude models unless `prefix_mismatch_behavior: drop_block` is set.
+### PR #3873 review fixes and earlier probe work
+- `scripts/probe_late_tools.py` follow-ups now mark calls to a late tool not loaded by the first reply as inconclusive; parallel first replies require both skill loads and `lookup_ticket`; models without thinking settings are omitted from Q2; Anthropic key order is `CLAUDE_API_KEY`, `ANTHROPIC_API_KEY`, `claude.yaml`; dry-run estimate notes it excludes HTTP retries.
+- Empty optional `session` and `organization` credentials are treated as unset (`None`), omitting `x-amz-security-token` and `openai-organization` headers.
+- Verification on approved head: `python3 scripts/test_probe_late_tools.py` (51 pass), `python3 scripts/test_probe_reasoning_summaries.py` (36 pass), `python3 scripts/check_changesets.py` OK, `--dry-run` (exit 0; 58 cases, max 552,273 of 600,000).
+- Earlier sandbox note: no OpenAI/Codex/Vertex/Bedrock credentials available in the sandbox. PR #3873 tracks PR 1; next branch is `feat/agent-skills-implementation-2` from `main` after merge.
+
+### Provider documentation findings (remaining routes not tested live)
+- **Anthropic Messages:** `defer_loading: true` + `tool_reference` (`tool_name`) works on Claude 4.5+, Bedrock InvokeModel, and Vertex (not Bedrock Converse) with no beta header. `tool_reference` cannot share a `tool_result` with text/images/documents (400). At least one non-deferred tool is required.
 - **OpenAI Responses:** `additional_tools` (`role: "developer"`) in `input` works on `gpt-5.4`+ and must be replayed unchanged. Changing `tools` misses cache / may drop reasoning items without error. Some compatible endpoints reject `additional_tools`.
 - **Bedrock Converse:** Requires alternating roles; `[toolResult, ..., text]` in one user turn is documented to work.
 - **Gemini / Chat Completions:** No native late tool addition on `generateContent` or Chat Completions.
@@ -156,21 +169,21 @@ Note on L3: on Claude with `native`, confirmation text follows all tool results 
   - `system_vars::template_error` currently drops `error.detail()` when a range matches text (must fix for C4).
   - `safe_join_path` is lexical only and does not block symlinks; skill file publishing must canonicalize or skip symlinks.
   - Cross-package tools use `<pkg>__<server>_<tool>` for foreign packages vs `<server>_<tool>` locally; `daemon_background::configured_worker_services` must include lazy skills' `use_tools` so servers start.
-  - `harnx validate` checks unknown keys via `serde_ignored` and tool refs via `config_check/tool_refs.rs`; `harnx info agent` uses `render_agent_dump` (reflects package patches, not `$user` patches).
+  - `harnx validate` checks unknown keys via `serde_ignored` and tool refs via `config_check/tool_refs.rs`; `harnx info agent` uses `render_agent_dump`.
   - `docs/agents/patches.md` role-tailoring example needs updating to cover `use_tools`, `bash_tools`, and `skills` (R3).
   - Existing GitHub context: #3114 superseded by decision 1/4; #3119 out of scope; #3116 motivates the `ast-grep-rewrite` pilot. Open PR #3392 touches compaction/`session.rs` and should be checked before T6/T7/T10.
 - **Turn loop, persistence, compaction, and tokens:**
   - Real agent loop is `crates/harnx-runtime/src/agent_loop.rs`. `Input.resolved_tools` currently conflates prompt, declared, and admitted tools.
-  - `SessionLogEntry` new variants are breaking (deploy readers before writers); keeping skill instructions inside `skill`'s `ToolOutput.output` avoids schema changes and keeps live/replay ordering identical (`ordering.rs` buffers mid-tool user messages behind `ToolCalls`).
-  - `ToolRepeatGuard` resets call repeats on compaction (`session.compressed_messages.len()` change); `ResultRepeatGuard` tracks results >= 8 KiB and needs an exemption for `skill`.
+  - `SessionLogEntry` new variants are breaking; keeping skill instructions inside `skill`'s `ToolOutput.output` avoids schema changes and keeps live/replay ordering identical (`ordering.rs` buffers mid-tool user messages behind `ToolCalls`).
+  - `ToolRepeatGuard` resets call repeats on compaction; `ResultRepeatGuard` tracks results >= 8 KiB and needs an exemption for `skill`.
   - Compaction keeps or drops whole rounds (`KeepPlan`); `compact_session_with` is the single path for auto and manual compaction. `context_tokens::record` must account for loaded instructions and newly callable tool definitions.
-  - `InteractionCheckpoint` `ResultSnapshot` is `#[serde(deny_unknown_fields)]` and omits runtime-only sideband fields, confirming why instructions belong in `ToolResult.output`.
+  - `InteractionCheckpoint` `ResultSnapshot` is `#[serde(deny_unknown_fields)]` and omits runtime-only sideband fields.
 - **Providers, attachments, and UI:**
-  - All 10 LLM clients (`openai`, `openai-compatible`, `codex`, `gemini`, `claude`, `cohere`, `azure-openai`, `vertexai`, `bedrock`, `llama-server`) emit consecutive user messages after tool results without merging.
-  - `scripts/update_models.py` `HARNX_ONLY_FIELDS` must include `late_tools` so weekly refreshes preserve it.
+  - All 10 LLM clients emit consecutive user messages after tool results without merging.
+  - `scripts/update_models.py` `HARNX_ONLY_FIELDS` must include `late_tools`.
   - `harnx-attachment-tools`, `harnx-fs-tools` (NATS mode), and `harnx-k8s-sandbox-tools` gateway all resolve through `harnx_blob_store::resolve*`. Sandbox pods lack NATS access, confirming why skill files are published to NATS (`harnx_attachments` under `skill/`).
   - Separate `SkillUrl` avoids modifying `CidUrl` consumers in plans, review, and `/v1/cid/` (which fails closed).
-  - `attachment_read` trusts stored MIME type; `.sh` must be stored as `text/x-shellscript` (not `application/x-sh`) to avoid binary rejection. `fs_write_attachment` uses plain `std::fs::write` (no `+x`).
-  - `web/src/markdownUrl.ts` strips unknown `cid:` schemes cleanly. Existing `ToolCallCard`, `RuntimeNoteBlock`, and `CompactionMarker` components provide the UI tokens and a11y patterns.
-  - Pilot sizes: `ast-grep-rewrite.md` (51 lines, 2,524 chars, 8 agents), `pr-artifacts.md` (11 lines, 857 chars, 3 agents). No benchmark runner exists; `HARNX_LLM_TRACE` supports T15 measurement.
+  - `attachment_read` trusts stored MIME type; `.sh` must be stored as `text/x-shellscript` (not `application/x-sh`). `fs_write_attachment` uses plain `std::fs::write` (no `+x`).
+  - `web/src/markdownUrl.ts` strips unknown `cid:` schemes cleanly. Existing `ToolCallCard`, `RuntimeNoteBlock`, and `CompactionMarker` components provide UI tokens and a11y patterns.
+  - Pilot sizes: `ast-grep-rewrite.md` (51 lines, 2,524 chars, 8 agents), `pr-artifacts.md` (11 lines, 857 chars, 3 agents). `HARNX_LLM_TRACE` supports T15 measurement.
 - **Repo conventions:** Tokio async, `anyhow::Result`, preserve MIT/Apache-2.0 headers, `Value::sort_all_objects()` before hashing JSON, changesets for user-visible changes, Conventional Commits (plan delivery follows Clio plain style), `cargo xtask test` / `cargo nextest run --workspace -E '...'` (never `cargo test`).
