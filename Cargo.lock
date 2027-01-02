@@ -5527,7 +5527,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
- "sha1 0.10.6",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "shell-words",
  "similar 3.3.0",
