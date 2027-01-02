@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Submit decision flow (issue 3802)</title>
+<style>body{margin:16px;font:14px/1.5 system-ui,sans-serif;background:#f6f8fa;color:#1f2328}h1{font-size:20px}svg{width:100%;max-width:900px;height:auto;background:#fff;border:1px solid #d0d7de;border-radius:8px}text{font:13px system-ui,sans-serif;fill:#1f2328}.b{fill:#f6f8fa;stroke:#59636e}.q{fill:#ddf4ff;stroke:#0969da}.ok{fill:#dafbe1;stroke:#1a7f37}.no{fill:#fff8c5;stroke:#9a6700}.l{stroke:#59636e;fill:none;marker-end:url(#a)}.t{font-weight:600}</style></head><body>
+<h1>What the server does with a submit</h1>
+<p>Every check runs inside one compare-and-swap attempt, in this order.</p>
+<svg viewBox="0 0 900 800" role="img" aria-labelledby="t d"><title id="t">Submit decision flow</title><desc id="d">Replay check, changed content check, nothing to send check, already approved check, then write and deliver.</desc>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#59636e"/></marker></defs>
+<rect class="b" x="40" y="20" width="400" height="56" rx="6"/><text class="t" x="56" y="44">POST submissions</text><text x="56" y="64">key, verdict, message, list of what the page showed</text>
+<path class="l" d="M240 76V110"/>
+<rect class="q" x="40" y="112" width="400" height="56" rx="6"/><text class="t" x="56" y="136">Same reviewer already used this key?</text><text x="56" y="156">Compare verdict and message</text>
+<path class="l" d="M440 140H518"/><text x="462" y="132">yes</text>
+<rect class="ok" x="520" y="112" width="350" height="56" rx="6"/><text x="536" y="136">Return the original success, no delivery.</text><text x="536" y="156">Different content under one key: 422</text>
+<path class="l" d="M240 168V212"/><text x="250" y="194">no</text>
+<rect class="q" x="40" y="214" width="400" height="74" rx="6"/><text class="t" x="56" y="238">My unsent content or last submit changed?</text><text x="56" y="258">For Approve on a plan, plan text too.</text><text x="56" y="278">Ignores agents, other reviewers, completing</text>
+<path class="l" d="M440 251H518"/><text x="462" y="243">yes</text>
+<rect class="no" x="520" y="214" width="350" height="74" rx="6"/><text x="536" y="238">409. Nothing sent.</text><text x="536" y="258">Page shows what changed, then</text><text x="536" y="278">Confirm submits again</text>
+<path class="l" d="M240 288V332"/><text x="250" y="314">no</text>
+<rect class="q" x="40" y="334" width="400" height="56" rx="6"/><text class="t" x="56" y="358">Anything unsent, or a message?</text><text x="56" y="378">Counts comments, edits, replies, reopenings</text>
+<path class="l" d="M240 390V452"/><text x="250" y="424">yes</text>
+<path class="l" d="M440 362H518"/><text x="462" y="354">no</text>
+<rect class="q" x="520" y="334" width="350" height="56" rx="6"/><text class="t" x="536" y="358">Which verdict?</text><text x="536" y="378">Is my approval of this version standing?</text>
+<path class="l" d="M610 390V452"/><path class="l" d="M790 390V452"/>
+<rect class="no" x="500" y="454" width="190" height="74" rx="6"/><text x="512" y="478">Comment, Request</text><text x="512" y="498">changes: 422, add a</text><text x="512" y="518">comment or message</text>
+<rect class="ok" x="705" y="454" width="180" height="74" rx="6"/><text x="717" y="478">Approve, standing:</text><text x="717" y="498">nothing sent, says</text><text x="717" y="518">already approved</text>
+<path class="l" d="M520 382L442 470"/><text x="446" y="420">Approve, not standing</text>
+<rect class="ok" x="40" y="454" width="400" height="94" rx="6"/><text class="t" x="56" y="478">Write one submission</text><text x="56" y="498">Mark my messages sent. Leave others' drafts unsent.</text><text x="56" y="518">Reopen threads I reopened, or that an agent</text><text x="56" y="538">completed and I now have changes in</text>
+<path class="l" d="M240 548V592"/>
+<rect class="q" x="40" y="594" width="400" height="40" rx="6"/><text class="t" x="56" y="619">Pushed commit or plan?</text>
+<path class="l" d="M440 614H518"/><text x="462" y="606">no</text>
+<rect class="b" x="520" y="594" width="350" height="40" rx="6"/><text x="536" y="619">Browser-only: agents never see it</text>
+<path class="l" d="M240 634V678"/><text x="250" y="660">yes</text>
+<rect class="ok" x="40" y="680" width="830" height="94" rx="6"/><text class="t" x="56" y="704">Notify linked sessions, wake harnx-review wait</text><text x="56" y="724">Reviewer, verdict, message, the threads in this submit, and how many earlier threads are open.</text><text x="56" y="744">Agents see last sent text only. An unsent edit or draft is described, never quoted.</text><text x="56" y="764">Delivery is best effort. reviews_feedback always has every sent thread and message.</text>
+</svg></body></html>
