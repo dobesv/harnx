@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Sends a review's deliveries one at a time, and drops those that a newer one replaced.
+//! Sends the deliveries of a review without a ledger one at a time, and drops those that a newer
+//! one replaced.
 //!
 //! Each submit spawns its own delivery task, and a plan delivery reads every commented item
-//! before it sends, so a task for an older submit can be ready to send after a newer one. What
-//! happens then depends on the review:
-//!
-//! - In a review with a ledger, each prompt has only what its own submission sent, so none can
-//!   replace another and all go out ([`Reserved::turn`]). They can arrive out of order. Each gives
-//!   its submission number and says that `reviews_feedback` is authoritative.
-//! - In a review without one, every prompt lists all reviewers' current selections at its
-//!   revision, so once a newer revision has gone out an older one only repeats stale feedback:
-//!   [`Reserved::admit`] drops it. The rest of this comment is about these.
+//! before it sends, so a task for an older submit can be ready to send after a newer one. Every
+//! prompt lists all reviewers' current selections at its revision, so once a newer revision has
+//! gone out an older one only repeats stale feedback: [`Reserved::admit`] drops it. In a review
+//! with a ledger, each prompt has only what its own submission sent, so none is dropped; see
+//! [`notify`](super::notify).
 //!
 //! A review's stored revision only grows, across generations too (a reopened review is a new
 //! write to the same key), so the last delivered revision is all a target needs. A revision
@@ -37,8 +34,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 /// Targets remembered before idle entries are pruned.
 pub(super) const PRUNE_AT: usize = 1024;
 
-/// The revision last delivered to one review target. Submissions to a review with a ledger don't
-/// change it.
+/// The revision last delivered to one review target.
 type Last = Option<u64>;
 
 #[derive(Default)]
@@ -74,12 +70,6 @@ impl Reserved {
     /// The target's name, for logs.
     pub(super) fn key(&self) -> &str {
         &self.key
-    }
-
-    /// Waits for any delivery to this target already sending. The next one waits until the
-    /// returned guard is dropped.
-    pub(super) async fn turn(self) -> impl Send {
-        self.slot.lock_owned().await
     }
 
     /// Waits for any delivery to this target already sending, then admits this one unless

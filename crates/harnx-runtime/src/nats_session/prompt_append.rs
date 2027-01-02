@@ -6,8 +6,10 @@ use harnx_core::session::SessionLogEntry;
 
 /// The bound invocation's turn already ended before this prompt's message
 /// was appended — a steering join raced the turn's `TurnEnd` (CodeRabbit O1).
-/// The refusal stays an error for callers without an in-call recovery path;
-/// inherited steering callers re-decide the admission when they catch it.
+/// `append_user_content` re-decides the admission when it catches this in a
+/// session with `with_steering_admission`. From any other entry point the
+/// refusal stays an error, and delivering the same prompt id again as steering
+/// re-decides it.
 #[derive(Debug)]
 pub(super) struct LateSteeringRefusal;
 
@@ -77,7 +79,7 @@ impl NatsSession {
                 .await?
             {
                 if invocation_terminal_seq(&entries, seq).is_some() {
-                    // Typed (CodeRabbit O1) so an inherited steering caller
+                    // Typed (CodeRabbit O1) so a steering caller
                     // can re-decide this proven-undeliverable join in-call;
                     // everyone else still surfaces the refusal.
                     return Err(LateSteeringRefusal.into());

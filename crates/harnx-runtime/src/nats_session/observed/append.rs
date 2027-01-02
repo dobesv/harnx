@@ -92,7 +92,9 @@ impl NatsSession {
         id: &str,
     ) -> Result<Option<AppendedPrompt>> {
         let plan = Box::pin(self.observer_plan()).await?;
-        let Some(row) = plan.raw().iter().find(|row| matches!(&row.kind, EntryKind::Message { id: Some(found), role, .. } if role.is_user() && found == id)) else { return Ok(None) };
+        let Some(user_msg_seq) = user_row(&plan, id) else {
+            return Ok(None);
+        };
         let execution_id = self
             .metadata_store
             .prompt_admission(&self.storage_key, id)
@@ -100,7 +102,7 @@ impl NatsSession {
             .map(|a| a.invocation_id.as_str().to_owned());
         Ok(Some(AppendedPrompt {
             user_msg_id: id.into(),
-            user_msg_seq: row.source.sequence(),
+            user_msg_seq,
             execution_id,
             events: None,
             live: None,
@@ -119,6 +121,11 @@ impl NatsSession {
     ) -> Result<u64> {
         let mut plan = Box::pin(self.observer_plan()).await?;
         for _ in 0..OBSERVER_CAS_ATTEMPTS {
+            // A competing delivery can have added the row since the caller
+            // looked. The tail fence only refuses rows this plan doesn't have.
+            if let Some(sequence) = user_row(&plan, message_id) {
+                return Ok(sequence);
+            }
             let tail = plan.cut().upper_sequence();
             let view = AdmissionView::Observer(&plan);
             let admission = self
@@ -155,14 +162,25 @@ impl NatsSession {
             {
                 return Ok(sequence);
             }
-            let previous_tail = tail;
             plan = Box::pin(self.observer_plan()).await?;
-            if let Some(row) = plan.raw().iter().find(|row| row.source.sequence() > previous_tail && matches!(&row.kind, EntryKind::Message { id: Some(id), .. } if id == message_id)) {
-                return Ok(row.source.sequence());
-            }
+        }
+        // The last conflict can have been a delivery of this same prompt.
+        if let Some(sequence) = user_row(&plan, message_id) {
+            return Ok(sequence);
         }
         anyhow::bail!("session log tail kept moving; prompt not appended")
     }
+}
+
+/// Where the plan's log has the user message `id`.
+fn user_row(plan: &ReplayPlan, id: &str) -> Option<u64> {
+    plan.raw()
+        .iter()
+        .find(|row| {
+            matches!(&row.kind, EntryKind::Message { id: Some(found), role, .. }
+                if role.is_user() && found == id)
+        })
+        .map(|row| row.source.sequence())
 }
 
 pub(in crate::nats_session) fn steered_rows_outstanding_metadata<

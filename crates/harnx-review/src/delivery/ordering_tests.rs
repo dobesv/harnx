@@ -81,7 +81,7 @@ impl Fake {
     }
 }
 
-fn row(storage_key: &str, route: Route) -> Registration {
+pub(super) fn row(storage_key: &str, route: Route) -> Registration {
     Registration {
         v: 1,
         storage_key: storage_key.into(),
@@ -99,6 +99,19 @@ fn row(storage_key: &str, route: Route) -> Registration {
 impl Outbox for Arc<Fake> {
     async fn linked(&self, _: &ReviewTarget) -> Result<Vec<Registration>> {
         Ok(self.rows.clone())
+    }
+
+    async fn linked_keys(&self, _: &ReviewTarget) -> Result<Vec<String>> {
+        Ok(self
+            .rows
+            .iter()
+            .map(|row| row.storage_key.clone())
+            .collect())
+    }
+
+    async fn link(&self, _: &ReviewTarget, storage_key: &str) -> Result<Option<Registration>> {
+        let mut rows = self.rows.iter();
+        Ok(rows.find(|row| row.storage_key == storage_key).cloned())
     }
 
     async fn deliver_text(

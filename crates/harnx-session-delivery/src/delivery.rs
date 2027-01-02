@@ -74,7 +74,13 @@ impl SessionDelivery {
     /// is accepted.
     ///
     /// While the session runs a turn, the prompt is admitted as steering input for that turn.
-    /// A second delivery with the same `admission_id` replays the existing row.
+    /// A second delivery with the same `admission_id` replays the existing row, so repeating a
+    /// delivery that failed or was cut off never adds the prompt twice. If the turn the prompt was
+    /// admitted to has ended since, it joins the running turn or gets its own.
+    ///
+    /// Repeating doesn't always get the prompt in. If the failed delivery had already started a
+    /// turn for the prompt, another prompt can join that turn. Once it ends, every further delivery
+    /// under this `admission_id` is refused.
     pub async fn deliver_text(
         &self,
         target: &DeliveryTarget,

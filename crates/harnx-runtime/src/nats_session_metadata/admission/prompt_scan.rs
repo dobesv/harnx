@@ -3,10 +3,10 @@
 //! A prompt belongs to invocation X when its id is X, or when its binding
 //! names X and X's admission record exists. That is all
 //! [`SessionMetadataStore::prompt_admission`] can resolve to: `admission`
-//! refuses a record whose invocation differs from its key, and a binding is
-//! written once and never changed. So the scan reads each prompt's binding
-//! and X's own record once, rather than every prompt's binding and the record
-//! it names. A corrupt record of some other invocation therefore no longer
+//! refuses a record whose invocation differs from its key, and a binding
+//! never changes once its prompt has a row. So the scan reads each prompt's
+//! binding and X's own record once, rather than every prompt's binding and the
+//! record it names. A corrupt record of some other invocation therefore no longer
 //! fails the scan, since the scan never reads it.
 //!
 //! A fresh invocation owns no earlier prompt, so its scan reads every binding

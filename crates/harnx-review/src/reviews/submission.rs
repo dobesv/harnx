@@ -105,8 +105,8 @@ impl ReviewStore {
     ///
     /// That includes a replay. The first request may have been saved without anyone noticing: when
     /// the store can't confirm a write, the reviewer gets `review_unavailable` and agents get
-    /// nothing. Sessions that already have the prompt don't get another. It's best
-    /// effort for the others, see `Delivery::deliver_submission`.
+    /// nothing. Sessions that already have the prompt don't get another. For the others, see
+    /// `delivery::notify`.
     pub(super) async fn submit_unsent(
         &self,
         target: &ReviewTarget,

@@ -134,7 +134,7 @@ fn head_key(storage: &str) -> String {
 }
 fn prompt_key(storage: &str, id: &str) -> String {
     // Transcript IDs are opaque, not KV-safe identifiers (imports can contain
-    // spaces or punctuation). The immutable binding still stores the real ID.
+    // spaces or punctuation). The binding itself stores the invocation's ID.
     let key = harnx_core::session_identity::session_key(Some(storage), id);
     format!("sessions/{storage}/prompt_admissions/{key}")
 }

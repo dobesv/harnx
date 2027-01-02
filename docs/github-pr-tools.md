@@ -253,6 +253,15 @@ registered (`HARNX_GITHUB_PR_WATCH_TTL_SECONDS`); calling
 credential error (401, 403, 404) on an open pull request doesn't end a watch; the poll is
 retried later.
 
+In a rare case, `last_error` keeps saying `session admission already completed; cannot
+append late steering`: the delivery reserved a turn, another prompt used it, and that
+turn ended before this batch was appended. Renewing the watch keeps the refused batch, so
+unwatch the pull request, watch it again and check for missed events. For a closed PR,
+unwatch it and check for missed events; otherwise its watch keeps retrying until expiry.
+If `pull_request: null`, its branch had several open: unwatch the branch, then watch the
+one you want by `pr_url` or the branch with `base`. For fork branches, pass `head_owner`
+(or prefix the branch with `FORK:`) when watching or unwatching.
+
 When the pull request is merged or closed, the last poll still reads its comments,
 reviews and checks. A list that can't ever be read is skipped for good: GitHub answers
 404 or another 4xx (anything but 401, 403, 408 and 429), the body doesn't decode, it's over

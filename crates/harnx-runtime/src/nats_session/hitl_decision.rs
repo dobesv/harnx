@@ -351,8 +351,9 @@ impl NatsSession {
         tool_round_seq: u64,
         entries: &[(u64, SessionLogEntry)],
     ) -> Result<Option<(u64, String, String)>> {
-        // Prompt bindings are immutable admission facts; queued steering rows may
-        // appear after the round, so inspect only prompts preceding its ToolCalls.
+        // A prompt's binding no longer changes once its row is in the log, and
+        // only such prompts are read here. Queued steering rows may appear after
+        // the round, so inspect only prompts preceding its ToolCalls.
         for (seq, entry) in entries
             .iter()
             .rev()
