@@ -20,6 +20,8 @@ An agent can also have a companion data directory at `<harnx-config-dir>/agents/
 
 An agent file has two parts: YAML front-matter (configuration) and a Markdown body (the system prompt).
 
+The front-matter starts at the first byte of the file with `---` and ends at the next line made up only of `---`. That line can't be indented; extra hyphens and trailing whitespace are fine. A `---` inside a value or comment doesn't end it. Without a closing line, Harnx reads the whole file as the prompt.
+
 Here's a complete example showing all available front-matter fields:
 
 ```markdown

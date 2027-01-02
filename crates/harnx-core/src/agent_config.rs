@@ -42,8 +42,12 @@ pub fn collect_agent_variables(values: &[String]) -> Result<Option<AgentVariable
     ))
 }
 
+/// The closing marker must be a whole unindented line, so hyphens inside a
+/// value or comment don't end the front matter. Extra hyphens and trailing
+/// whitespace are allowed because existing agent files may have them.
+/// `[^\S\n]*` also takes the `\r` of a CRLF line.
 static RE_METADATA: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\A-{3,}\s*(.*?)\s*-{3,}\s*(.*)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?ms)\A-{3,}\s*(.*?)^-{3,}[^\S\n]*$(.*)").unwrap());
 
 /// An agent or skill file split at its front matter.
 pub(crate) struct MarkdownParts<'a> {
@@ -54,8 +58,7 @@ pub(crate) struct MarkdownParts<'a> {
 }
 
 /// Split an agent or skill file into its front matter and prompt, both trimmed. `None`
-/// when the file doesn't start with a `---` block. The front matter ends at the
-/// first `---`, even one inside a value.
+/// when the file doesn't start with a `---` block closed by a `---` line.
 pub(crate) fn split_markdown(content: &str) -> Option<MarkdownParts<'_>> {
     let caps = RE_METADATA.captures(content).ok().flatten()?;
     let (metadata, prompt) = (caps.get(1)?, caps.get(2)?);
@@ -1265,6 +1268,93 @@ You are an agent.\n";
             instructions.contains("model: openai:gpt-4o"),
             "expected mid-file --- block to be part of prompt, got: {instructions:?}"
         );
+    }
+
+    #[test]
+    fn front_matter_ends_only_at_a_marker_line() {
+        let cases = [
+            (
+                "value",
+                "---\ndescription: Cut a release --- carefully\nuse_tools: fs_read\n---\nBody",
+                "description: Cut a release --- carefully\nuse_tools: fs_read",
+                "Body",
+            ),
+            (
+                "comments",
+                "---\n# --- tools ---\n# ---\nuse_tools: fs_read\n---\nBody",
+                "# --- tools ---\n# ---\nuse_tools: fs_read",
+                "Body",
+            ),
+            (
+                "indented line in a block scalar",
+                "---\ninstructions: |\n  One\n  ---\n  Two\n---\nBody",
+                "instructions: |\n  One\n  ---\n  Two",
+                "Body",
+            ),
+            (
+                "line that starts with the marker",
+                "---\n---key: a\nuse_tools: fs_read\n---\nBody",
+                "---key: a\nuse_tools: fs_read",
+                "Body",
+            ),
+            (
+                "prompt body",
+                "---\nuse_tools: fs_read\n---\nOne --- two\n---\nThree",
+                "use_tools: fs_read",
+                "One --- two\n---\nThree",
+            ),
+            (
+                "CRLF",
+                "---\r\ndescription: a --- b\r\nuse_tools: fs_read\r\n---\r\nBody\r\n",
+                "description: a --- b\r\nuse_tools: fs_read",
+                "Body",
+            ),
+            (
+                "long markers with trailing whitespace",
+                "-----  \nuse_tools: fs_read\n---- \t\nBody",
+                "use_tools: fs_read",
+                "Body",
+            ),
+            (
+                "marker at end of file",
+                "---\nuse_tools: fs_read\n---",
+                "use_tools: fs_read",
+                "",
+            ),
+            ("empty", "---\n---\nBody", "", "Body"),
+            ("empty CRLF", "---\r\n\r\n---\r\nBody", "", "Body"),
+        ];
+        for (case, content, front_matter, prompt) in cases {
+            let parts = split_markdown(content).unwrap_or_else(|| panic!("{case}: no split"));
+            assert_eq!(parts.front_matter, front_matter, "{case}");
+            assert_eq!(parts.prompt, prompt, "{case}");
+            assert!(content[parts.offset..].starts_with(front_matter), "{case}");
+        }
+    }
+
+    #[test]
+    fn hyphens_in_front_matter_keep_later_settings() {
+        let content =
+            "---\ndescription: Cut a release --- carefully\nuse_tools: fs_read\n---\nYou cut releases.";
+        let agent = AgentConfig::from_markdown("release", content).unwrap();
+        assert_eq!(agent.description(), "Cut a release --- carefully");
+        assert_eq!(agent.use_tools(), Some(vec!["fs_read".to_string()]));
+        assert_eq!(
+            agent.interpolated_instructions().unwrap(),
+            "You cut releases."
+        );
+    }
+
+    #[test]
+    fn front_matter_without_a_closing_line_is_prompt() {
+        for content in [
+            "---\nUse --- for dashes.",
+            "------\nA rule, then text.",
+            "---\nuse_tools: fs_read\n--- end\nBody",
+            "---\nuse_tools: fs_read\n  ---\nBody",
+        ] {
+            assert!(split_markdown(content).is_none(), "{content:?}");
+        }
     }
 
     #[test]
