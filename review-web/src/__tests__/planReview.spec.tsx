@@ -251,7 +251,11 @@ describe('PlanMarkdown security and rendering', () => {
     ].join('\n');
 
     const { container } = render(
-      <PlanMarkdown content={content} onSelectCidUrl={onSelectCidUrl} />,
+      <PlanMarkdown
+        content={content}
+        onSelectCidUrl={onSelectCidUrl}
+        knownCidUrls={new Set([TASK_URL, PNG_ATT_URL])}
+      />,
     );
 
     expect(screen.getByRole('heading', { name: 'Safe Heading' })).toBeInTheDocument();
@@ -286,7 +290,11 @@ describe('PlanMarkdown security and rendering', () => {
     ].join('\n');
 
     const { container } = render(
-      <PlanMarkdown content={content} onSelectCidUrl={onSelectCidUrl} />,
+      <PlanMarkdown
+        content={content}
+        onSelectCidUrl={onSelectCidUrl}
+        knownCidUrls={new Set([TASK_URL, PNG_ATT_URL])}
+      />,
     );
 
     expect(container.querySelector('img')).toBeNull();
@@ -315,7 +323,11 @@ describe('PlanMarkdown security and rendering', () => {
     ].join('\n');
 
     const { container } = render(
-      <PlanMarkdown content={content} onSelectCidUrl={onSelectCidUrl} />,
+      <PlanMarkdown
+        content={content}
+        onSelectCidUrl={onSelectCidUrl}
+        knownCidUrls={new Set([TASK_URL, PNG_ATT_URL])}
+      />,
     );
 
     expect(container.querySelector('img')).toBeNull();
@@ -353,6 +365,7 @@ describe('PlanMarkdown security and rendering', () => {
         content={content}
         onSelectCidUrl={onSelectCidUrl}
         htmlAttachmentUrls={htmlAttachmentUrls}
+        knownCidUrls={new Set([TASK_URL, PDF_ATT_URL])}
       />,
     );
 
@@ -385,6 +398,33 @@ describe('PlanMarkdown security and rendering', () => {
     await userEvent.click(pdfImgLink);
     expect(onSelectCidUrl).toHaveBeenCalledWith(PDF_ATT_URL);
     expect(onSelectCidUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders cid links outside knownCidUrls as non-interactive references in PlanMarkdown', async () => {
+    const otherTaskUrl = 'cid:plan:pantheon%2Fdaedalus/other/other-plan/tasks/t9';
+    const onSelectCidUrl = vi.fn();
+    const { container } = render(
+      <PlanMarkdown
+        content={`[Current Task](${TASK_URL})\n\n[Other Task](${otherTaskUrl})\n\n![Missing](${PDF_ATT_URL})`}
+        onSelectCidUrl={onSelectCidUrl}
+        knownCidUrls={new Set([TASK_URL])}
+      />,
+    );
+
+    const currentLink = screen.getByRole('link', { name: 'Current Task' });
+    await userEvent.click(currentLink);
+    expect(onSelectCidUrl).toHaveBeenCalledWith(TASK_URL);
+
+    const otherSpan = screen.getByText('Other Task');
+    expect(otherSpan.tagName).toBe('SPAN');
+    expect(otherSpan).toHaveClass('rv-plan-cid-ref');
+    expect(otherSpan).toHaveAttribute('title', otherTaskUrl);
+
+    const missingImg = screen.getByText('[Image: Missing]');
+    expect(missingImg.tagName).toBe('SPAN');
+    expect(missingImg).toHaveClass('rv-plan-image-fallback');
+    expect(missingImg).toHaveAttribute('title', PDF_ATT_URL);
+    expect(container.querySelector(`a[href="${otherTaskUrl}"]`)).toBeNull();
   });
 });
 
@@ -1702,7 +1742,7 @@ describe('PlanWorkspace end-to-end UI flow', () => {
       await Promise.resolve();
     });
     expect(
-      await within(planSection).findByText('L1 feedback', { selector: '.rv-comment-body' }),
+      await within(planSection).findByText('L1 feedback', { selector: '.rv-comment-body p' }),
     ).toBeInTheDocument();
     expect(within(noteSection).getByLabelText('Comment on L1')).toHaveValue('Note L1 draft kept');
 
@@ -5740,5 +5780,73 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     } finally {
       openSpy.mockRestore();
     }
+  });
+
+  it('renders cid links to absent items as plain references in both plan text and comments while keeping in-plan links clickable', async () => {
+    const otherPlanTaskUrl = 'cid:plan:pantheon%2Fdaedalus/other/other-plan/tasks/t9';
+    const unknownAttUrl = 'cid:media:pantheon%2Fdaedalus/other/deadbeef';
+    const view = makePlanView();
+    view.items = [
+      {
+        ...view.items[0],
+        content: [
+          '---',
+          'title: Plan Review Tooling',
+          '---',
+          `[Open Task](${TASK_URL})`,
+          '',
+          `[Other Plan Task](${otherPlanTaskUrl})`,
+          '',
+          `[Unknown Att](${unknownAttUrl})`,
+        ].join('\n'),
+      },
+      view.items[1],
+    ];
+    view.review.review.comments = [
+      makeCreatedPlanComment(
+        'f'.repeat(32),
+        [
+          `Comment [Open Task](${TASK_URL})`,
+          `Comment [Other Plan Task](${otherPlanTaskUrl})`,
+          `Comment [Unknown Att](${unknownAttUrl})`,
+        ].join('\n'),
+        PLAN_URL,
+        view.review.review.url,
+        { itemUrl: PLAN_URL, revision: 1 },
+      ),
+    ];
+
+    const planApiUrl = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    stubPlanFetch(async (url, method) => {
+      if (url === planApiUrl && method === 'GET') {
+        return jsonResponse(view);
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    const planSection = await screen.findByRole('region', { name: 'Plan: Plan Review Tooling' });
+    await user.click(within(planSection).getByRole('button', { name: 'Rendered' }));
+
+    const commentBody = planSection.querySelector('.rv-comment-body') as HTMLElement;
+    expect(within(commentBody).getByRole('link', { name: 'Open Task' })).toHaveAttribute(
+      'href',
+      TASK_URL,
+    );
+    expect(within(commentBody).getByText('Other Plan Task').tagName).toBe('SPAN');
+    expect(within(commentBody).getByText('Unknown Att').tagName).toBe('SPAN');
+    expect(commentBody.querySelector(`a[href="${otherPlanTaskUrl}"]`)).toBeNull();
+    expect(commentBody.querySelector(`a[href="${unknownAttUrl}"]`)).toBeNull();
+
+    const planMarkdown = planSection.querySelector('.rv-plan-markdown') as HTMLElement;
+    expect(within(planMarkdown).getByRole('link', { name: 'Open Task' })).toHaveAttribute(
+      'href',
+      TASK_URL,
+    );
+    expect(within(planMarkdown).getByText('Other Plan Task').tagName).toBe('SPAN');
+    expect(within(planMarkdown).getByText('Unknown Att').tagName).toBe('SPAN');
+    expect(planMarkdown.querySelector(`a[href="${otherPlanTaskUrl}"]`)).toBeNull();
+    expect(planMarkdown.querySelector(`a[href="${unknownAttUrl}"]`)).toBeNull();
   });
 });
