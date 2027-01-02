@@ -19,6 +19,12 @@ pub const PACKAGES_DIR_NAME: &str = "packages";
 /// Package subdirectory holding one script tool definition per YAML file.
 pub const SCRIPT_TOOLS_DIR_NAME: &str = "script_tools";
 
+/// Subdirectory of the config dir or a package holding one folder per skill.
+pub const SKILLS_DIR_NAME: &str = "skills";
+
+/// The file in a skill folder that defines the skill.
+pub const SKILL_FILE_NAME: &str = "SKILL.md";
+
 /// Subdirectory holding per-registry credential configuration files.
 pub const PACKAGE_REPOS_DIR_NAME: &str = "package_repos";
 
@@ -306,6 +312,21 @@ pub fn agent_rag_file(agent_name: &str, rag_name: &str) -> PathBuf {
 /// config file) so that `HARNX_CONFIG_FILE` redirections are honoured, exactly as `clients_dir()` does.
 pub fn agents_config_dir() -> PathBuf {
     config_dir_path().join(AGENTS_DIR_NAME)
+}
+
+/// A skill's `SKILL.md`: `packages/<package>/skills/<name>/SKILL.md` under
+/// [`config_dir`] for a packaged skill, or `skills/<name>/SKILL.md` under
+/// [`config_dir_path`] without a package. The two roots differ when
+/// `HARNX_CONFIG_FILE` points outside the config dir.
+///
+/// Neither argument is checked: split untrusted names with
+/// [`crate::skills::split_skill_name`] first.
+pub fn skill_file(package: Option<&str>, name: &str) -> PathBuf {
+    package
+        .map_or_else(config_dir_path, package_dir)
+        .join(SKILLS_DIR_NAME)
+        .join(name)
+        .join(SKILL_FILE_NAME)
 }
 
 /// Per-agent instruction file: `<config_dir>/agents/<name>.md`.
