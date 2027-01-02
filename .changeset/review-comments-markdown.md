@@ -1,0 +1,4 @@
+---
+harnx: patch
+---
+Review comments and replies now render as Markdown on plan, commit and local pages, keeping single line breaks, pasted block HTML/JSX indentation, text that starts with `---`, extra table cells, unused link/footnote definitions, code fence info text, and custom ordered-list numbers. Edit boxes and edit-conflict previews keep raw text. Raw HTML stays escaped, unsafe links are stripped, images don't load, tables with extra cells or too many missing cells show as plain source text, and text nested too deeply or that can't be rendered appears as plain source in comments and plans instead of breaking the page. Wide code and tables scroll by keyboard, and `cid:` links open items on the current plan page while showing as plain text elsewhere. Submit-bar selection actions now wrap on narrow viewports so they don't overflow 320px screens.

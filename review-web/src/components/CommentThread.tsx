@@ -16,6 +16,7 @@ import {
 } from '../lib/reviewState.ts';
 import { shortCidLabel } from '../lib/planUtils.ts';
 import { extractRelativeHref } from '../lib/routes.ts';
+import { CommentMarkdown, type CidLinkProps } from './PlanMarkdown.tsx';
 
 export interface FormErrorState {
   code: string;
@@ -29,7 +30,7 @@ export interface EditBaseline {
 
 export type EditReconcileMode = 'keep-draft' | 'use-latest';
 
-interface CommentThreadProps {
+type CommentThreadProps = {
   comment: ReviewComment;
   review: ReviewDoc | null;
   actor: BrowserActor | null;
@@ -66,7 +67,7 @@ interface CommentThreadProps {
   staleComment?: StaleComment | null;
   planItemTitle?: string | null;
   rateLimitActive?: boolean;
-}
+} & CidLinkProps;
 
 export function CommentThread({
   comment,
@@ -105,6 +106,9 @@ export function CommentThread({
   staleComment = null,
   planItemTitle = null,
   rateLimitActive = false,
+  onSelectCidUrl,
+  htmlAttachmentUrls,
+  knownCidUrls,
 }: CommentThreadProps) {
   const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<number | null>(null);
   const confirmDelete = confirmDeleteVersion !== null;
@@ -120,6 +124,10 @@ export function CommentThread({
   const quote = comment.anchor.quote ?? null;
   const planQuote = planAnchor?.quote ?? null;
   const anchorHref = extractRelativeHref(comment.anchor.url, publicBase);
+
+  const cidProps: CidLinkProps = onSelectCidUrl
+    ? { onSelectCidUrl, knownCidUrls, htmlAttachmentUrls }
+    : { htmlAttachmentUrls };
 
   const handleEditSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -354,7 +362,11 @@ export function CommentThread({
           </div>
         </form>
       ) : (
-        <div className="rv-comment-body">{comment.body}</div>
+        <CommentMarkdown
+          content={comment.body}
+          className="rv-comment-body"
+          {...cidProps}
+        />
       )}
 
       {deleteError && (
@@ -459,7 +471,11 @@ export function CommentThread({
                   {formatTime(reply.created_at)}
                 </time>
               </div>
-              <div className="rv-reply-body">{reply.body}</div>
+              <CommentMarkdown
+                content={reply.body}
+                className="rv-reply-body"
+                {...cidProps}
+              />
             </li>
           ))}
         </ul>

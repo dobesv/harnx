@@ -10,6 +10,7 @@ import type {
   ComparisonWithReview,
   FileContent,
   FileEntry,
+  ReviewComment,
   ReviewTarget,
   ReviewVersion,
   Snapshot,
@@ -85,15 +86,28 @@ export function answerNextViewedWrite(answer: ViewedWriteAnswer): void {
 }
 
 /** Opens a comparison of `mockFiles` in the built UI, answering its API requests here. */
-export async function openMockReview(page: Page, mockFiles: MockFile[]): Promise<void> {
+export async function openMockReview(
+  page: Page,
+  mockFiles: MockFile[],
+  options?: { comments?: ReviewComment[] },
+): Promise<void> {
+  const activeReview: ReviewVersion = options?.comments
+    ? {
+        ...review,
+        review: {
+          ...review.review,
+          comments: options.comments,
+        },
+      }
+    : review;
   const comparison: ComparisonWithReview = {
     snapshot,
     target,
     files: fileEntries(mockFiles),
-    url: review.review.url,
+    url: activeReview.review.url,
     branches: { base: 'main', head: 'feature', remote_head_matches_pin: true },
     pr: { pull_request: null, open_url: null, unavailable: false },
-    review,
+    review: activeReview,
   };
   nextViewedWrite = null;
   const viewed: ViewedVersion = {
@@ -160,7 +174,7 @@ export async function openMockReview(page: Page, mockFiles: MockFile[]): Promise
     if (relative.endsWith('/events')) {
       return route.fulfill({ contentType: 'text/event-stream', body: 'retry: 3600000\n\n' });
     }
-    return route.fulfill({ json: review });
+    return route.fulfill({ json: activeReview });
   });
 
   await page.goto(`${BASE}owner/repo/compare/main...feature`);

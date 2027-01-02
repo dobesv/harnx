@@ -1821,7 +1821,8 @@ export function PlanWorkspace({
     ],
   );
 
-  const { commentsByTargetUrl, commentCounts, orphanComments, titleByUrl } = useMemo(() => {
+  const { commentsByTargetUrl, commentCounts, orphanComments, titleByUrl, knownTargetUrls } =
+    useMemo(() => {
     const byUrl = new Map<string, ReviewComment[]>();
     const counts = new Map<string, number>();
     const orphans: ReviewComment[] = [];
@@ -1854,6 +1855,7 @@ export function PlanWorkspace({
       commentCounts: counts,
       orphanComments: orphans,
       titleByUrl: titles,
+      knownTargetUrls: knownUrls,
     };
   }, [visiblePlanView]);
 
@@ -1924,6 +1926,9 @@ export function PlanWorkspace({
       staleComment={staleComment}
       planItemTitle={itemTitle}
       rateLimitActive={rateLimitActive}
+      onSelectCidUrl={handleSelectSidebarTarget}
+      htmlAttachmentUrls={htmlAttachmentUrls}
+      knownCidUrls={knownTargetUrls}
     />
   );
 
@@ -2395,6 +2400,7 @@ export function PlanWorkspace({
                           content={item.content}
                           onSelectCidUrl={handleSelectSidebarTarget}
                           htmlAttachmentUrls={htmlAttachmentUrls}
+                          knownCidUrls={knownTargetUrls}
                         />
                       ) : (
                         <div
