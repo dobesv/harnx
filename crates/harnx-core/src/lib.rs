@@ -50,6 +50,7 @@ pub mod session_identity;
 pub mod session_log;
 pub mod session_reconstruct;
 pub mod sink;
+pub mod skills;
 pub mod system_vars;
 pub mod text;
 pub mod text_mime;

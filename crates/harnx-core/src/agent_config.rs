@@ -45,22 +45,23 @@ pub fn collect_agent_variables(values: &[String]) -> Result<Option<AgentVariable
 static RE_METADATA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\A-{3,}\s*(.*?)\s*-{3,}\s*(.*)").unwrap());
 
-/// An agent file split at its front matter.
-struct AgentMarkdownParts<'a> {
-    front_matter: &'a str,
+/// An agent or skill file split at its front matter.
+pub(crate) struct MarkdownParts<'a> {
+    pub(crate) front_matter: &'a str,
     /// Byte offset of `front_matter` in the file.
     offset: usize,
-    prompt: &'a str,
+    pub(crate) prompt: &'a str,
 }
 
-/// Split an agent file into its front matter and prompt, both trimmed. `None`
-/// when the file doesn't start with a `---` block.
-fn split_agent_markdown(content: &str) -> Option<AgentMarkdownParts<'_>> {
+/// Split an agent or skill file into its front matter and prompt, both trimmed. `None`
+/// when the file doesn't start with a `---` block. The front matter ends at the
+/// first `---`, even one inside a value.
+pub(crate) fn split_markdown(content: &str) -> Option<MarkdownParts<'_>> {
     let caps = RE_METADATA.captures(content).ok().flatten()?;
     let (metadata, prompt) = (caps.get(1)?, caps.get(2)?);
     let untrimmed = metadata.as_str();
     let front_matter = untrimmed.trim();
-    Some(AgentMarkdownParts {
+    Some(MarkdownParts {
         front_matter,
         offset: metadata.start() + (untrimmed.len() - untrimmed.trim_start().len()),
         prompt: prompt.as_str().trim(),
@@ -71,7 +72,7 @@ fn split_agent_markdown(content: &str) -> Option<AgentMarkdownParts<'_>> {
 /// it, with the byte offset it starts at. `None` when there is none or it is
 /// empty; such a file is all prompt.
 pub fn agent_front_matter(content: &str) -> Option<(&str, usize)> {
-    split_agent_markdown(content)
+    split_markdown(content)
         .filter(|parts| !parts.front_matter.is_empty())
         .map(|parts| (parts.front_matter, parts.offset))
 }
@@ -295,7 +296,7 @@ struct PatchRuntimeState {
 
 impl AgentConfig {
     pub fn from_markdown(name: &str, content: &str) -> Result<Self> {
-        let (metadata, prompt) = match split_agent_markdown(content) {
+        let (metadata, prompt) = match split_markdown(content) {
             Some(parts) => (parts.front_matter, parts.prompt),
             None => ("", content.trim()),
         };

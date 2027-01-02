@@ -37,6 +37,7 @@ pub(crate) mod session_timing;
 pub(crate) mod session_tool_results;
 mod settings_split;
 mod shared_nats_clients;
+pub mod skills;
 mod tool_selection;
 pub(crate) use tool_selection::{is_bash_inner_tool_allowed, selector_matcher};
 mod tool_servers_split;
