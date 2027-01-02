@@ -125,7 +125,7 @@ opt-level = "z"
 
 [workspace.dependencies]
 thiserror = "2"
-bashkit = { version = "=0.23.0", default-features = false, features = ["jq"] }
+bashkit = { version = "=0.26.0", default-features = false, features = ["jq"] }
 anyhow = "1.0.69"
 bytes = "1.4.0"
 cap-fs-ext = "3"
