@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The fake against the Slack library's own Socket Mode client.
+//! The fake against the Slack library's own client.
 
-use super::{Acked, FakeSlack};
+use super::{Acked, FakeRow, FakeSlack};
 use crate::support::settings;
-use harnx_slack_gateway::{cli::Settings, slack::client::open_client};
+use harnx_slack_gateway::{
+    cli::Settings,
+    slack::{client::open_client, ThreadRef},
+};
 use serde_json::{json, Value};
-use slack_morphism::prelude::*;
+use slack_morphism::{errors::SlackClientError, prelude::*};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -165,4 +168,188 @@ async fn each_event_goes_to_one_of_the_open_connections() {
     };
     assert_eq!(tokio::join!(blocked, next), (Acked::Yes, Acked::Yes));
     assert_eq!(listener.event_ids(), ["E-blocked", "E2"]);
+}
+
+/// Streams to one thread.
+struct Stream {
+    slack: FakeSlack,
+    client: SlackHyperClient,
+}
+
+impl Stream {
+    async fn new() -> Self {
+        let slack = FakeSlack::start().await;
+        let client = open_client(&Settings {
+            slack_api_url: Some(slack.url.clone()),
+            ..settings()
+        });
+        Self {
+            slack,
+            client: client.unwrap(),
+        }
+    }
+
+    /// Start a message with these chunks. Returns its `ts`.
+    async fn start(&self, chunks: Value) -> Result<String, String> {
+        let thread_ts = thread().ts;
+        let call = json!({ "channel": "D1", "thread_ts": thread_ts, "chunks": chunks });
+        self.call("chat.startStream", call).await
+    }
+
+    async fn append(&self, ts: &str, chunks: Value) -> Result<String, String> {
+        let call = json!({ "channel": "D1", "ts": ts, "chunks": chunks });
+        self.call("chat.appendStream", call).await
+    }
+
+    async fn call(&self, method: &str, call: Value) -> Result<String, String> {
+        let token = SlackApiToken::new(settings().bot_token.into());
+        let session = self.client.open_session(&token);
+        let api = &session.http_session_api;
+        match api.http_post::<_, Value>(method, &call, None).await {
+            Ok(answer) => Ok(answer["ts"].as_str().unwrap().to_owned()),
+            Err(SlackClientError::ApiError(error)) => Err(error.code),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// That of the first message.
+    fn heading(&self) -> Option<String> {
+        self.slack.headings(&thread()).swap_remove(0)
+    }
+
+    fn rows(&self) -> Vec<FakeRow> {
+        self.slack.rows(&thread()).concat()
+    }
+}
+
+fn thread() -> ThreadRef {
+    ThreadRef {
+        channel: "D1".into(),
+        ts: "1700000000.000100".into(),
+    }
+}
+
+fn row(id: &str, status: &str) -> Value {
+    json!({ "type": "task_update", "id": id, "title": id, "status": status })
+}
+
+#[tokio::test]
+async fn a_row_replaces_its_title_and_status_and_appends_the_rest() {
+    let stream = Stream::new().await;
+    let source = |url: &str| json!([{ "type": "url", "url": url, "text": "session" }]);
+    let ts = stream
+        .start(json!([{
+            "type": "task_update", "id": "a", "title": "one", "status": "in_progress",
+            "details": "ls", "sources": source("https://harnx.example/1"),
+        }]))
+        .await
+        .unwrap();
+    let update = json!([
+        {
+            "type": "task_update", "id": "a", "title": "two", "status": "complete",
+            "details": "\npwd", "sources": source("https://harnx.example/2"),
+        },
+        { "type": "plan_update", "title": "Working" },
+        { "type": "markdown_text", "text": "Done." },
+    ]);
+    stream.append(&ts, update).await.unwrap();
+
+    let expected = FakeRow {
+        id: "a".into(),
+        title: "two".into(),
+        status: "complete".into(),
+        details: "ls\npwd".into(),
+        links: vec![
+            "https://harnx.example/1".into(),
+            "https://harnx.example/2".into(),
+        ],
+    };
+    assert_eq!(stream.rows(), [expected]);
+    assert_eq!(stream.heading().as_deref(), Some("Working"));
+    assert_eq!(stream.slack.thread_text(&thread()), ["Done."]);
+}
+
+#[tokio::test]
+async fn a_message_shows_50_rows() {
+    let stream = Stream::new().await;
+    let ids: Vec<String> = (1..=51).map(|number| number.to_string()).collect();
+    let rows: Vec<Value> = ids.iter().map(|id| row(id, "in_progress")).collect();
+    let ts = stream.start(json!(rows)).await.unwrap();
+    let updates = json!([row("1", "complete"), row("51", "complete")]);
+    stream.append(&ts, updates).await.unwrap();
+
+    let shown = stream.rows();
+    let shown_ids: Vec<&String> = shown.iter().map(|row| &row.id).collect();
+    assert_eq!(shown_ids, ids[..50].iter().collect::<Vec<_>>());
+    assert_eq!(shown[0].status, "complete");
+}
+
+#[tokio::test]
+async fn a_stream_that_times_out_fails_its_running_rows() {
+    let stream = Stream::new().await;
+    let rows = json!([row("a", "in_progress"), row("b", "complete")]);
+    stream.start(rows).await.unwrap();
+    stream.slack.expire_streams();
+    let shown = stream.rows();
+    let statuses: Vec<&str> = shown.iter().map(|row| row.status.as_str()).collect();
+    assert_eq!(statuses, ["error", "complete"]);
+}
+
+#[tokio::test]
+async fn slack_writes_a_heading_if_no_call_has_one() {
+    let stream = Stream::new().await;
+    let text = json!({ "type": "markdown_text", "text": "text" });
+    let ts = stream.start(json!([text])).await.unwrap();
+    assert_eq!(stream.heading(), None);
+    for (rows, heading) in [
+        (
+            json!([row("a", "in_progress"), row("b", "in_progress")]),
+            "b",
+        ),
+        (json!([row("b", "error")]), "a"),
+        (json!([row("a", "complete")]), "Something went wrong"),
+        (json!([row("b", "complete")]), "Thinking completed"),
+    ] {
+        stream.append(&ts, rows).await.unwrap();
+        assert_eq!(stream.heading().as_deref(), Some(heading));
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_is_finished_fails_its_running_rows() {
+    let stream = Stream::new().await;
+    for title in [None, Some("1 step")] {
+        let ts = stream.start(json!([row("a", "in_progress")])).await;
+        let chunks = title.map(|title| json!([{ "type": "plan_update", "title": title }]));
+        let call = json!({ "channel": "D1", "ts": ts.unwrap(), "chunks": chunks });
+        stream.call("chat.stopStream", call).await.unwrap();
+        assert_eq!(stream.rows().pop().unwrap().status, "error");
+        let heading = stream.slack.headings(&thread()).pop().unwrap();
+        let expected = title.unwrap_or("Something went wrong");
+        assert_eq!(heading.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn a_call_with_a_broken_row_does_nothing() {
+    let stream = Stream::new().await;
+    let ts = stream.start(json!([row("a", "pending")])).await.unwrap();
+    for broken in [
+        row("a", "running"),
+        json!({ "type": "task_update", "title": "a", "status": "complete" }),
+        json!({ "type": "task_update", "id": "a", "status": "complete" }),
+        json!({
+            "type": "task_update", "id": "a", "title": "a", "status": "complete",
+            "sources": [{ "type": "url", "url": "https://harnx.example/1" }],
+        }),
+        json!({ "type": "plan_update" }),
+    ] {
+        let text = json!({ "type": "markdown_text", "text": "text" });
+        let chunks = json!([text, row("a", "complete"), broken]);
+        let refused = Err("invalid_chunks".to_owned());
+        assert_eq!(stream.append(&ts, chunks.clone()).await, refused);
+        assert_eq!(stream.start(chunks).await, refused);
+    }
+    assert_eq!(stream.rows()[0].status, "pending");
+    assert_eq!(stream.slack.thread_text(&thread()), [""]);
 }

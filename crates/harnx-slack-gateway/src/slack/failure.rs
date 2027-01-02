@@ -6,7 +6,7 @@ use slack_morphism::{errors::SlackClientError, listener::HttpStatusCode};
 use std::time::Duration;
 
 /// Never holds Slack's answer or the request, which contain message text.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SlackFailure {
     #[error("Slack asks to wait {retry_after:?}")]
     RateLimited { retry_after: Duration },
@@ -28,7 +28,18 @@ pub enum SlackFailure {
 /// The wait when Slack limits the rate without naming one.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+const TIMEOUT: &str = "timeout";
+
 impl SlackFailure {
+    pub(super) fn timeout() -> Self {
+        Self::Temporary(TIMEOUT.into())
+    }
+
+    /// Whether the call took all the time that it may take.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Temporary(reason) if reason == TIMEOUT)
+    }
+
     /// The answer isn't one Slack gives, so nobody knows whether the call worked.
     pub(super) fn unreadable() -> Self {
         Self::Temporary("unreadable answer".into())

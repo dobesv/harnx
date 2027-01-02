@@ -9,12 +9,14 @@ mod layout;
 mod limits;
 pub mod model;
 mod notices;
+mod rows;
 mod sessions;
 mod sign;
 mod start;
 pub mod support;
 mod sweep;
 mod takeover;
+pub mod tools;
 
 use super::{
     inbox::support::until,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod rows;
 mod takeover;
 
 use crate::{
@@ -59,10 +60,7 @@ impl Fixture {
 
     /// One that gives up at once instead of trying again.
     fn impatient(&self, open: Option<OpenMessage>) -> Reply {
-        self.resume(open).with_timings(Timings {
-            retry_time: Duration::ZERO,
-            ..Timings::default()
-        })
+        self.resume(open).with_timings(impatience())
     }
 
     fn messages(&self) -> Vec<String> {
@@ -71,6 +69,13 @@ impl Fixture {
 
     fn count(&self, method: &str) -> usize {
         self.fake.calls(method).len()
+    }
+}
+
+fn impatience() -> Timings {
+    Timings {
+        retry_time: Duration::ZERO,
+        ..Timings::default()
     }
 }
 

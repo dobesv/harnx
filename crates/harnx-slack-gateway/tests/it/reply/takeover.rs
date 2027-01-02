@@ -139,7 +139,7 @@ async fn replicas_write_the_text_as_if_they_were_one() {
 }
 
 /// Let something go wrong with the next call, sometimes.
-fn disturb(slack: &Fixture, random: &mut Random, piece: &str) {
+pub(super) fn disturb(slack: &Fixture, random: &mut Random, piece: &str) {
     let fail = |method, code| slack.fake.fail_next(method, FakeAnswer::Code(code));
     match random.below(20) {
         0 => slack.fake.expire_streams(),

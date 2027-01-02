@@ -6,9 +6,9 @@ use super::{waits::Waits, writer::Writer, Halt, SyncDeps, SyncEnd};
 use crate::{
     prompt::id::is_sent_since,
     records::Start,
-    render::{live_text, render_entry, Output, View, SLACK_PROMPT_PREFIX},
+    render::{live_row, live_text, render_entry, LiveRow, Output, View, SLACK_PROMPT_PREFIX},
     sign,
-    slack::ThreadRef,
+    slack::{SlackFailure, ThreadRef},
 };
 use futures_util::FutureExt;
 use harnx_core::{
@@ -55,8 +55,8 @@ impl Thread<'_> {
                     if is_from_a_turn(&event) {
                         self.show_processing().await?;
                     }
-                    if let Some(text) = live_text(&event).filter(|_| !self.is_hidden()) {
-                        self.writer.live(&text);
+                    if !self.is_hidden() {
+                        self.show_live(&event);
                     }
                 }
                 Next::Read(FollowItem::Entry { entry, .. }) => {
@@ -66,9 +66,10 @@ impl Thread<'_> {
                     // Past the last entries too that can't be read, or the thread would seem to
                     // lack them.
                     self.writer.seen.position = follower.position();
-                    self.end_reply().await?;
+                    let missing = self.end_reply(false).await?;
                     self.deps.end_sign(self.waits, &self.thread).await?;
-                    return Ok(SyncEnd::Idle);
+                    // Whoever follows the session next tries again.
+                    return missing.map_or(Ok(SyncEnd::Idle), |failure| Err(Halt::Slack(failure)));
                 }
                 Next::Flush => self.writer.flush().await?,
                 Next::HandOver => {
@@ -96,6 +97,20 @@ impl Thread<'_> {
             .await
     }
 
+    fn show_live(&mut self, event: &AgentEvent) {
+        if let Some(text) = live_text(event) {
+            self.writer.live(&text);
+        }
+        match live_row(event) {
+            Some(LiveRow::Started { id, summary }) => self.writer.started(id, summary),
+            Some(LiveRow::Child(progress)) => {
+                let link = self.deps.url_of(&progress.agent, &progress.session_id);
+                self.writer.child(progress, link);
+            }
+            None => {}
+        }
+    }
+
     /// Show an entry, which moves on to `position`.
     async fn read(
         &mut self,
@@ -106,31 +121,31 @@ impl Thread<'_> {
         // The writer stores this once Slack has what the entry adds.
         self.writer.seen.position = position;
         match output {
-            Output::Nothing => self.writer.skip(),
+            Output::Waits(waits) => self.writer.set_waits(waits),
+            Output::Cleared if self.writer.waits() => self.end_turn().await?,
+            Output::Nothing | Output::Cleared => self.writer.skip(),
             Output::HandedOff { agent, session_id } => {
                 let note = self.hand_off(&agent, &session_id).await?;
                 self.writer.note(note).await?;
                 // At once, because a crash repeats the hand-off until its position is stored.
                 self.writer.end_passage().await?;
             }
-            Output::Settle(text) => self.writer.settle(&text).await?,
-            Output::Text(text) => {
-                self.writer.note(text).await?;
-                if matches!(entry, SessionLogEntry::Error { .. }) {
-                    self.writer.end_passage().await?;
-                }
+            Output::Settle(text) => self.writer.settle(&text, &[]).await?,
+            Output::Calls { text, calls } => self.writer.settle(&text, &calls).await?,
+            Output::Results(results) => {
+                let link = |agent: &str, session_id: &str| self.deps.url_of(agent, session_id);
+                self.writer.results(results, &link).await?;
             }
-            Output::EndReply => {
-                // Only one try, because the text of the next turn may be waiting. If there is none,
-                // the session is idle next.
-                self.end_reply().await?;
-                self.try_sign(false).await?;
+            Output::Text(text) if matches!(entry, SessionLogEntry::Error { .. }) => {
+                self.writer.fail(text).await?;
             }
+            Output::Text(text) => self.writer.note(text).await?,
+            Output::EndReply => self.end_turn().await?,
         }
         Ok(())
     }
 
-    fn render(&mut self, entry: &SessionLogEntry) -> Output {
+    fn render<'e>(&mut self, entry: &'e SessionLogEntry) -> Output<'e> {
         let (seen, channel) = (&mut self.writer.seen, &self.thread.channel);
         if seen.copies.is_copy(entry) {
             return Output::Nothing;
@@ -179,9 +194,16 @@ impl Thread<'_> {
         self.waits.on(trying.map(Ok::<_, Halt>)).await
     }
 
-    async fn end_reply(&mut self) -> Result<(), Halt> {
+    async fn end_turn(&mut self) -> Result<(), Halt> {
+        // Only one try, because the text of the next turn may be waiting. If there is none, the
+        // session is idle next.
+        self.end_reply(true).await?;
+        self.try_sign(false).await
+    }
+
+    async fn end_reply(&mut self, turn_is_over: bool) -> Result<Option<SlackFailure>, Halt> {
         self.shows_processing = false;
-        self.writer.end_reply().await
+        self.writer.end_reply(turn_is_over).await
     }
 }
 

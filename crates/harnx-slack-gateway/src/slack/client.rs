@@ -2,7 +2,10 @@
 
 //! The Slack Web API calls the gateway makes.
 
-use super::{SlackFailure, ThreadRef};
+use super::{
+    chunk::{encode, Chunk},
+    SlackFailure, ThreadRef,
+};
 use crate::{cli::Settings, metrics};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -79,50 +82,52 @@ impl Slack {
         thread: &ThreadRef,
         user: &str,
         team: &str,
-        text: &str,
+        chunks: &[Chunk<'_>],
     ) -> Result<String, SlackFailure> {
         let request = SlackApiChatStartStreamRequest::new(thread.channel.clone().into())
             .with_thread_ts(thread.ts.clone().into())
             .with_recipient_user_id(user.into())
             .with_recipient_team_id(team.into())
-            .with_chunks(markdown(text));
+            .with_task_display_mode(SlackStreamTaskDisplayMode::Plan)
+            .with_chunks(encode(chunks));
         self.call("chat.startStream", &request).await?.into_ts()
     }
 
-    /// Add text to the message `ts` that [`Self::start_stream`] started.
+    /// Add to the message `ts` that [`Self::start_stream`] started.
     pub async fn append_stream(
         &self,
         thread: &ThreadRef,
         ts: &str,
-        text: &str,
+        chunks: &[Chunk<'_>],
     ) -> Result<(), SlackFailure> {
         let request =
             SlackApiChatAppendStreamRequest::new(thread.channel.clone().into(), ts.into())
-                .with_chunks(markdown(text));
+                .with_chunks(encode(chunks));
         self.call("chat.appendStream", &request).await?;
         Ok(())
     }
 
-    /// Finish the message `ts`. This ends the processing status too.
-    pub async fn stop_stream(&self, thread: &ThreadRef, ts: &str) -> Result<(), SlackFailure> {
-        self.call("chat.stopStream", &stop_request(thread, ts))
-            .await?;
+    /// Finish the message `ts` with these last chunks, if any. This ends the processing status too.
+    pub async fn stop_stream(
+        &self,
+        thread: &ThreadRef,
+        ts: &str,
+        last: &[Chunk<'_>],
+    ) -> Result<(), SlackFailure> {
+        let request = stop_request(thread, ts, last);
+        self.call("chat.stopStream", &request).await?;
         Ok(())
     }
 
-    /// Finish the message `ts` with `last_text`, which may be empty. The processing status stays,
-    /// because an agent goes on in another message.
+    /// The same, but the processing status stays, because an agent goes on in another message.
     pub async fn leave_stream(
         &self,
         thread: &ThreadRef,
         ts: &str,
-        last_text: &str,
+        last: &[Chunk<'_>],
     ) -> Result<(), SlackFailure> {
-        let mut request =
-            stop_request(thread, ts).with_session_status(SlackAgentSessionStatus::Processing);
-        if !last_text.is_empty() {
-            request = request.with_chunks(markdown(last_text));
-        }
+        let request =
+            stop_request(thread, ts, last).with_session_status(SlackAgentSessionStatus::Processing);
         self.call("chat.stopStream", &request).await?;
         Ok(())
     }
@@ -204,7 +209,7 @@ impl Slack {
     ) -> Result<Answer, SlackFailure> {
         let answer = tokio::time::timeout(self.call_timeout, call)
             .await
-            .map_err(|_| SlackFailure::Temporary("timeout".into()))??;
+            .map_err(|_| SlackFailure::timeout())??;
         if answer.ok {
             Ok(answer)
         } else {
@@ -218,16 +223,14 @@ fn message(channel: &str, text: &str) -> SlackApiChatPostMessageRequest {
     SlackApiChatPostMessageRequest::new(channel.into(), content)
 }
 
-fn stop_request(thread: &ThreadRef, ts: &str) -> SlackApiChatStopStreamRequest {
-    SlackApiChatStopStreamRequest::new(
-        thread.channel.clone().into(),
-        ts.into(),
-        SlackMessageContent::new(),
-    )
-}
-
-fn markdown(text: &str) -> Vec<SlackStreamChunk> {
-    vec![SlackStreamChunk::MarkdownText { text: text.into() }]
+fn stop_request(thread: &ThreadRef, ts: &str, last: &[Chunk<'_>]) -> SlackApiChatStopStreamRequest {
+    let channel = thread.channel.clone().into();
+    let request =
+        SlackApiChatStopStreamRequest::new(channel, ts.into(), SlackMessageContent::new());
+    if last.is_empty() {
+        return request;
+    }
+    request.with_chunks(encode(last))
 }
 
 /// The library's client for the settings' Slack address. It doesn't limit its own rate or try

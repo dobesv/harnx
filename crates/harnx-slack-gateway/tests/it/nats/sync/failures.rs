@@ -5,7 +5,7 @@
 use super::{
     super::inbox::support::until,
     model::Answer,
-    support::{answered, quick, quoted, World},
+    support::{answered, quick, quoted, World, SAVES},
 };
 use crate::fake_slack::FakeAnswer;
 use harnx_slack_gateway::sync::{sync_thread, SyncEnd, SyncTimings};
@@ -36,9 +36,7 @@ impl World {
 /// rarer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tries_get_rarer_while_nothing_can_be_saved() {
-    // What saves how far a thread is.
-    let saves = World::with_refusals("$KV.harnx_slack.sync", 3).await;
-    let Some((world, refusals)) = saves else {
+    let Some((world, refusals)) = World::with_refusals(SAVES.0, SAVES.1).await else {
         return;
     };
     let session = world.followed_session("helper", "session-1").await;

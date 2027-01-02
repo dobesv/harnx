@@ -134,6 +134,8 @@ An agent from a package has the package in its name, as in `harnx/dev/coder:`. T
 | You see | It means |
 | --- | --- |
 | The "working" sign under the thread | The agent has your message. The sign goes when the turn ends. If Slack doesn't take that call for several seconds, the sign stays until the thread's next turn ends, or for an hour |
+| A row such as _Running a command ×2, Reading a file_ | The agent uses [tools](#tools-and-sub-agents) |
+| A row with the name of an agent | A [sub-agent](#tools-and-sub-agents) does part of the work |
 | A quote that begins with **From another client:** | Someone sent the session a prompt from the Web UI or the terminal, or an agent handed it more work. The quote has its first 500 characters, and the answer follows |
 | _Waiting for an answer in the session._ | The agent asks for an approval or an answer. Give it in the Web UI or the terminal |
 | _Handed off to coder._ | The agent passed the work to another agent. The link leads to the thread of that agent's session |
@@ -149,11 +151,31 @@ With `--web-url`, the messages about hand-offs and waiting link to the session.
 
 There is no new thread when you may not use the new session, for example because it belongs to someone else. The same goes for a session that is on another cluster, was deleted or can't be read. Then the old thread only has the note.
 
-A long answer continues in a new message after 12,000 characters, or when Slack ends the stream, which it does after 10 minutes.
+A long answer continues in a new message after about 11,000 characters, 50 rows or 9 minutes. Slack doesn't allow much more.
+
+### Tools and sub-agents
+
+Tool calls share a row until the agent writes something, starts a sub-agent or ends its turn. Until then the row is shown as running, even if all its calls are done. It lists what each call does, or the call's arguments. Only harnx's own tools have a title like _Running a command_. Other tools show their name. Long lines are cut, and a very long list ends with _…more calls not listed_.
+
+**Everyone who can read the thread can see these arguments,** for example the text of a command. In a direct message that is only you. What a tool returns is never in the row. If a tool reports an error or the call is blocked, the row gets a line that begins with _Failed:_ and is marked as failed at its end. It doesn't say what the error was. Look in the session for that. A shell command that ran and ended with an error isn't marked, so a row without a mark doesn't mean that the command worked.
+
+A sub-agent has a row of its own. At its end the row says how it went, for example _done · 1m 5s · 3 tool calls_. The tools it calls have no rows, but the call that starts it is listed in a tool row, with the request to the sub-agent. With `--web-url`, the row links to the sub-agent's session.
+
+A heading above the rows of a message says what goes on. It is the title of the newest row that runs. Once none runs, it counts the rows, for example _4 steps, 1 failed_. _Working…_ means that the agent goes on in another message, and _Waiting…_ that it waits for someone.
+
+Some titles end with a note:
+
+| Note | It means |
+| --- | --- |
+| (continued below) | The message is full or too old, but the work goes on. The row comes again in the next message when there is news |
+| (waiting) | The agent waits, for example for an approval. The row goes on in a new message after that |
+| (stopped) | The turn ended before a call had a result, for example because someone cancelled it, or cleared the session while it waited for an approval |
+| (still running) | The turn is over, but the sub-agent may still be working. This row doesn't change any more, so look in the sub-agent's session |
 
 ### When something goes wrong
 
 - **Slack limits how often an app may call it.** The gateway waits as long as Slack asks and goes on. Text then arrives in bigger pieces and later, but none is lost. Slack allows about 20 new streamed messages per minute in a workspace, so when many people write at once, some answers start late.
+- **Slack has a problem with the rows of tools and sub-agents.** The text goes on without them. They come later, or not at all, and a row in an older message may look as if it still runs or as failed, whatever became of the call. Look in the session if it matters. If Slack refuses them, the rest of the answer has no rows.
 - **A message can't be handled.** The gateway keeps trying for 15 minutes, and later messages in the same thread wait. Then it says what became of the message:
 
   | It says | What to do |
@@ -163,7 +185,7 @@ A long answer continues in a new message after 12,000 characters, or when Slack 
   | I'm not sure your message got through. Check the thread before you send it again. | Look for an answer first. Otherwise the agent may get it twice |
 
 - **No gateway runs.** A message sent while no gateway is connected can be lost, because Slack doesn't keep it for long. One that a gateway has received waits in NATS for up to 24 hours.
-- **The gateway crashes in the middle of an answer.** Another replica, or the same one after its restart, goes on with it about 30 seconds later. The last piece of the text can then appear twice: about a second of live text, or up to 2,000 bytes of text that came at once. A crash during a hand-off can leave a second _Handed off from helper to coder._ message, to which nothing is added. Stopping a gateway in the ordinary way repeats nothing.
+- **The gateway crashes in the middle of an answer.** Another replica, or the same one after its restart, goes on with it about 30 seconds later. The last piece of the text can then appear twice: about a second of live text, or up to 2,000 bytes of text that came at once. The newest lines of a row can appear twice too. A crash during a hand-off can leave a second _Handed off from helper to coder._ message, to which nothing is added. Stopping a gateway in the ordinary way repeats nothing.
 - **NATS takes no writes for a while.** The gateway can't save how far a thread is, so after each failure it sends the last piece of text again. It waits longer each time, from 5 seconds up to 5 minutes. Each replica counts for itself, so with several replicas the text can come more often. During a hand-off, each failure can leave another _Handed off from helper to coder._ message to which nothing is added.
 - **A deleted session that is created again under the same ID** refuses prompts for up to an hour. The gateway gives each new session an ID of its own, so this happens only if you create the session again by hand.
 

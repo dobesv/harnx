@@ -25,7 +25,41 @@ below keep messages and answers from being lost or written by two replicas.
   the thread's records come before the note that links to it.
 - **Save only what Slack has accepted.** `Writer::store` (`src/sync/writer.rs`)
   leaves out `Reply::unsent()`. A crash then repeats the last piece instead of
-  losing it.
+  losing it. Rows are the exception, because text mustn't wait for them:
+  `SyncRecord::rows` has the rows that Slack should show, and `OpenMessage::rows`
+  what it has accepted of them. The next replica sends the difference.
+- **The log decides which tool rows there are** (`src/rows.rs`). Live events only add
+  detail, such as a call's summary, because a replica that takes over may have missed
+  them. Only a sub-agent's row can begin with a live report, since the log says nothing
+  about the sub-agent until the call returns. For a call that waited for its end, the
+  result in the log has to be enough to show and end the row.
+- **A row's details only grow.** Slack replaces a row's title and status, but appends
+  the details it gets. A line that was sent can't be changed.
+- **A row's details are Markdown, its title is plain text.** `Details::push`
+  (`src/rows/line.rs`) escapes what Slack would format. In a title, Slack would show
+  the backslashes and entities, so titles go out as they are.
+- **Each call that changes rows has a heading for them** (`src/reply/heading.rs`).
+  Otherwise Slack writes its own, which is "Something went wrong" once a row has failed.
+  A heading alone is never a reason for a call.
+- **Count each call once.** `Writer::pass_entry` changes the rows and the position in
+  the log in one step, without an await. A call that is counted twice or not at all
+  shows as a wrong row. Results may be read twice, also because compaction writes old
+  ones again: `Rows::settle` takes only those of running calls.
+- **A row's ID is unique for as long as its message is open,** which can be longer than
+  a turn. Otherwise a new row changes an old one. `Rows::leave_message` starts the
+  numbers over once the turn is over, its message is finished and no rows are left.
+- **Rows never cost text.** When Slack has a temporary problem with a call that has
+  rows, the text goes without them, and `src/reply/rows_retry.rs` says when to try them
+  again. A rate limit is for the method, so the text waits too. If Slack refuses the
+  rows, the rest of the reply has none. Only `Reply::end` waits for rows, once and for a
+  short time, because Slack fails a row that still runs when its message is finished.
+- **Idle pauses running rows** (`Rows::pause`) and doesn't end them. harnx is idle while
+  an approval waits, and the result still comes after that.
+- **A cleared session ends its rows only if the turn waits for a person** (`Rows::waits`,
+  from the log). Nothing follows in the log then. A turn that runs goes on after a clear,
+  up to its `TurnEnd`.
+- **A row leaves the record** when it is over and Slack has it, or won't get it. A row
+  that stays has the sweep look at the session again, unless it is paused.
 - **Wait through `Waits::on`** while a thread is followed. It ends a step when the
   lease is lost, or some time after the stop signal, so every step must be safe to
   drop. The step is polled last because a Slack call can start on its first poll.

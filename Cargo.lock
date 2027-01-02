@@ -5761,6 +5761,7 @@ version = "0.37.6"
 dependencies = [
  "anyhow",
  "async-nats",
+ "async-trait",
  "axum",
  "chrono",
  "clap",
@@ -5772,6 +5773,8 @@ dependencies = [
  "harnx-runtime",
  "harnx-telemetry",
  "harnx-test-bins",
+ "harnx-toolset",
+ "harnx-toolset-server",
  "hyper-rustls",
  "log",
  "metrics",
