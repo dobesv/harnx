@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skill loading in the web chat (mockup)</title>
+<style>
+:root{--bg:#fff;--surface:#fff;--code-bg:#f4f3ec;--text:#6b6375;--text-h:#08060d;--border:#e5e4e7;--accent:#9020e0;--accent-contrast:#fff;--complete:#22c55e;--error:#ef4444;--sans:system-ui,'Segoe UI',Roboto,sans-serif;--mono:ui-monospace,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#16171d;--surface:#1e1e1e;--code-bg:#1f2028;--text:#9ca3af;--text-h:#f3f4f6;--border:#2e303a;--accent:#c084fc;--accent-contrast:#121212}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 var(--sans)}
+main{max-width:820px;margin:0 auto;padding:24px 16px 48px}h1{font-size:24px;color:var(--text-h);margin:0 0 4px}h2{font-size:16px;color:var(--text-h);margin:32px 0 10px}h3{font-size:14px;color:var(--text-h);margin:14px 0 6px}
+p{margin:0 0 10px}.thread{display:grid;gap:12px}.user{justify-self:end;background:var(--accent);color:var(--accent-contrast);padding:10px 14px;border-radius:16px;max-width:80%}
+.assistant{color:var(--text-h)}details{background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--complete);border-radius:8px}details.err{border-left-color:var(--error)}
+summary{cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;padding:8px 12px;color:var(--text-h)}summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.state{margin-left:auto;font-size:14px}.body{border-top:1px solid var(--border);padding:12px;overflow-wrap:anywhere}
+pre{margin:0;white-space:pre-wrap;font:14px/1.45 var(--mono);background:var(--code-bg);padding:10px;border-radius:8px;color:var(--text-h)}
+.sep{display:flex;align-items:center;gap:12px;font-size:14px;margin-bottom:10px}.sep:before,.sep:after{content:"";flex:1;border-top:1px solid var(--border)}
+</style></head><body><main>
+<h1>Skill loading in the web chat</h1>
+<p>Mockup with sample content. It uses the existing tool-call card. The instructions appear inside the card of the call that loaded them, so they can't be mistaken for a user message.</p>
+<h2>Successful load</h2><div class="thread">
+<div class="user">Please publish the 2.4 release.</div>
+<details open><summary>Load skill: release <span class="state">Completed</span></summary><div class="body"><pre>Loaded skill "release".
+Tools now available: github_create_release, github_list_releases</pre>
+<h3>Skill instructions: release</h3><pre>Check the existing releases first...
+
+Supporting files:
+- cid:skill:my-pkg%2Frelease/scripts/changelog.py</pre></div></details>
+<details><summary>github_list_releases <span class="state">Completed</span></summary><div class="body"><pre>v2.3.1, v2.3.0</pre></div></details>
+<div class="assistant">The latest release is 2.3.1. I'll prepare 2.4 next.</div></div>
+<h2>Skill already loaded</h2><details open><summary>Load skill: release <span class="state">Completed</span></summary><div class="body"><pre>Skill "release" is already loaded. Its instructions are earlier in this conversation.</pre></div></details>
+<h2>A tool is missing</h2><details open><summary>Load skill: release <span class="state">Completed</span></summary><div class="body"><pre>Loaded skill "release".
+Tools now available: github_list_releases
+Not available: github_create_release</pre></div></details>
+<h2>Unknown name</h2><details class="err" open><summary>Load skill: relase <span class="state">Failed</span></summary><div class="body"><pre>Unknown skill "relase". Valid names: release, ast-grep-rewrite</pre></div></details>
+<h2>After compaction</h2><div class="sep" role="separator">Conversation compacted</div><pre>...summary text...
+
+Compaction unloaded these skills: release. Their instructions are no longer in context. Call the skill tool with a skill's name to load it again.</pre>
+</main></body></html>
