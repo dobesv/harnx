@@ -8,7 +8,7 @@
 mod recent;
 mod types;
 
-pub use types::{OpenMessage, Start, SyncRecord, ThreadRecord};
+pub use types::{OpenMessage, ShownRow, Start, SyncRecord, ThreadRecord};
 
 use crate::slack::ThreadRef;
 use anyhow::{ensure, Context, Result};

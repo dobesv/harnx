@@ -10,7 +10,7 @@ use super::{
     model::Answer,
     support::{another_thread, answered, assert_not_logged, quick, World},
 };
-use harnx_core::session::SessionLogEntry;
+use harnx_core::{session::SessionLogEntry, tool::ToolCall};
 use harnx_runtime::{
     nats_event_sink::events_subject, nats_session_metadata::SESSION_METADATA_BUCKET,
     session_follower::SessionPosition,
@@ -19,6 +19,7 @@ use harnx_slack_gateway::{
     inbox::{Attempt, HandleDm, Handled},
     prompt::LISTENER,
     records::{OpenMessage, SyncRecord, ThreadRecord, BUCKET},
+    rows::Rows,
     sweep::sweep,
 };
 use std::time::{Duration, Instant};
@@ -87,7 +88,11 @@ async fn a_thread_that_may_lack_something_is_looked_at_again() {
         stopped: false,
         ended: false,
         place: Default::default(),
+        rows: Vec::new(),
     };
+    let mut rows = Rows::default();
+    let call = ToolCall::new("look".into(), serde_json::json!({}), None, None);
+    rows.call(&[call]);
     let with_position = |position| SyncRecord {
         position,
         ..record.clone()
@@ -110,6 +115,13 @@ async fn a_thread_that_may_lack_something_is_looked_at_again() {
             "a message is open",
             SyncRecord {
                 message: Some(message),
+                ..record.clone()
+            },
+        ),
+        (
+            "Slack lacks a row",
+            SyncRecord {
+                rows: rows.clone(),
                 ..record.clone()
             },
         ),

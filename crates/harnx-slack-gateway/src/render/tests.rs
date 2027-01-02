@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
-use harnx_core::event::{AgentSource, ContentBlock, ModelEvent};
+use harnx_core::event::{AgentSource, ContentBlock, ModelEvent, SubAgentProgressStatus, ToolKind};
+use harnx_core::interaction::InteractionResponse;
 use harnx_core::message::{ImageUrl, MessageContent, MessageContentPart, MessageRole};
 use harnx_core::runtime_note::{
     context_size_note_id, new_hook_context_message_id, new_runtime_note_message_id,
@@ -76,11 +77,19 @@ fn approval() -> SessionLogEntry {
     }
 }
 
-fn settle(text: &str) -> Output {
+fn calls(text: &str) -> Output<'static> {
+    let call = ToolCall::new("look".into(), json!({}), Some("c1".into()), None);
+    Output::Calls {
+        text: text.to_owned(),
+        calls: vec![call],
+    }
+}
+
+fn settle(text: &str) -> Output<'static> {
     Output::Settle(text.to_owned())
 }
 
-fn shown(text: &str) -> Output {
+fn shown(text: &str) -> Output<'static> {
     Output::Text(text.to_owned())
 }
 
@@ -90,7 +99,7 @@ fn replies_settle_the_passage() {
     assert_eq!(render_entry(&reply, &VIEW), settle("Hello"));
     assert_eq!(
         render_entry(&tool_calls("Let me look."), &VIEW),
-        settle("Let me look.")
+        calls("Let me look.")
     );
 }
 
@@ -99,7 +108,7 @@ fn replies_settle_the_passage() {
 fn replies_without_text_settle_the_passage_with_nothing() {
     let empty = message(MessageRole::Assistant, text(""));
     assert_eq!(render_entry(&empty, &VIEW), settle(""));
-    assert_eq!(render_entry(&tool_calls(""), &VIEW), settle(""));
+    assert_eq!(render_entry(&tool_calls(""), &VIEW), calls(""));
 }
 
 #[test]
@@ -204,7 +213,10 @@ fn a_long_error_is_cut_and_stays_in_italics() {
             fence_token: 1,
             timestamp: None,
         };
-        render_entry(&entry, &VIEW)
+        let Output::Text(text) = render_entry(&entry, &VIEW) else {
+            panic!("an error is shown");
+        };
+        shown(&text)
     };
     let whole = "\u{e9}".repeat(500);
     assert_eq!(error(&whole), shown(&format!("_(error: {whole})_")));
@@ -275,14 +287,35 @@ fn the_end_of_a_turn_ends_the_reply() {
 }
 
 #[test]
+fn a_question_makes_the_turn_wait_until_it_is_answered() {
+    let ready = SessionLogEntry::SuspensionReady {
+        tool_round_seq: 1,
+        pending: vec!["i1".to_owned()],
+        fence_token: 1,
+    };
+    let response = SessionLogEntry::InteractionResponse {
+        request_seq: 2,
+        interaction_id: "i1".to_owned(),
+        tool_call_id: "c1".to_owned(),
+        response: InteractionResponse {
+            action: "approve".to_owned(),
+            data: Default::default(),
+            note: None,
+        },
+        fence_token: 1,
+    };
+    assert_eq!(render_entry(&ready, &VIEW), Output::Waits(true));
+    assert_eq!(render_entry(&response, &VIEW), Output::Waits(false));
+    assert_eq!(
+        render_entry(&SessionLogEntry::Clear, &VIEW),
+        Output::Cleared
+    );
+}
+
+#[test]
 fn other_entries_add_nothing() {
     let entries = [
         message(MessageRole::System, text("You are helper.")),
-        SessionLogEntry::ToolResults {
-            results: vec![],
-            handoff_selection: None,
-            timestamp: None,
-        },
         SessionLogEntry::SubAgentStarted {
             agent: "coder".to_owned(),
             session_id: "s2".to_owned(),
@@ -293,7 +326,6 @@ fn other_entries_add_nothing() {
         SessionLogEntry::Compress {
             prompt: "Summary".to_owned(),
         },
-        SessionLogEntry::Clear,
         SessionLogEntry::Unknown,
     ];
     for entry in &entries {
@@ -337,4 +369,45 @@ fn only_the_agents_own_answer_is_live_text() {
 fn a_chunk_without_text_is_no_live_text() {
     let chunk = AgentEvent::Model(ModelEvent::MessageChunk { blocks: vec![] });
     assert_eq!(live_text(&chunk), None);
+}
+
+fn progress() -> SubAgentProgress {
+    SubAgentProgress {
+        invocation_id: "i1".to_owned(),
+        agent: "coder".to_owned(),
+        session_id: "s2".to_owned(),
+        status: SubAgentProgressStatus::Running,
+        elapsed_ms: 0,
+        usage: Default::default(),
+        tool_call_count: 0,
+        title: None,
+        tool_call_id: None,
+        pending_interaction: None,
+    }
+}
+
+#[test]
+fn a_sub_agent_has_a_row_but_its_tools_have_none() {
+    let within = |event| AgentEvent::sub_agent(AgentSource::default(), event);
+    let report = || AgentEvent::Turn(TurnEvent::SubAgentProgress(progress()));
+    for event in [report(), within(report())] {
+        assert_eq!(live_row(&event), Some(LiveRow::Child(&progress())));
+    }
+    let started = || {
+        AgentEvent::Tool(ToolEvent::Started {
+            id: "c1".to_owned(),
+            name: "look".to_owned(),
+            input: json!({}),
+            kind: ToolKind::Other,
+            markdown: Some("Look around".to_owned()),
+            locations: vec![],
+            coalesce_key: None,
+        })
+    };
+    let expected = LiveRow::Started {
+        id: "c1",
+        summary: Some("Look around"),
+    };
+    assert_eq!(live_row(&started()), Some(expected));
+    assert_eq!(live_row(&within(started())), None);
 }

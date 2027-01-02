@@ -3,6 +3,7 @@
 //! A Slack server for tests. It keeps the messages it is sent and enforces the rules for streamed
 //! messages that Slack documents.
 
+mod rows;
 mod sockets;
 mod tests;
 
@@ -14,6 +15,8 @@ use axum::{
     Json, Router,
 };
 use harnx_slack_gateway::slack::ThreadRef;
+pub use rows::FakeRow;
+use rows::Plan;
 use serde_json::{json, Value};
 use sockets::Sockets;
 pub use sockets::{Acked, Hangup};
@@ -85,20 +88,56 @@ impl FakeSlack {
         answers.push_back(answer);
     }
 
+    /// Slack has a problem with this method until [`Self::stop_failing`].
+    pub fn break_down(&self, method: &str) {
+        for _ in 0..1_000 {
+            self.fail_next(method, FakeAnswer::Status(503));
+        }
+    }
+
+    /// Give this answer to every call that has rows.
+    pub fn fail_rows(&self, answer: FakeAnswer) {
+        self.server.workspace().rows_answer = Some(answer);
+    }
+
+    /// Answer all further calls as usual.
+    pub fn stop_failing(&self) {
+        let mut workspace = self.server.workspace();
+        workspace.answers.clear();
+        workspace.rows_answer = None;
+    }
+
     /// End every open stream, as Slack does after 10 minutes.
     pub fn expire_streams(&self) {
-        for message in &mut self.server.workspace().messages {
+        let mut workspace = self.server.workspace();
+        let messages = workspace.messages.iter_mut();
+        for message in messages.filter(|message| message.streaming) {
             message.streaming = false;
+            message.plan.finish();
         }
     }
 
     /// The text of each of the app's messages in a thread, oldest first.
     pub fn thread_text(&self, thread: &ThreadRef) -> Vec<String> {
+        self.of_messages(thread, |message| message.text.clone())
+    }
+
+    /// The rows of each of the app's messages in a thread, oldest first.
+    pub fn rows(&self, thread: &ThreadRef) -> Vec<Vec<FakeRow>> {
+        self.of_messages(thread, |message| message.plan.rows.clone())
+    }
+
+    /// What stands above the rows of each of the app's messages in a thread, oldest first.
+    pub fn headings(&self, thread: &ThreadRef) -> Vec<Option<String>> {
+        self.of_messages(thread, |message| message.plan.heading())
+    }
+
+    fn of_messages<T>(&self, thread: &ThreadRef, part: impl Fn(&Message) -> T) -> Vec<T> {
         let workspace = self.server.workspace();
         let messages = workspace.messages.iter();
         messages
             .filter(|message| message.thread == *thread)
-            .map(|message| message.text.clone())
+            .map(part)
             .collect()
     }
 
@@ -201,6 +240,8 @@ struct Workspace {
     messages: Vec<Message>,
     calls: HashMap<String, Vec<Value>>,
     answers: HashMap<String, VecDeque<FakeAnswer>>,
+    /// See [`FakeSlack::fail_rows`].
+    rows_answer: Option<FakeAnswer>,
     call_time: Duration,
     /// The calls that are writing to a thread right now, by thread and method.
     writing: Vec<(ThreadRef, String)>,
@@ -211,6 +252,7 @@ struct Message {
     thread: ThreadRef,
     ts: String,
     text: String,
+    plan: Plan,
     streaming: bool,
 }
 
@@ -222,26 +264,35 @@ impl Message {
         self.text.push_str(text);
         Ok(())
     }
+
+    /// Add what a call for a stream brings.
+    fn stream(&mut self, call: &Value) -> Result<(), &'static str> {
+        Plan::check(&call["chunks"])?;
+        self.append(&chunk_text(call))?;
+        self.plan.update(&call["chunks"]);
+        Ok(())
+    }
 }
 
 impl Workspace {
     /// Do what a call that writes to a thread asks. Returns the message's `ts`.
     fn write(&mut self, method: &str, call: &Value) -> Result<String, &'static str> {
         match method {
-            "chat.startStream" => self.add_message(call, &chunk_text(call), true),
+            "chat.startStream" => self.add_message(call, "", true),
             "chat.postMessage" => {
                 let text = call["markdown_text"].as_str().ok_or("no_text")?;
                 self.add_message(call, text, false)
             }
             "chat.appendStream" => {
                 let message = self.open_stream(call)?;
-                message.append(&chunk_text(call))?;
+                message.stream(call)?;
                 Ok(message.ts.clone())
             }
             "chat.stopStream" => {
                 let message = self.open_stream(call)?;
-                message.append(&chunk_text(call))?;
+                message.stream(call)?;
                 message.streaming = false;
+                message.plan.finish();
                 Ok(message.ts.clone())
             }
             _ => Err("unknown_method"),
@@ -268,9 +319,13 @@ impl Workspace {
             },
             ts,
             text: String::new(),
+            plan: Plan::default(),
             streaming,
         };
         message.append(text)?;
+        if streaming {
+            message.stream(call)?;
+        }
         let ts = message.ts.clone();
         self.messages.push(message);
         Ok(ts)
@@ -388,7 +443,9 @@ async fn answer_call(
         let calls = workspace.calls.entry(method.clone()).or_default();
         calls.push(call.clone());
         let planned = workspace.answers.get_mut(&method);
-        (planned.and_then(VecDeque::pop_front), workspace.call_time)
+        let planned = planned.and_then(VecDeque::pop_front);
+        let rows_answer = workspace.rows_answer.filter(|_| rows::has_rows(&call));
+        (planned.or(rows_answer), workspace.call_time)
     };
     let _writing = Writing::begin(&server, &method, &call);
     tokio::time::sleep(call_time).await;

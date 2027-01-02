@@ -66,7 +66,7 @@ impl SyncDeps {
 pub struct Following<'a> {
     pub deps: &'a SyncDeps,
     pub waits: &'a Waits<'a>,
-    /// To call when Slack has taken text and a record says so.
+    /// To call when Slack has taken text or rows and a record says so.
     pub got_on: &'a (dyn Fn() + Sync),
 }
 
@@ -207,10 +207,13 @@ impl Following<'_> {
             user,
             team,
             message,
+            mut rows,
             ..
         } = record.clone();
+        rows.end_turn();
         let slack = self.deps.slack.clone();
         let mut reply = Reply::new(slack, thread_of(record)?, user, team, message);
+        reply.set_rows(rows);
         let leaving = reply.leave(true).map(Ok::<_, Halt>);
         self.waits.on(leaving).await
     }

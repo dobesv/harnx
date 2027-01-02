@@ -82,7 +82,7 @@ impl SyncDeps {
 ///
 /// An error means that Slack or NATS doesn't do what it should. The thread then has to be tried
 /// again. The lease is released in any case. `got_on` is called each time Slack has taken text
-/// and the thread's record says so.
+/// or rows and the thread's record says so.
 pub async fn sync_thread(
     deps: &SyncDeps,
     record: SyncRecord,

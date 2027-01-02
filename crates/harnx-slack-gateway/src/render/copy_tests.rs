@@ -111,7 +111,9 @@ fn sent(entries: &[SessionLogEntry]) -> Vec<String> {
         let is_copy = copies.is_copy(entry);
         record = serde_json::to_string(&copies).unwrap();
         match render_entry(entry, &VIEW) {
-            Output::Text(text) | Output::Settle(text) if !is_copy => sent.push(text),
+            Output::Text(text) | Output::Settle(text) | Output::Calls { text, .. } if !is_copy => {
+                sent.push(text);
+            }
             _ => {}
         }
     }

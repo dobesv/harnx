@@ -31,6 +31,19 @@ impl<'a> Patience<'a> {
     pub async fn attempt<T, F>(
         &mut self,
         method: &str,
+        call: impl FnMut() -> F,
+    ) -> Result<T, SlackFailure>
+    where
+        F: Future<Output = Result<T, SlackFailure>>,
+    {
+        self.attempt_while(method, |_| true, call).await
+    }
+
+    /// The same, but only make it again after a failure that `is_worth_it`.
+    pub async fn attempt_while<T, F>(
+        &mut self,
+        method: &str,
+        is_worth_it: impl Fn(&SlackFailure) -> bool,
         mut call: impl FnMut() -> F,
     ) -> Result<T, SlackFailure>
     where
@@ -43,7 +56,8 @@ impl<'a> Patience<'a> {
             };
             let ThreadRef { channel, ts } = self.thread;
             log::warn!("{method} failed for the thread {channel}/{ts}: {failure}");
-            let Some(delay) = self.delay_after(&failure) else {
+            let delay = is_worth_it(&failure).then(|| self.delay_after(&failure));
+            let Some(delay) = delay.flatten() else {
                 return Err(failure);
             };
             tokio::time::sleep(delay).await;

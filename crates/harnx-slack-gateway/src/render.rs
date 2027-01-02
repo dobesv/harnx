@@ -3,10 +3,13 @@
 //! What a session's log entries and live events add to a Slack thread.
 
 use chrono::{DateTime, Utc};
-use harnx_core::event::{AgentEvent, ContentBlock, ModelEvent};
+use harnx_core::event::{
+    AgentEvent, ContentBlock, ModelEvent, SubAgentProgress, ToolEvent, TurnEvent,
+};
 use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::runtime_note::{is_reserved_message_id, is_turn_resume_message_id};
-use harnx_core::session::SessionLogEntry;
+use harnx_core::session::{SessionLogEntry, ToolOutput};
+use harnx_core::tool::ToolCall;
 use serde::{Deserialize, Serialize};
 
 /// The IDs of prompts that came from Slack start with this. They are in the thread already.
@@ -17,14 +20,26 @@ const EXCERPT_LIMIT: usize = 500;
 
 /// What to do for a log entry.
 #[derive(Debug, PartialEq)]
-pub enum Output {
+pub enum Output<'a> {
     /// Send this. It isn't part of the agent's reply.
     Text(String),
     /// The full text of a model call as the log has it, which may be empty or start with
     /// thoughts. [`Passage::settle`](crate::passage::Passage::settle) says what of it to send.
     Settle(String),
+    /// The same, and the agent calls these tools.
+    Calls {
+        text: String,
+        calls: Vec<ToolCall>,
+    },
+    /// Tools ended. Of what they returned nothing is shown.
+    Results(&'a [ToolOutput]),
     /// The turn is over, and so is an unfinished passage: a cancelled model call gets no entry.
     EndReply,
+    /// Whether the turn waits for a person from here on.
+    Waits(bool),
+    /// The session was cleared. A turn that waits is over, and the log says nothing more about it.
+    /// One that runs goes on.
+    Cleared,
     /// The conversation goes on in another session.
     HandedOff {
         agent: String,
@@ -45,7 +60,7 @@ pub struct View<'a> {
 }
 
 /// What `entry` adds to the thread. Leave out the entries [`CopyFilter`] calls copies.
-pub fn render_entry(entry: &SessionLogEntry, view: &View<'_>) -> Output {
+pub fn render_entry<'a>(entry: &'a SessionLogEntry, view: &View<'_>) -> Output<'a> {
     match entry {
         SessionLogEntry::Message {
             role: MessageRole::Assistant,
@@ -53,7 +68,11 @@ pub fn render_entry(entry: &SessionLogEntry, view: &View<'_>) -> Output {
             ..
         } => Output::Settle(content.to_text()),
         // Without text too, because a try that failed may have streamed some.
-        SessionLogEntry::ToolCalls { text, .. } => Output::Settle(text.clone()),
+        SessionLogEntry::ToolCalls { text, calls, .. } => Output::Calls {
+            text: text.clone(),
+            calls: calls.clone(),
+        },
+        SessionLogEntry::ToolResults { results, .. } => Output::Results(results),
         SessionLogEntry::Message {
             id: Some(id),
             role: MessageRole::User,
@@ -75,6 +94,10 @@ pub fn render_entry(entry: &SessionLogEntry, view: &View<'_>) -> Output {
             session_id: target_session_id.clone(),
         },
         SessionLogEntry::TurnEnd { .. } | SessionLogEntry::Cancel { .. } => Output::EndReply,
+        // Written once no call of the round runs any more, and again if an answer wasn't enough.
+        SessionLogEntry::SuspensionReady { .. } => Output::Waits(true),
+        SessionLogEntry::InteractionResponse { .. } => Output::Waits(false),
+        SessionLogEntry::Clear => Output::Cleared,
         _ => Output::Nothing,
     }
 }
@@ -88,7 +111,7 @@ fn is_from_another_client(id: &str, view: &View<'_>) -> bool {
 }
 
 /// The start of a prompt that `sender` wrote. One with only images has nothing to show.
-fn quote(content: &MessageContent, sender: &str) -> Output {
+fn quote(content: &MessageContent, sender: &str) -> Output<'static> {
     let text = content.to_text();
     let text = text.trim();
     if text.is_empty() {
@@ -137,6 +160,32 @@ pub fn live_text(event: &AgentEvent) -> Option<String> {
         })
         .collect();
     (!text.is_empty()).then_some(text)
+}
+
+/// What a live event says about the rows of tools and sub-agents.
+#[derive(Debug, PartialEq)]
+pub enum LiveRow<'a> {
+    Started {
+        id: &'a str,
+        /// What the tool does, if it has a template for that.
+        summary: Option<&'a str>,
+    },
+    Child(&'a SubAgentProgress),
+}
+
+/// The news for a row that `event` carries. What a sub-agent does itself isn't shown.
+pub fn live_row(event: &AgentEvent) -> Option<LiveRow<'_>> {
+    match event {
+        AgentEvent::Tool(ToolEvent::Started { id, markdown, .. }) => Some(LiveRow::Started {
+            id,
+            summary: markdown.as_deref(),
+        }),
+        AgentEvent::Turn(TurnEvent::SubAgentProgress(progress)) => Some(LiveRow::Child(progress)),
+        AgentEvent::SubAgent { event, .. } => {
+            live_row(event).filter(|row| matches!(row, LiveRow::Child(_)))
+        }
+        _ => None,
+    }
 }
 
 /// Finds the messages compaction wrote to the log a second time.

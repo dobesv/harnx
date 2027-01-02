@@ -6,7 +6,7 @@ use crate::{
 };
 use harnx_slack_gateway::{
     cli::Settings,
-    slack::{Slack, SlackFailure, ThreadRef},
+    slack::{Chunk, Slack, SlackFailure, ThreadRef},
 };
 use serde_json::json;
 use std::{error::Error, time::Duration};
@@ -38,7 +38,9 @@ fn thread() -> ThreadRef {
 }
 
 async fn start(slack: &Slack, text: &str) -> Result<String, SlackFailure> {
-    slack.start_stream(&thread(), "U1", "T1", text).await
+    slack
+        .start_stream(&thread(), "U1", "T1", &[Chunk::Text(text)])
+        .await
 }
 
 #[tokio::test]
@@ -47,8 +49,11 @@ async fn streams_text_to_a_thread() {
     let thread = thread();
 
     let ts = start(&slack, "one").await.unwrap();
-    slack.append_stream(&thread, &ts, " two").await.unwrap();
-    slack.stop_stream(&thread, &ts).await.unwrap();
+    slack
+        .append_stream(&thread, &ts, &[Chunk::Text(" two")])
+        .await
+        .unwrap();
+    slack.stop_stream(&thread, &ts, &[]).await.unwrap();
 
     assert_eq!(fake.thread_text(&thread), ["one two"]);
     assert_eq!(
@@ -58,6 +63,7 @@ async fn streams_text_to_a_thread() {
             "thread_ts": "1700000000.000100",
             "recipient_user_id": "U1",
             "recipient_team_id": "T1",
+            "task_display_mode": "plan",
             "chunks": [{ "type": "markdown_text", "text": "one" }],
         })]
     );
@@ -72,7 +78,9 @@ async fn posts_text_unchanged() {
 
     assert_eq!(fake.thread_text(&thread()), [text]);
     assert_eq!(
-        slack.append_stream(&thread(), &ts, "more").await,
+        slack
+            .append_stream(&thread(), &ts, &[Chunk::Text("more")])
+            .await,
         Err(SlackFailure::StreamEnded)
     );
 }
@@ -113,17 +121,19 @@ async fn a_stream_that_was_stopped_or_ran_out_has_ended() {
     let thread = thread();
 
     let stopped = start(&slack, "one").await.unwrap();
-    slack.stop_stream(&thread, &stopped).await.unwrap();
+    slack.stop_stream(&thread, &stopped, &[]).await.unwrap();
     let expired = start(&slack, "two").await.unwrap();
     fake.expire_streams();
 
     for ts in [&stopped, &expired] {
         assert_eq!(
-            slack.append_stream(&thread, ts, "more").await,
+            slack
+                .append_stream(&thread, ts, &[Chunk::Text("more")])
+                .await,
             Err(SlackFailure::StreamEnded)
         );
         assert_eq!(
-            slack.stop_stream(&thread, ts).await,
+            slack.stop_stream(&thread, ts, &[]).await,
             Err(SlackFailure::StreamEnded)
         );
     }
@@ -137,7 +147,9 @@ async fn a_message_holds_12000_characters() {
 
     let ts = start(&slack, &full).await.unwrap();
     assert_eq!(
-        slack.append_stream(&thread(), &ts, "x").await,
+        slack
+            .append_stream(&thread(), &ts, &[Chunk::Text("x")])
+            .await,
         Err(SlackFailure::TooLong)
     );
     slack.post(&thread(), &full).await.unwrap();
@@ -242,7 +254,9 @@ async fn an_answer_that_is_not_slacks_is_a_failure() {
     ] {
         fake.fail_next(APPEND, answer);
         assert_eq!(
-            slack.append_stream(&thread(), &ts, " two").await,
+            slack
+                .append_stream(&thread(), &ts, &[Chunk::Text(" two")])
+                .await,
             Err(SlackFailure::Temporary("unreadable answer".into())),
             "{answer:?}"
         );
@@ -266,7 +280,11 @@ async fn failures_never_contain_the_token() {
     ] {
         fake.fail_next(APPEND, answer);
         let failure = slack
-            .append_stream(&thread(), "1800000000.000001", "private words")
+            .append_stream(
+                &thread(),
+                "1800000000.000001",
+                &[Chunk::Text("private words")],
+            )
             .await
             .unwrap_err();
         let shown = format!("{failure} {failure:?} {:?}", failure.source());
@@ -287,14 +305,14 @@ async fn the_fake_notices_calls_that_write_to_one_thread_at_once() {
 
     let ts = start(&slack, "one").await.unwrap();
     let (append, elsewhere) = tokio::join!(
-        slack.append_stream(&thread, &ts, " two"),
+        slack.append_stream(&thread, &ts, &[Chunk::Text(" two")]),
         slack.post(&other_thread, "three"),
     );
     append.unwrap();
     elsewhere.unwrap();
     assert_eq!(fake.overlapping_writes(), []);
 
-    let append = slack.append_stream(&thread, &ts, " four");
+    let append = slack.append_stream(&thread, &ts, &[Chunk::Text(" four")]);
     let post = async {
         while fake.calls(APPEND).len() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;

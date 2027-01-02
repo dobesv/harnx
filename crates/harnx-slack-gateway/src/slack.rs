@@ -2,10 +2,12 @@
 
 //! Talking to Slack.
 
+mod chunk;
 pub mod client;
 mod failure;
 pub mod socket;
 
+pub use chunk::{Chunk, RowUpdate};
 pub use client::Slack;
 pub use failure::SlackFailure;
 

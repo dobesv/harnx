@@ -150,6 +150,7 @@ impl World {
             stopped: false,
             ended: false,
             place: Default::default(),
+            rows: Vec::new(),
         };
         let unfinished = SyncRecord {
             message: Some(message),

@@ -122,6 +122,7 @@ async fn is_due(deps: &SyncDeps, session: &str) -> Result<bool> {
 fn finished_log(thread: &SyncRecord, created_at: DateTime<Utc>) -> Option<&FollowedLog> {
     let is_finished = thread.message.is_none()
         && thread.passage.is_empty()
+        && thread.rows.all().is_empty()
         && thread.session_created_at == Some(created_at);
     thread.position.log.as_ref().filter(|_| is_finished)
 }

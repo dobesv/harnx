@@ -6,10 +6,13 @@ use super::{
         prompt::support::{people, thread, Gateway, Setup},
     },
     model::Model,
+    tools::{serve, Tools},
 };
 use crate::support::settings;
 use futures_util::StreamExt;
-use harnx_core::{abort::create_abort_signal, session::SessionLogEntry};
+use harnx_core::{
+    abort::create_abort_signal, instance::HARNX_SERVER_SCOPE, session::SessionLogEntry,
+};
 use harnx_runtime::{
     config::{Config, ConfigLock},
     nats_event_sink::events_subject,
@@ -67,7 +70,10 @@ pub fn quick() -> SyncTimings {
 pub struct World {
     pub gateway: Gateway,
     pub model: Arc<Model>,
+    /// Only [`World::with_tools`] offers them.
+    pub tools: Arc<Tools>,
     _worker: AbortOnDropHandle<anyhow::Result<()>>,
+    _tool_server: Option<AbortOnDropHandle<anyhow::Result<()>>>,
 }
 
 impl Deref for World {
@@ -105,6 +111,12 @@ impl World {
         Some(Self::around(gateway, [helper, coder]).await)
     }
 
+    /// The same, and the agents can call the tools of [`Tools`] too.
+    pub async fn with_tools(helper: &str, coder: &str) -> Option<Self> {
+        let gateway = Gateway::start().await?;
+        Some(Self::with_tools_around(gateway, [helper, coder]).await)
+    }
+
     /// The same with a broker that has this configuration.
     pub async fn with_broker(broker_config: String, helper: &str) -> Option<Self> {
         let setup = Setup {
@@ -132,16 +144,25 @@ impl World {
     /// The same with a broker whose messages to `subject` and its last `tokens` tokens can be
     /// refused.
     pub async fn with_refusals(subject: &str, tokens: usize) -> Option<(Self, Arc<Refusals>)> {
-        let any = ".*".repeat(tokens);
-        let rest: String = (1..=tokens).map(|token| format!(".${token}")).collect();
-        let config = format!(
-            "mappings: {{ \"{subject}{any}\": \"{HELD}{rest}\", \
-             \"{PASSED_ON}{any}\": \"{subject}{rest}\" }}"
-        );
-        let refusals = Arc::new(Refusals::default());
-        let relay = async |client| refusals.clone().start(client).await;
-        let world = Self::with_relay(config, relay).await?;
-        Some((world, refusals))
+        let (gateway, refusals) = refusing_gateway(subject, tokens).await?;
+        Some((Self::around(gateway, [""; 2]).await, refusals))
+    }
+
+    /// The same as [`World::with_tools`], and saving how far a thread is can be refused.
+    pub async fn with_tools_and_refusals(helper: &str) -> Option<(Self, Arc<Refusals>)> {
+        let (gateway, refusals) = refusing_gateway(SAVES.0, SAVES.1).await?;
+        Some((
+            Self::with_tools_around(gateway, [helper, ""]).await,
+            refusals,
+        ))
+    }
+
+    async fn with_tools_around(gateway: Gateway, agents: [&str; 2]) -> Self {
+        let tools = Arc::new(Tools::default());
+        let server = serve(&tools, &gateway.broker).await;
+        let mut world = Self::around(gateway, agents).await;
+        (world.tools, world._tool_server) = (tools, Some(server));
+        world
     }
 
     async fn around(gateway: Gateway, [helper, coder]: [&str; 2]) -> Self {
@@ -157,7 +178,9 @@ impl World {
         Self {
             gateway,
             model,
+            tools: Arc::default(),
             _worker: AbortOnDropHandle::new(worker),
+            _tool_server: None,
         }
     }
 
@@ -297,6 +320,13 @@ impl World {
         info.num_pending + info.num_ack_pending as u64
     }
 
+    /// The number of the last notice that was answered for good, like all before it.
+    pub async fn last_handled_notice(&self) -> u64 {
+        let consumer = session_notices::consumer(&self.harnx.js, 1, LISTENER).await;
+        let info = consumer.unwrap().get_info().await.unwrap();
+        info.ack_floor.stream_sequence
+    }
+
     /// Wait until every notice was answered for good.
     pub async fn wait_until_done(&self) {
         let is_done = async || self.open_notices().await == 0;
@@ -385,7 +415,11 @@ async fn start_worker(gateway: &Gateway, model: &Arc<Model>) -> JoinHandle<anyho
         .await
         .unwrap();
     client.flush().await.unwrap();
-    let daemon = WorkerDaemonConfig::managing("shared", "worker-1");
+    // A worker that starts tool servers itself looks for no others.
+    let daemon = match std::env::var_os(HARNX_SERVER_SCOPE) {
+        Some(_) => WorkerDaemonConfig::new("shared", "worker-1"),
+        None => WorkerDaemonConfig::managing("shared", "worker-1"),
+    };
     let running = run_worker_daemon(config, daemon, Some(model.call_fn()), None);
     let worker = tokio::spawn(running);
     let is_ready = tokio::time::timeout(Duration::from_secs(60), ready.next()).await;
@@ -410,11 +444,30 @@ async fn deps(slack_url: url::Url, timings: SyncTimings) -> SyncDeps {
     }
 }
 
+/// The subject and the number of tokens after it of what saves how far a thread is.
+pub const SAVES: (&str, usize) = ("$KV.harnx_slack.sync", 3);
+
 const HELD: &str = "harnx.test.held";
 const PASSED_ON: &str = "harnx.test.passed_on";
 /// An answer after which nobody tries the same again at once.
 const REFUSAL: &str = r#"{"error": {"code": 400, "err_code": 10071,
     "description": "wrong last sequence: 1"}}"#;
+
+async fn refusing_gateway(subject: &str, tokens: usize) -> Option<(Gateway, Arc<Refusals>)> {
+    let any = ".*".repeat(tokens);
+    let rest: String = (1..=tokens).map(|token| format!(".${token}")).collect();
+    let broker_config = format!(
+        "mappings: {{ \"{subject}{any}\": \"{HELD}{rest}\", \
+         \"{PASSED_ON}{any}\": \"{subject}{rest}\" }}"
+    );
+    let setup = Setup {
+        broker_config,
+        ..Default::default()
+    };
+    let refusals = Arc::new(Refusals::default());
+    let relay = async |client| refusals.clone().start(client).await;
+    Some((Gateway::with_relay(setup, relay).await?, refusals))
+}
 
 /// Passes on what the broker diverts, or refuses it.
 #[derive(Default)]

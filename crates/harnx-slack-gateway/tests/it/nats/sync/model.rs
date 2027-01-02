@@ -26,6 +26,8 @@ pub struct Answer {
     pieces: Vec<String>,
     /// The full text, if it isn't just the pieces.
     full: Option<String>,
+    /// Streamed before everything else, and given with the full text.
+    pub thought: Option<String>,
     tool_calls: Vec<ToolCall>,
     /// The call fails with this in the end.
     failure: Option<String>,
@@ -57,10 +59,14 @@ impl Answer {
         self
     }
 
-    pub fn with_call(mut self, name: &str, arguments: serde_json::Value) -> Self {
-        let id = Some(format!("call-{name}"));
-        self.tool_calls
-            .push(ToolCall::new(name.into(), arguments, id, None));
+    pub fn with_call(self, name: &str, arguments: serde_json::Value) -> Self {
+        self.with_call_as(&format!("call-{name}"), name, arguments)
+    }
+
+    /// The same with this ID, for several calls of one tool.
+    pub fn with_call_as(mut self, id: &str, name: &str, arguments: serde_json::Value) -> Self {
+        let call = ToolCall::new(name.into(), arguments, Some(id.into()), None);
+        self.tool_calls.push(call);
         self
     }
 }
@@ -125,6 +131,10 @@ impl Model {
                 let answer = model.answers.lock().unwrap().pop_front();
                 let answer = answer.unwrap_or_else(|| (model.respond.lock().unwrap())(&prompt));
                 model.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(thought) = &answer.thought {
+                    let blocks = vec![ContentBlock::Text(thought.clone())];
+                    emit_agent_event(AgentEvent::Model(ModelEvent::ThoughtChunk { blocks }));
+                }
                 for piece in &answer.pieces {
                     model.step().await;
                     say(piece);
@@ -138,7 +148,7 @@ impl Model {
                 }
                 let text = answer.full.unwrap_or_else(|| answer.pieces.concat());
                 let usage = CompletionTokenUsage::default();
-                Ok((text, None, answer.tool_calls, usage))
+                Ok((text, answer.thought, answer.tool_calls, usage))
             })
         })
     }

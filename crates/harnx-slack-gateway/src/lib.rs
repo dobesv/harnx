@@ -15,6 +15,7 @@ pub mod records;
 pub mod render;
 pub mod reply;
 pub mod route;
+pub mod rows;
 mod service;
 pub mod sign;
 pub mod slack;
