@@ -83,6 +83,11 @@ pub struct LogSettings {
     pub level: LevelFilter,
     pub format: LogFormat,
     pub filter: String,
+    /// Targets whose records are dropped at every level, even when `filter`
+    /// names them. Each also covers the modules below it. Set by a binary whose
+    /// dependencies trace payloads that must not reach a log; there is
+    /// deliberately no environment variable for it.
+    pub exclude_targets: Vec<String>,
     pub dest: LogDest,
     /// Maximum log file size in bytes before rotation. `None` disables rotation.
     pub max_bytes: Option<u64>,
@@ -155,6 +160,7 @@ pub fn init_with(settings: LogSettings) -> Result<LogSettings> {
                 level: settings.level,
                 format: settings.format,
                 filter: settings.filter.clone(),
+                exclude_targets: settings.exclude_targets.clone(),
                 writer: Mutex::new(writer),
             };
             // Err means another logger got there first, which is fine.
@@ -178,6 +184,7 @@ pub fn init_with(settings: LogSettings) -> Result<LogSettings> {
         level: settings.level,
         format: settings.format,
         filter: settings.filter.clone(),
+        exclude_targets: settings.exclude_targets.clone(),
         writer: Mutex::new(writer),
     };
     // Err means another logger got there first, which is fine.
@@ -474,6 +481,7 @@ fn resolve(
             // silently broke once the logging code moved between crates.
             DEFAULT_FILTER.to_string()
         }),
+        exclude_targets: Vec::new(),
         dest: resolve_dest(&get, sink, default_path),
         max_bytes: resolve_max_bytes(&get),
     }
@@ -563,16 +571,29 @@ fn parse_level(value: &str) -> Option<LevelFilter> {
     }
 }
 
+/// Whether `target` is one of `prefixes` or a module below one. `rmcp` covers
+/// `rmcp::service` but not `rmcp_macros`.
+pub fn target_is_within(target: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|prefix| {
+        target
+            .strip_prefix(prefix.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    })
+}
+
 struct HarnxLogger {
     level: LevelFilter,
     format: LogFormat,
     filter: String,
+    exclude_targets: Vec<String>,
     writer: Mutex<Box<dyn Write + Send>>,
 }
 
 impl Log for HarnxLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() <= self.level && metadata.target().starts_with(&self.filter)
+        metadata.level() <= self.level
+            && metadata.target().starts_with(&self.filter)
+            && !target_is_within(metadata.target(), &self.exclude_targets)
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -858,12 +879,16 @@ mod tests {
             level: LevelFilter::Info,
             format: LogFormat::Text,
             filter: "harnx".to_string(),
+            exclude_targets: vec!["harnx_secret".to_string()],
             writer: Mutex::new(Box::new(Vec::new())),
         };
         for (target, level, expected) in [
             ("harnx_runtime::client", log::Level::Info, true),
             ("harnx_runtime::client", log::Level::Debug, false),
             ("hyper::proto", log::Level::Error, false),
+            ("harnx_secret", log::Level::Error, false),
+            ("harnx_secret::child", log::Level::Error, false),
+            ("harnx_secretary", log::Level::Error, true),
         ] {
             let metadata = Metadata::builder().target(target).level(level).build();
             assert_eq!(

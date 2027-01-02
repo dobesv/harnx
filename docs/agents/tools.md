@@ -324,7 +324,7 @@ Limits:
 - The path must be a regular file of at most 100 MiB that the filesystem server may read.
 - Without `mime_type`, the type comes from the file extension, corrected by whether the bytes are valid UTF-8. A binary format whose bytes all happen to be ASCII is therefore stored as `text/plain`, whatever its extension, so pass `mime_type` for such a file.
 - `attachment_read` can't display every stored type. Files such as archives and PDFs are stored intact, and `fs_write_attachment` copies them back to disk. An SVG image is shown as its XML source, not as a picture.
-- The tool needs a filesystem server connected to NATS. The Kubernetes sandbox gateway doesn't offer it yet.
+- The tool needs a filesystem server connected to NATS, or the [Kubernetes sandbox gateway](../kubernetes-sandbox-tools.md#attachments), which reads the file from the sandbox pod and stores it for you. The path is then a path in the pod.
 
 ### Attaching command output
 
@@ -342,5 +342,7 @@ exit "$rc"
 `tee` still shows the output. With `pipefail` and the final `exit`, the call reports the command's own exit status. Add `2>&1` before the pipe to include stderr. Pass the printed path to `fs_create_attachment`, then delete the directory the recipe created. Nothing else cleans it up, and command output may hold secrets.
 
 The recipe uses `~/.cache` because the bundled bash server can write there and the bundled filesystem server can read it (`--allow-dev-tools`). With your own allowlists, use any directory both servers can reach. The filesystem server can't read the bash server's temporary logs by default.
+
+In a Kubernetes sandbox, use `/workspace/.harnx-attachment-staging` instead of `~/.cache/harnx-attachment-staging`. The pod's filesystem server can read only `/workspace`, so files in `/tmp` can't be attached. The directory is next to the repository checkouts, not inside one, so staged files never show up in `git status`.
 
 If `~/.cache` doesn't exist, the recipe fails at `mkdir` on a sandboxed bash server: the sandbox skips paths that are missing when a command starts, and your home directory itself isn't writable. Run `mkdir -p ~/.cache` once in your own shell. The next command picks it up without a restart.

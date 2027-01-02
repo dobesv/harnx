@@ -229,6 +229,23 @@ Wire runtime observability:
 3. **HTTP metrics** — for Axum servers, layer `harnx_metrics::http_metrics_middleware` on the outer router (as in `crates/harnx-a2a-server/src/routes.rs`), never inside per-request handlers, so route labels stay bounded templates rather than raw paths.
 4. **Docs** — add the binary to the coverage lists in `docs/healthz.md` and `docs/metrics.md`.
 
+#### Keeping payloads out of logs and traces
+
+If a dependency traces payloads that must stay private, exclude its target from
+both sinks:
+
+- `LogSettings::exclude_targets` keeps it out of the log. Pass the settings to
+  `harnx_core::logging::init_with` before you call the `harnx_toolset_server`
+  runner or initialize telemetry. The first logger installed wins, and the runner
+  installs a default one, so a later call has no effect.
+- `McpHttpOptions::exclude_trace_targets` keeps it out of the OTLP export for a
+  server started through the runner. A binary that sets up telemetry itself uses
+  `TelemetryOptions::exclude_targets`.
+
+`harnx-fs-tools --sandbox-transport` and `harnx-k8s-sandbox-tools` do this for
+`rmcp`. See [Tracing](../tracing.md#tls-and-credential-protection) for why an
+`EnvFilter` rule isn't enough.
+
 ### Adding a new native toolset server
 
 The checklist below covers every integration point. Miss any and the release fails or the binary ships incomplete.
@@ -291,7 +308,9 @@ locations and `dev.harnx.execution_context` observations.
 `all_fs_tools_declare_correct_kind` checks only `builtin_tool_specs()`, so
 tools appended in `FsToolset::tools()` need their own test asserting kind,
 progress, and observation (see `nats_create_attachment_reports_edit_progress_and_file_repository`
-in `crates/harnx-fs-tools/src/server/tests/create_attachment.rs`).
+in `crates/harnx-fs-tools/src/server/tests/create_attachment.rs` and
+`read_bytes_reports_read_progress_and_the_file_repository` in
+`crates/harnx-fs-tools/src/server/tests/read_bytes.rs`).
 
 **Non-goal:** Kind is presentation-only. Access control, rate limiting, or policy gating must not rely on `ToolKind` — a malicious MCP server can return any kind it wants.
 

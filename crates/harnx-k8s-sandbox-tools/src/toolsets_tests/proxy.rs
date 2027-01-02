@@ -191,6 +191,7 @@ async fn heartbeat_cancellation_does_not_drop_mcp_stop_waiter() -> Result<()> {
     let gateway = Gateway {
         manager: SandboxManager::new(fixture.api.clone(), SandboxManagerConfig::default()),
         caller: fixture.caller.clone(),
+        attachments: FileAttachmentStore::new(fixture.metadata.jetstream().clone(), 1),
         metadata: fixture.metadata.clone(),
         bash_mcp_port: 3002,
         sandbox_toolset_name: "sandbox".to_string(),

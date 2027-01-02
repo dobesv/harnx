@@ -91,39 +91,70 @@ bind to the same sandbox.
 
 Each sandbox must expose streamable HTTP MCP at path `/mcp` on two ports:
 - `harnx-bash-tools --mcp-http` on port 3002, exposing raw tools (`exec`, `spawn`, `wait`, `terminate`, `read_exec_log`, `rollback_file`).
-- `harnx-fs-tools --mcp-http --sandbox-transport` on port 3003, exposing raw filesystem tools plus the gateway-only `write_bytes(path, data_base64)` transport. Without `--sandbox-transport`, `write_bytes` is neither listed nor callable.
+- `harnx-fs-tools --mcp-http --sandbox-transport` on port 3003, exposing raw filesystem tools plus the gateway-only `write_bytes(path, data_base64)` and `read_bytes(path)` transports. Without `--sandbox-transport`, neither is listed or callable.
 
 The gateway compiles tool schemas from its Harnx bash and filesystem crates.
 Upgrade the gateway and sandbox image together when those schemas change.
 
+### Attachments
+
+Pods have no NATS access and don't know which session is calling, so the
+gateway moves attachments itself:
+
+- `fs_write_attachment` resolves the `cid:` URL in the gateway and sends the
+  bytes to the pod's private `write_bytes` tool.
+- `fs_create_attachment` reads the file through the pod's private `read_bytes`
+  tool, checks the whole reply, then stores the bytes for the calling session.
+  The stored bytes, MIME type and digest are the same as the local tool's. If
+  the read fails or the reply is malformed or too large, the call returns a
+  recoverable error and stores nothing.
+
+Both tools handle files up to 100 MiB, and `fs_create_attachment` may take up to
+10 minutes, as it may locally. The pod applies its own path rules, so only files
+under `/workspace` can be attached with the configuration below. To attach a
+command's output, write it under `/workspace/.harnx-attachment-staging/`, which
+is outside every repository checkout. Nothing cleans that directory up while the
+pod lives.
+
+RMCP traces whole messages, file contents included. A pod started with
+`--sandbox-transport` and the gateway therefore leave every `rmcp` record out of
+their logs and OTLP exports, at any `HARNX_LOG_LEVEL` and `HARNX_LOG_FILTER`.
+
 ### Rollout and sandbox configuration
 
-Attachment writing routes through the central gateway to the pod's private `write_bytes` tool. Because the sandbox launch configuration lives in an external infrastructure repository, follow these rollout steps:
+Attachments route through the central gateway to the pod's private `write_bytes` and `read_bytes` tools. Because the sandbox launch configuration lives in an external infrastructure repository, follow these rollout steps:
 
-1. **Rollout order**: Roll sandbox pods with `--sandbox-transport` first, then deploy the gateway with this release. The reverse order is also safe: if an updated gateway routes `fs_write_attachment` to a pod that has not yet rolled, the call fails cleanly with a recoverable error:
+1. **Rollout order**: Roll sandbox pods with `--sandbox-transport` first, then deploy the gateway with this release. A pod that already had the flag still needs the new image, because older images have no `read_bytes`. The reverse order is also safe: if an updated gateway routes `fs_write_attachment` or `fs_create_attachment` to a pod that has not yet rolled, the call fails cleanly with a recoverable error:
    ```text
    sandbox fs server does not support write_bytes; enable --sandbox-transport (HARNX_FS_SANDBOX_TRANSPORT=1) for harnx-fs-tools in the sandbox image
+   sandbox fs server does not support read_bytes, so nothing was stored; update harnx-fs-tools in the sandbox image and start it with --sandbox-transport (HARNX_FS_SANDBOX_TRANSPORT=1)
    ```
-   No data is corrupted or partially written, and requests succeed once the pods roll.
+   No data is corrupted or partially written, and requests succeed once the pods roll. The refusal doesn't close the gateway's connection to the pod, so other filesystem calls running at the same time aren't interrupted.
+
+   **NATS permissions**: If the gateway's NATS account is restricted, grant it write access to the attachment store before you deploy the new gateway. `fs_create_attachment` makes the gateway publish to `$O.harnx_attachments.>` and `$JS.API.STREAM.CREATE.OBJ_harnx_attachments`. [Kubernetes tool deployment](deployment/tools.md#filesystem-and-shell-tools-use-sandbox-gateway) lists the full set. Without these grants `fs_create_attachment` fails and the other tools keep working. Pods need no NATS permissions.
 
 2. **Update launch arguments or environment**: Update the sandbox pod definition or launcher script in your infrastructure repository to start `harnx-fs-tools` with `--sandbox-transport`, or set `HARNX_FS_SANDBOX_TRANSPORT=1`. For example:
    ```sh
    harnx-fs-tools --mcp-http --sandbox-transport --allow-rwx /workspace
    ```
-   `--sandbox-transport` (or `HARNX_FS_SANDBOX_TRANSPORT=1`) works only with `--mcp-http`; startup rejects it in NATS-hosted and MCP stdio modes. This flag exposes the pod-private `write_bytes` tool and raises that server's MCP HTTP request body limit to 140,858,712 bytes ≈ 134.3 MiB (base64 of the 100 MiB file cap plus 1 MiB envelope). Proxies between the gateway and pod must permit request bodies of this size. Other tool servers retain their default 4 MiB limits. Do not add NATS credentials or network access to the pod; the gateway resolves attachments centrally.
+   `--sandbox-transport` (or `HARNX_FS_SANDBOX_TRANSPORT=1`) works only with `--mcp-http`; startup rejects it in NATS-hosted and MCP stdio modes. This flag exposes the pod-private `write_bytes` and `read_bytes` tools and raises that server's MCP HTTP request body limit to 140,858,712 bytes ≈ 134.3 MiB (base64 of the 100 MiB file cap plus 1 MiB envelope). The gateway accepts replies of the same size, but only from the filesystem port (`--fs-mcp-port`); replies from the bash server stay limited to 16 MiB. Proxies between the gateway and pod must permit request and response bodies of this size. Other tool servers retain their default 4 MiB request limits. Do not add NATS credentials or network access to the pod; the gateway resolves attachments centrally.
 
 3. **Roll existing pods**: Running sandbox pods keep their existing startup commands until replaced. Terminate or drain existing warm-pool pods so new pods start with the updated flags.
 
-4. **Memory expectations**: Transfers of the maximum 100 MiB attachment size produce a base64 payload of 139,810,136 bytes ≈ 133.3 MiB (≈140 MB). On the gateway, encoding peaks at ~233 MiB (100 MiB raw + ~133 MiB base64). Raw bytes are dropped before serializing into the JSON-RPC request body (another ~133 MiB), giving a lower-bound estimate of ~267 MiB per in-flight call (HTTP and JSON buffering may add more). The pod similarly holds the request body plus decoded bytes while decoding before dropping the base64 string to write. No concurrency gating is applied. Standard sandbox pods provisioned with 30 GB of RAM easily accommodate this workload.
+4. **Memory expectations**: Transfers of the maximum 100 MiB attachment size produce a base64 payload of 139,810,136 bytes ≈ 133.3 MiB (≈140 MB). On the gateway, encoding peaks at ~233 MiB (100 MiB raw + ~133 MiB base64). Raw bytes are dropped before serializing into the JSON-RPC request body (another ~133 MiB), giving a lower-bound estimate of ~267 MiB per in-flight call (HTTP and JSON buffering may add more). The pod similarly holds the request body plus decoded bytes while decoding before dropping the base64 string to write.
+
+   `fs_create_attachment` needs about as much in both places. With a 100 MiB file, peak resident memory rose about 270 MiB over idle on the gateway and on the pod (release builds on Linux), and both returned to near idle after the call. Smaller files need proportionally less.
+
+   Nothing limits how many transfers run at once, so each concurrent call adds its own peak. Set the gateway's memory limit to its usual use plus about 300 MiB for each 100 MiB transfer you expect to overlap; four at once need about 1.2 GiB. Sandbox pods with 30 GB of RAM have plenty of room.
 
 5. **Verification**:
-   - Inspect the pod's `/mcp` endpoint (`tools/list` over HTTP) to verify that `write_bytes` is present in the list before routing agent traffic.
-   - Test by running `fs_write_attachment` from an agent session.
+   - Inspect the pod's `/mcp` endpoint (`tools/list` over HTTP) to verify that `write_bytes` and `read_bytes` are present in the list before routing agent traffic.
+   - Test by running `fs_write_attachment` and `fs_create_attachment` from an agent session.
 
 ### Adding gateway-private pod tools
 
-`write_bytes` is the template for a tool the gateway can call inside a pod that
-agents must never see:
+`write_bytes` and `read_bytes` are the templates for a tool the gateway can call
+inside a pod that agents must never see:
 
 - Keep the tool out of `builtin_tool_specs()`
   (`crates/harnx-fs-tools/src/toolset.rs`). The gateway builds every public
@@ -134,8 +165,8 @@ agents must never see:
   (`crates/harnx-toolset-server/src/mcp.rs`) rejects any tool name missing from
   `toolset.tools()` with INVALID_PARAMS `unknown tool: <name>`. The gateway
   recognizes a pod without the private tool from that preserved typed error
-  (protocol code plus exact message, see `remote_error` in
-  `crates/harnx-k8s-sandbox-tools/src/toolsets/attachment_write.rs`) and maps
+  (protocol code plus exact message, see `pod_lacks_tool` in
+  `crates/harnx-k8s-sandbox-tools/src/toolsets.rs`) and maps
   it to recoverable rollout guidance — no `tools/list` round-trip, no retry.
 - Select gateway-side translation by backend identity
   (`proxy::Backend::Fs` in `toolsets/proxy.rs`), not by registered toolset
@@ -144,14 +175,25 @@ agents must never see:
 - Reject private fields on the public schema (`deny_unknown_fields` on the
   shared params struct), so agent-supplied `data_base64` never reaches the
   gateway's translation.
+- Treat the pod's reply as untrusted. Check its shape and decoded size before
+  acting on it, and bound any error text passed on to the agent (pod `isError`
+  text is cut at 2000 characters in `attachment_create.rs`). When the caller
+  requests execution context, `checked_execution_context` parses it as
+  `ExecutionContextObservation`, clears `provenance`, caps the serialized size
+  at 64 KiB, and drops invalid or oversized values instead of failing the call.
+  RMCP's parse errors and serde's messages quote the input, so replace them with
+  fixed text when the reply can hold file contents (`transport_failure` in
+  `crates/harnx-k8s-sandbox-tools/src/toolsets/attachment_create.rs` and
+  `decode_payload` in `crates/harnx-fs-tools/src/server/sandbox_transport.rs`;
+  errors from other proxied tools still carry RMCP's text).
 
 Run the sandbox container with `/workspace` as its working directory. Pass `--allow-rwx /workspace` and `--no-sandbox` to `harnx-bash-tools`. Disabling the bash process sandbox here is intentional only when the Kubernetes pod is itself the security boundary. The filesystem server remains limited to `/workspace` via `--allow-rwx /workspace`.
 
-Configure the central gateway's connection ports using the CLI flags `--bash-mcp-port` (env `BASH_MCP_PORT`, default `3002`) and `--fs-mcp-port` (env `FS_MCP_PORT`, default `3003`).
+Configure the central gateway's connection ports using the CLI flags `--bash-mcp-port` (env `BASH_MCP_PORT`, default `3002`) and `--fs-mcp-port` (env `FS_MCP_PORT`, default `3003`). The two must differ: the gateway refuses to start when they're equal, because the larger reply limit belongs to the filesystem port alone.
 
 Agent-visible tool names remain prefixed (`bash_exec`, `fs_read`), auto-prefixed by the runtime layer from the NATS server name. The gateway connects to each server's `/mcp` endpoint and invokes the corresponding raw tool name.
 
-The gateway forwards Harnx execution-context capability metadata through MCP, so repository/branch observations made inside the sandbox still update the central session picker. W3C trace context is forwarded as well. Cancellation is sent to the in-sandbox MCP request without closing unrelated concurrent calls. The gateway retains one stateful MCP session per `(sandbox_id, endpoint)` tuple so process handles from `bash_spawn` remain valid for later `bash_wait`, log, and terminate calls. Sessions are replaced when the pod IP changes and closed on `sandbox_release`.
+The gateway forwards Harnx execution-context capability metadata through MCP, so repository/branch observations made inside the sandbox still update the central session picker. W3C trace context is forwarded as well. Cancellation is sent to the in-sandbox MCP request without closing unrelated concurrent calls. The gateway retains one stateful MCP session per `(sandbox_id, endpoint)` tuple so process handles from `bash_spawn` remain valid for later `bash_wait`, log, and terminate calls. Sessions are replaced when the pod IP changes and closed on `sandbox_release`. On a protocol error, only `INVALID_PARAMS` keeps the shared session open (on both ports; see `request_was_refused` in `crates/harnx-k8s-sandbox-tools/src/mcp.rs`). Other protocol error codes close it, because RMCP's client reports an expired session as `INTERNAL_ERROR`.
 
 ## High-availability deployment
 

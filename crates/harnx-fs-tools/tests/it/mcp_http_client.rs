@@ -10,7 +10,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
 
-struct TestClient;
+pub(crate) struct TestClient;
 
 impl ClientHandler for TestClient {
     fn get_info(&self) -> InitializeRequestParams {
@@ -35,7 +35,13 @@ async fn spawn_fs_server(args: &[&str], sandbox_env: bool) -> McpHttpServer {
     McpHttpServer::spawn(command).await.expect("start fs-tools")
 }
 
-async fn connect_client(url: &str) -> rmcp::service::RunningService<rmcp::RoleClient, TestClient> {
+type Client = rmcp::service::RunningService<rmcp::RoleClient, TestClient>;
+
+pub(crate) async fn connect_client(url: &str) -> Client {
+    try_connect_client(url).await.unwrap()
+}
+
+pub(crate) async fn try_connect_client(url: &str) -> Result<Client, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -45,7 +51,7 @@ async fn connect_client(url: &str) -> rmcp::service::RunningService<rmcp::RoleCl
 
     rmcp::service::serve_client(TestClient, transport)
         .await
-        .expect("connect rmcp client")
+        .map_err(|error| format!("connect rmcp client: {error}"))
 }
 
 #[tokio::test]
@@ -166,12 +172,14 @@ async fn fs_tools_http_initialize_list_call_unknown() {
     assert!(tool_names.contains(&"read"), "missing read");
     assert!(tool_names.contains(&"write"), "missing write");
 
-    assert!(
-        !tool_names.contains(&"write_bytes"),
-        "private tool leaked by default"
-    );
+    for private in ["write_bytes", "read_bytes"] {
+        assert!(
+            !tool_names.contains(&private),
+            "{private} leaked by default"
+        );
+    }
 
-    for tool in ["nonexistent_tool", "write_bytes"] {
+    for tool in ["nonexistent_tool", "write_bytes", "read_bytes"] {
         let err = peer
             .call_tool(CallToolRequestParams::new(tool))
             .await

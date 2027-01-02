@@ -19,10 +19,17 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Per-server HTTP limits. Defaults preserve RMCP's request body limit.
+/// Per-server settings for MCP over HTTP. Defaults preserve RMCP's request body
+/// limit and export every tracing target.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct McpHttpOptions {
     pub max_request_body_bytes: Option<usize>,
+    /// Tracing targets never exported over OTLP, whatever `RUST_LOG` says. Each
+    /// covers the modules below it. For servers whose messages carry file
+    /// contents, which RMCP traces whole. The process log is separate: leave the
+    /// same targets out of [`harnx_core::logging::LogSettings`] before calling
+    /// the runner.
+    pub exclude_trace_targets: &'static [&'static str],
 }
 
 impl McpHttpOptions {
@@ -368,8 +375,9 @@ where
     run_toolset_main_with_factory_and_http_options(factory, McpHttpOptions::default()).await
 }
 
-/// Like [`run_toolset_main_with_factory`], with per-server MCP HTTP limits.
-/// Options have no effect in NATS or stdio mode.
+/// Like [`run_toolset_main_with_factory`], with per-server MCP HTTP settings.
+/// The body limit has no effect in NATS or stdio mode; the excluded trace
+/// targets apply in every mode.
 pub async fn run_toolset_main_with_factory_and_http_options<T, F>(
     factory: F,
     http_options: McpHttpOptions,
@@ -435,7 +443,16 @@ async fn run_prepared_toolset(
         .or_else(|| std::env::var("HARNX_HEALTHZ_ADDR").ok());
     let readiness = harnx_healthz::init(&harnx_healthz::HealthzFlags { healthz_addr }).await?;
     let service_name = format!("harnx-{}-server", toolset.name());
-    let telemetry = harnx_telemetry::init_telemetry(&service_name)?;
+    let telemetry = harnx_telemetry::init_telemetry_with_options(
+        &service_name,
+        &harnx_telemetry::TelemetryOptions {
+            exclude_targets: http_options
+                .exclude_trace_targets
+                .iter()
+                .map(|target| target.to_string())
+                .collect(),
+        },
+    )?;
 
     let result = transport
         .serve(

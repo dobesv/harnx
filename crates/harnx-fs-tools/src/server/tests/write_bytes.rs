@@ -57,7 +57,7 @@ async fn write_bytes_bad_base64_leaves_existing_file_and_missing_parent_untouche
         for encoded in ["not base64!", "AA", "AA=A", "AB==", "_-=="] {
             expect_recoverable(
                 invoke_bytes(&toolset, byte_args(destination, encoded.to_string())).await,
-                "Invalid base64 data:",
+                "Invalid base64 data",
             );
         }
     }

@@ -1,8 +1,5 @@
 use super::*;
-use harnx_toolset::{
-    ToolInvocation, ToolInvocationContext, ToolProgress, ToolProgressHandle, ToolProgressKind,
-    ToolProgressPatch,
-};
+use harnx_toolset::{ToolInvocation, ToolInvocationContext, ToolProgressHandle, ToolProgressKind};
 
 async fn mcp_write(server: FsServer, args: Value) -> CallToolResult {
     let connection = connect_server(server, vec![]).await;
@@ -160,15 +157,6 @@ async fn write_attachment_schema_description_and_template_match_direct_mcp() {
         mcp_write.description.as_deref(),
         Some(write.description.as_str())
     );
-}
-
-#[derive(Default)]
-struct RecordingProgress(Mutex<Vec<ToolProgressPatch>>);
-
-impl ToolProgress for RecordingProgress {
-    fn update(&self, patch: ToolProgressPatch) {
-        self.0.lock().unwrap().push(patch);
-    }
 }
 
 #[tokio::test]

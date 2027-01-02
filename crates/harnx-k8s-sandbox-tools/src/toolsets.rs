@@ -1,15 +1,19 @@
 use crate::lifecycle::SandboxManager;
 use crate::mcp::{McpCallError, McpCallErrorKind, McpCaller};
 use crate::policy::{EndReason, TerminalError};
+use harnx_blob_store::FileAttachmentStore;
 use harnx_runtime::nats_session_metadata::{SessionMetadataStore, ToolContextEntry};
 use harnx_toolset::{ToolInvocationContext, ToolInvokeError, Toolset};
+use rmcp::{model::ErrorCode, service::ServiceError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod attachment_create;
 mod attachment_write;
 mod binding;
 mod connection;
@@ -40,6 +44,15 @@ impl Default for SandboxPorts {
             fs: 3003,
         }
     }
+}
+
+/// Where the gateway keeps what a pod can't: sessions and their attachments.
+#[derive(Clone)]
+pub struct SandboxStorage {
+    pub metadata: SessionMetadataStore,
+    /// Replicas for a session's attachment bucket, when this gateway is the
+    /// first to create it.
+    pub replicas: usize,
 }
 
 pub const SANDBOX_CONTEXT_KEY: &str = "sandbox";
@@ -77,6 +90,7 @@ struct Gateway {
     manager: SandboxManager,
     caller: Arc<dyn McpCaller>,
     metadata: SessionMetadataStore,
+    attachments: FileAttachmentStore,
     bash_mcp_port: u16,
     sandbox_toolset_name: String,
 }
@@ -84,13 +98,13 @@ struct Gateway {
 pub fn sandbox_toolsets(
     manager: SandboxManager,
     caller: Arc<dyn McpCaller>,
-    metadata: SessionMetadataStore,
+    storage: SandboxStorage,
     ports: SandboxPorts,
 ) -> Vec<Arc<dyn Toolset>> {
     sandbox_toolsets_with_names(
         manager,
         caller,
-        metadata,
+        storage,
         ports,
         SandboxToolsetNames::default(),
     )
@@ -100,14 +114,16 @@ pub fn sandbox_toolsets(
 pub fn sandbox_toolsets_with_names(
     manager: SandboxManager,
     caller: Arc<dyn McpCaller>,
-    metadata: SessionMetadataStore,
+    storage: SandboxStorage,
     ports: SandboxPorts,
     names: SandboxToolsetNames,
 ) -> Vec<Arc<dyn Toolset>> {
     let SandboxToolsetNames { bash, fs, sandbox } = names;
+    let SandboxStorage { metadata, replicas } = storage;
     let gateway = Gateway {
         manager,
         caller,
+        attachments: FileAttachmentStore::new(metadata.jetstream().clone(), replicas),
         metadata,
         bash_mcp_port: ports.bash,
         sandbox_toolset_name: sandbox.clone(),
@@ -119,12 +135,15 @@ pub fn sandbox_toolsets_with_names(
             gateway.clone(),
             proxy::Backend::Bash(ports.bash),
         )),
-        Arc::new(ProxyToolset::new(
-            fs,
-            harnx_fs_tools::builtin_tool_specs(),
-            gateway.clone(),
-            proxy::Backend::Fs(ports.fs),
-        )),
+        Arc::new(
+            ProxyToolset::new(
+                fs,
+                harnx_fs_tools::builtin_tool_specs(),
+                gateway.clone(),
+                proxy::Backend::Fs(ports.fs),
+            )
+            .with_attachment_creation(),
+        ),
         Arc::new(LifecycleToolset {
             name: sandbox,
             gateway,
@@ -367,6 +386,21 @@ fn lifecycle_error(error: anyhow::Error) -> ToolInvokeError {
     } else {
         ToolInvokeError::Recoverable(error.to_string())
     }
+}
+
+/// Whether the pod answered that it has no such tool. Both native and direct fs
+/// MCP adapters report unknown tools this way. Requires the protocol code and
+/// exact message, not incidental error text.
+// qual:allow(coupling, deh) reason: "McpCallError keeps RMCP's error typed only as its source; the downcast tells the protocol error from matching text"
+fn pod_lacks_tool(error: &McpCallError, tool: &str) -> bool {
+    error
+        .source()
+        .and_then(|source| source.downcast_ref::<ServiceError>())
+        .is_some_and(|source| {
+            matches!(source, ServiceError::McpError(data)
+                if data.code == ErrorCode::INVALID_PARAMS
+                    && data.message == format!("unknown tool: {tool}"))
+        })
 }
 
 fn remote_error(error: McpCallError) -> ToolInvokeError {

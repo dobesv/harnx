@@ -272,6 +272,7 @@ mod tests {
             level: log::LevelFilter::Warn,
             format: harnx_core::logging::LogFormat::Text,
             filter: "harnx".to_string(),
+            exclude_targets: Vec::new(),
             dest: harnx_core::logging::LogDest::File(path.clone()),
             max_bytes: None,
         })

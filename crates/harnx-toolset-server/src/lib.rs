@@ -26,7 +26,7 @@ pub mod output_policy;
 pub mod result_limits;
 #[cfg(test)]
 use mcp::call_tool_result_from_value;
-pub use mcp::McpToolsetAdapter;
+pub use mcp::{call_tool_result_to_value, McpToolsetAdapter};
 mod lifecycle;
 mod runner;
 pub use runner::{

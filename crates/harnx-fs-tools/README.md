@@ -54,7 +54,7 @@ cargo install --path crates/harnx-fs-tools
 | `--allow-all` | Allow all filesystem paths. |
 | `--name <NAME>` | Override the registered toolset name. |
 | `--mcp-http` | Serve MCP over Streamable HTTP at `/mcp`. |
-| `--sandbox-transport` | Expose private `write_bytes` for the sandbox gateway; requires `--mcp-http`. Raise this server's HTTP request body limit to fit a 100 MiB base64 file. |
+| `--sandbox-transport` | Expose private `write_bytes` and `read_bytes` for the sandbox gateway; requires `--mcp-http`. Raise this server's HTTP request body limit to fit a 100 MiB base64 file, and keep RMCP's message traces out of its log and trace export. |
 | `--host <ADDR>` | Bind address for HTTP mode (default: `0.0.0.0`). |
 | `--port <N>` | Bind port for HTTP mode (default: `3003`). |
 | `--mcp-stdio` | Run in stdio MCP backward-compatibility mode. |
@@ -450,8 +450,8 @@ an all-ASCII binary with a binary extension, such as a text-only PDF, as
 The tool needs the caller's session identity and a NATS connection, which it has when
 the server runs as a native toolset server. In the MCP modes it's listed but returns an
 error that starts "create_attachment needs the caller's session identity". With
-`--sandbox-transport` it isn't offered, and the Kubernetes sandbox gateway doesn't
-have it yet.
+`--sandbox-transport` it isn't offered. The Kubernetes sandbox gateway offers it
+instead and reads the file through `read_bytes` ([see below](#sandbox-byte-transport)).
 
 [Attaching command output](../../docs/agents/tools.md#attaching-command-output) has a
 recipe for saving a command's output where this server can read it.
@@ -471,17 +471,26 @@ lists the NATS permissions the tool needs.
 Enable `--sandbox-transport` (or `HARNX_FS_SANDBOX_TRANSPORT=1`) only on the
 filesystem server inside a sandbox pod, together with `--mcp-http`. Startup
 rejects it in every other mode, including native NATS hosting and `--mcp-stdio`,
-whether enabled by flag or environment variable. The gateway calls the private
-`write_bytes(path, data_base64)` tool after resolving an attachment itself.
+whether enabled by flag or environment variable. It adds two private tools that
+only the gateway calls.
+
+`write_bytes(path, data_base64)` writes an attachment the gateway has resolved.
 Both arguments are required strings.
 `data_base64` uses standard padded base64; the decoded file must be at most
 100 MiB. Invalid or oversized input returns a recoverable error before
 modifying the destination. Existing allowlist and history rules still apply.
 
+`read_bytes(path)` returns a regular file of up to 100 MiB for the gateway to
+store. The reply's `content` is empty and `structuredContent` is
+`{"data_base64": "..."}`. It follows the same path rules as `create_attachment`,
+and an error is an ordinary `isError` result. A 100 MiB read adds about 270 MiB to
+the server's peak memory, and each concurrent read adds its own.
+
 This mode raises only this server's MCP HTTP request body limit to 140,858,712
 bytes ≈ 134.3 MiB (base64 of 100 MiB plus 1 MiB for the envelope). Other modes keep RMCP's
-default limit. `write_bytes` is absent from default tool lists and the public
-builtin schemas. Pods don't need NATS credentials or a NATS connection.
+default limit. Both tools are absent from default tool lists and the public
+builtin schemas. RMCP traces whole messages, so this mode leaves `rmcp` records out
+of the log and the OTLP export at every level. Pods don't need NATS credentials or a NATS connection.
 
 ### Automatic overflow retrieval measurement
 

@@ -1,7 +1,8 @@
 use crate::policy::{operation_metric, retry_metric, BackoffConfig, EndReason, FailureKind};
+use crate::toolsets::SandboxPorts;
 use async_trait::async_trait;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, ServerResult,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest, ErrorCode, ServerResult,
 };
 use rmcp::service::{PeerRequestOptions, RoleClient, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::{
@@ -31,6 +32,9 @@ pub struct McpCallerConfig {
     pub backoff_cap: Duration,
     /// Connection attempt count, including the initial attempt.
     pub max_attempts: usize,
+    /// Port of the sandbox fs server. Only connections to this port accept a
+    /// reply large enough for `read_bytes`; the rest keep RMCP's default limit.
+    pub fs_port: u16,
 }
 
 impl Default for McpCallerConfig {
@@ -43,6 +47,7 @@ impl Default for McpCallerConfig {
             backoff_base: Duration::from_millis(250),
             backoff_cap: Duration::from_secs(10),
             max_attempts: 5,
+            fs_port: SandboxPorts::default().fs,
         }
     }
 }
@@ -297,7 +302,7 @@ impl StreamableHttpMcpCaller {
     ) -> Result<Arc<RunningService<RoleClient, ()>>, McpCallError> {
         let transport = StreamableHttpClientTransport::with_client(
             self.client.clone(),
-            StreamableHttpClientTransportConfig::with_uri(endpoint),
+            self.transport_config(endpoint),
         );
         ().serve(transport).await.map(Arc::new).map_err(|error| {
             McpCallError::caused_by(
@@ -311,6 +316,21 @@ impl StreamableHttpMcpCaller {
                 error,
             )
         })
+    }
+
+    /// RMCP fixes the response limit when it connects, so it can't be chosen
+    /// per call. Connections are pooled per endpoint, and ordinary replies on
+    /// the fs connection share the higher limit.
+    fn transport_config(&self, endpoint: &str) -> StreamableHttpClientTransportConfig {
+        let config = StreamableHttpClientTransportConfig::with_uri(endpoint);
+        let port = reqwest::Url::parse(endpoint)
+            .ok()
+            .and_then(|url| url.port_or_known_default());
+        if port == Some(self.config.fs_port) {
+            config.max_json_response_size(harnx_fs_tools::SANDBOX_HTTP_MAX_BODY_BYTES)
+        } else {
+            config
+        }
     }
 
     async fn session_with_retry(
@@ -423,6 +443,20 @@ impl StreamableHttpMcpCaller {
         }
     }
 
+    /// Closes the session a failed call used, unless the pod only refused the
+    /// request.
+    async fn invalidate_after(
+        &self,
+        error: &ServiceError,
+        sandbox_id: &str,
+        endpoint: &str,
+        failed: &Arc<RunningService<RoleClient, ()>>,
+    ) {
+        if !request_was_refused(error) {
+            self.invalidate(sandbox_id, endpoint, failed).await;
+        }
+    }
+
     async fn stop_waiting(
         &self,
         mut handle: rmcp::service::RequestHandle<RoleClient>,
@@ -524,7 +558,7 @@ impl McpCaller for StreamableHttpMcpCaller {
             result = &mut handle.rx => match result.unwrap_or(Err(ServiceError::TransportClosed)) {
                 Ok(response) => response,
                 Err(error) => {
-                    self.invalidate(sandbox_id, endpoint, &service).await;
+                    self.invalidate_after(&error, sandbox_id, endpoint, &service).await;
                     let outcome = if matches!(error, ServiceError::TransportClosed) {
                         "transport_error"
                     } else {
@@ -549,7 +583,7 @@ impl McpCaller for StreamableHttpMcpCaller {
             }
         };
         let sandbox_error = result.is_error == Some(true);
-        let value = serde_json::to_value(result).map_err(|error| {
+        let value = harnx_toolset_server::call_tool_result_to_value(result).map_err(|error| {
             operation_metric("mcp", tool, "permanent_error");
             McpCallError::caused_by(
                 McpErrorContext {
@@ -612,6 +646,16 @@ fn call_request(
         }
     }
     request
+}
+
+/// Whether the pod answered that the request was invalid, an unknown tool for
+/// instance. The pod's session is fine then, and closing it would fail the other
+/// calls that share it.
+///
+/// Other codes don't show that: a tool may have failed halfway, and RMCP's
+/// client reports an expired session as an internal error of its own.
+fn request_was_refused(error: &ServiceError) -> bool {
+    matches!(error, ServiceError::McpError(data) if data.code == ErrorCode::INVALID_PARAMS)
 }
 
 fn service_error(phase: &'static str, tool: &str, error: ServiceError) -> McpCallError {

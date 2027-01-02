@@ -137,7 +137,7 @@ async fn write_bytes_direct_mcp_decodes_binary_and_maps_bad_base64_to_tool_error
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     let result = direct_call(server, byte_args(&path, "bad base64!".to_string())).await;
     assert_eq!(result.is_error, Some(true));
-    assert!(text_content(&result).contains("Invalid base64 data:"));
+    assert!(text_content(&result).contains("Invalid base64 data"));
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 

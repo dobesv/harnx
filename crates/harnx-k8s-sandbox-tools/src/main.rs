@@ -4,14 +4,14 @@ use harnx_k8s_sandbox_tools::leader_election::{
     run_lease_gated_idle_watcher, IdleWatcher, LeaseGatedWatcherConfig, SessionDisconnect,
 };
 use harnx_k8s_sandbox_tools::{
-    sandbox_toolsets_with_names, KubernetesSandboxApi, McpCaller, McpCallerConfig, SandboxManager,
-    SandboxManagerConfig, SandboxPorts, SandboxToolsetNames, StreamableHttpMcpCaller,
+    filter_toolsets, log_settings, sandbox_toolsets_with_names, telemetry_options,
+    KubernetesSandboxApi, McpCaller, McpCallerConfig, SandboxManager, SandboxManagerConfig,
+    SandboxPorts, SandboxStorage, SandboxToolsetNames, StreamableHttpMcpCaller,
 };
 use harnx_nats_common::connect::{NatsConnection, NatsEndpoint};
 use harnx_runtime::nats_session_metadata::SessionMetadataStore;
 use harnx_toolset_server::{
-    compile_enable_globs, serve_many_with_shutdown_and_filter, FilteredToolset,
-    RegistrationShutdown, ServeLifecycle,
+    compile_enable_globs, serve_many_with_shutdown_and_filter, RegistrationShutdown, ServeLifecycle,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,10 +92,13 @@ async fn main() -> Result<()> {
     harnx_k8s_sandbox_tools::install_default_crypto_provider();
     let cli = Cli::parse();
     validate(&cli)?;
-    let _ = harnx_core::logging::init(harnx_core::logging::LogSink::Stderr);
+    let _ = harnx_core::logging::init_with(log_settings());
     harnx_metrics::init(&cli.metrics)?;
     let readiness = harnx_healthz::init(&cli.healthz).await?;
-    let telemetry = harnx_telemetry::init_telemetry("harnx-k8s-sandbox-tools")?;
+    let telemetry = harnx_telemetry::init_telemetry_with_options(
+        "harnx-k8s-sandbox-tools",
+        &telemetry_options(),
+    )?;
 
     let result = run(cli, readiness).await;
     telemetry.shutdown().await;
@@ -136,7 +139,10 @@ async fn run(cli: Cli, readiness: Option<harnx_healthz::Readiness>) -> Result<()
     let toolsets = sandbox_toolsets_with_names(
         manager,
         caller,
-        metadata,
+        SandboxStorage {
+            metadata,
+            replicas: endpoint.resolved_replicas(),
+        },
         SandboxPorts {
             bash: cli.bash_mcp_port,
             fs: cli.fs_mcp_port,
@@ -147,18 +153,7 @@ async fn run(cli: Cli, readiness: Option<harnx_healthz::Readiness>) -> Result<()
             sandbox: cli.sandbox_name,
         },
     );
-    let toolsets: Vec<Arc<dyn harnx_toolset::Toolset>> = match &filter_set {
-        Some(set) => toolsets
-            .into_iter()
-            .map(|ts| {
-                Arc::new(FilteredToolset::new(
-                    harnx_toolset_server::ArcToolsetWrapper(ts),
-                    set.clone(),
-                )) as Arc<dyn harnx_toolset::Toolset>
-            })
-            .collect(),
-        None => toolsets,
-    };
+    let toolsets = filter_toolsets(toolsets, filter_set.as_ref());
 
     let result = serve_many_with_shutdown_and_filter(
         toolsets,
@@ -227,6 +222,13 @@ fn validate(cli: &Cli) -> Result<()> {
         cli.fs_name,
         cli.sandbox_name
     );
+    // The reply limit for whole files is set per port, so sharing one would
+    // give it to the bash server as well.
+    anyhow::ensure!(
+        cli.bash_mcp_port != cli.fs_mcp_port,
+        "--bash-mcp-port/BASH_MCP_PORT and --fs-mcp-port/FS_MCP_PORT must differ (both are {}); the sandbox runs its bash and filesystem servers on separate ports",
+        cli.fs_mcp_port
+    );
     anyhow::ensure!(
         cli.sandbox_scan_interval_minutes > 0,
         "sandbox scan interval must be greater than zero"
@@ -288,6 +290,7 @@ fn build_caller(cli: &Cli, retry: &RetrySettings) -> Result<Arc<dyn McpCaller>> 
         backoff_base: retry.base,
         backoff_cap: retry.cap,
         max_attempts: retry.max_attempts,
+        fs_port: cli.fs_mcp_port,
     })?;
     Ok(Arc::new(caller))
 }
@@ -414,6 +417,17 @@ mod tests {
             }
             let error = validate(&cli).expect_err("duplicate names must fail validation");
             assert!(error.to_string().contains("must be distinct"));
+        }
+    }
+
+    #[test]
+    fn equal_sandbox_ports_are_rejected_before_startup() {
+        let mut cli = valid_cli();
+        cli.bash_mcp_port = cli.fs_mcp_port;
+        let error = validate(&cli).expect_err("equal ports must fail validation");
+        let message = error.to_string();
+        for expected in ["--bash-mcp-port", "--fs-mcp-port", "3003"] {
+            assert!(message.contains(expected), "{message}");
         }
     }
 

@@ -21,7 +21,15 @@ When an agent calls `fs_write_attachment(path, url)` on a sandbox:
 2. The gateway encodes the resolved bytes as standard base64.
 3. The gateway invokes the pod's private `write_bytes(path, data_base64)` MCP tool over HTTP.
 
-Sandbox pods have no NATS credentials and never connect to NATS. The pod filesystem server must run with `--sandbox-transport` (or `HARNX_FS_SANDBOX_TRANSPORT=1`), which exposes `write_bytes` and raises the HTTP body limit to 140,858,712 bytes ≈ 134.3 MiB (base64 of the 100 MiB file cap plus 1 MiB envelope). `--sandbox-transport` (or `HARNX_FS_SANDBOX_TRANSPORT=1`) works only with `--mcp-http`; startup rejects it in NATS-hosted and MCP stdio modes. If a pod lacks this flag, the gateway returns a recoverable error advising the operator to enable `--sandbox-transport` in the sandbox image.
+When an agent calls `fs_create_attachment(path, mime_type?)`:
+
+1. The gateway calls the pod's private `read_bytes(path)` MCP tool. The pod applies its own path rules.
+2. The gateway checks the reply and decodes it, up to the 100 MiB limit.
+3. The gateway stores the bytes for the calling session and returns the `cid:` URL. Any earlier failure stores nothing.
+
+Each 100 MiB transfer adds roughly 270 MiB to the peak memory of the gateway and of the pod, and concurrent transfers add up.
+
+Sandbox pods have no NATS credentials and never connect to NATS. The pod filesystem server must run with `--sandbox-transport` (or `HARNX_FS_SANDBOX_TRANSPORT=1`), which exposes `write_bytes` and `read_bytes` and raises the HTTP body limit to 140,858,712 bytes ≈ 134.3 MiB (base64 of the 100 MiB file cap plus 1 MiB envelope). `--sandbox-transport` (or `HARNX_FS_SANDBOX_TRANSPORT=1`) works only with `--mcp-http`; startup rejects it in NATS-hosted and MCP stdio modes. If a pod lacks this flag, the gateway returns a recoverable error advising the operator to update the sandbox image and enable `--sandbox-transport`.
 
 See the [Kubernetes sandbox gateway guide](../../docs/kubernetes-sandbox-tools.md)
 for architecture, deployment, RBAC, networking, and lifecycle details.

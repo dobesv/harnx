@@ -312,6 +312,9 @@ file tools use. Let its user subscribe to `_INBOX.>` for replies and publish on:
 | `$JS.API.STREAM.MSG.GET.OBJ_harnx_attachments`, `$JS.API.DIRECT.GET.OBJ_harnx_attachments.>` | Looking for an earlier copy of the file |
 | `$JS.API.STREAM.CREATE.OBJ_harnx_attachments` | Creating the object store. Every call tries this first, even when it exists |
 
+`harnx-k8s-sandbox-tools` stores files for `fs_create_attachment` in the same way, so its
+user needs these grants too. Sandbox pods need none.
+
 These grants cover the whole object store, not one session's files. Whoever holds the
 credential can read and overwrite the attachments of every session.
 

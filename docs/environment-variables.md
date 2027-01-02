@@ -104,6 +104,8 @@ starts.
   a value like `harnx_a,harnx_b` matches nothing, because the whole string is
   compared as a single `starts_with` prefix. `HARNX_LOG_LEVEL` is the separate
   severity knob.
+  `harnx-k8s-sandbox-tools` and `harnx-fs-tools --sandbox-transport` never log
+  `rmcp` records, whatever this is set to, because those contain file contents.
 - **HARNX_LOG_PATH**: Log file for the `harnx` CLI and TUI. Default
   `<state dir>/harnx.log` — `$HARNX_STATE_DIR`, else `$XDG_STATE_HOME/harnx`,
   else `~/.local/state/harnx`.

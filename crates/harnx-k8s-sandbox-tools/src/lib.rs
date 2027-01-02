@@ -5,7 +5,9 @@ pub mod leader_election;
 mod leader_election_tests;
 mod lifecycle;
 mod mcp;
+mod payload_logging;
 mod policy;
+mod tool_filter;
 mod toolsets;
 
 /// Install the process-default rustls [`CryptoProvider`] before any TLS client is built.
@@ -39,8 +41,10 @@ pub use lifecycle::{
 pub use mcp::{
     McpCallError, McpCallErrorKind, McpCaller, McpCallerConfig, StreamableHttpMcpCaller,
 };
+pub use payload_logging::{log_settings, telemetry_options};
 pub use policy::{EndReason, FailureKind, TerminalClass, TerminalError};
+pub use tool_filter::filter_toolsets;
 pub use toolsets::{
-    sandbox_toolsets, sandbox_toolsets_with_names, SandboxBinding, SandboxPorts,
+    sandbox_toolsets, sandbox_toolsets_with_names, SandboxBinding, SandboxPorts, SandboxStorage,
     SandboxToolsetNames, SANDBOX_CONTEXT_KEY,
 };

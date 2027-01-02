@@ -257,13 +257,50 @@ fn mcp_invocation_context(
     })
 }
 
+/// `serde_json::to_value`, moving `structuredContent` instead of copying it.
+/// That field can hold a whole file.
+pub fn call_tool_result_to_value(mut result: CallToolResult) -> serde_json::Result<Value> {
+    let structured = result.structured_content.as_mut().map(Value::take);
+    let mut value = serde_json::to_value(result)?;
+    restore_structured_content(&mut value, structured);
+    Ok(value)
+}
+
+/// Read a serialized `CallToolResult`, moving `structuredContent` the same way,
+/// or give the unchanged value back if it isn't one.
+fn parse_call_tool_result(mut value: Value) -> Result<CallToolResult, Value> {
+    // `take` leaves a null behind, so the field still counts as present.
+    let structured = value.get_mut("structuredContent").map(Value::take);
+    match <CallToolResult as serde::Deserialize>::deserialize(&value) {
+        Ok(mut result) => {
+            // An array has no named field to take, but serde can still have
+            // read one by position.
+            if structured.is_some() {
+                result.structured_content = structured;
+            }
+            Ok(result)
+        }
+        Err(_) => {
+            restore_structured_content(&mut value, structured);
+            Err(value)
+        }
+    }
+}
+
+fn restore_structured_content(value: &mut Value, structured: Option<Value>) {
+    if let (Some(slot), Some(structured)) = (value.get_mut("structuredContent"), structured) {
+        *slot = structured;
+    }
+}
+
 pub(super) fn call_tool_result_from_value(
     value: Value,
     wants_structured_result: bool,
 ) -> CallToolResult {
-    if let Ok(result) = serde_json::from_value::<CallToolResult>(value.clone()) {
-        return result;
-    }
+    let value = match parse_call_tool_result(value) {
+        Ok(result) => return result,
+        Err(value) => value,
+    };
     // A caller that asked for a structured result gets the raw tool JSON
     // itself in `structuredContent`, with its compact form as text, so `-o
     // json` through a bridge prints what a native caller sees (Python

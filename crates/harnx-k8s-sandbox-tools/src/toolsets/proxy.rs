@@ -1,4 +1,4 @@
-use super::{attachment_write, lifecycle_error, mcp_endpoint, Gateway};
+use super::{attachment_create, attachment_write, lifecycle_error, mcp_endpoint, Gateway};
 use async_trait::async_trait;
 use harnx_toolset::{ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolSpec, Toolset};
 use serde_json::{json, Map, Value};
@@ -27,6 +27,10 @@ impl Backend {
     fn translates_attachment(&self, tool: &str) -> bool {
         matches!(self, Self::Fs(_)) && tool == "write_attachment"
     }
+
+    fn creates_attachment(&self, tool: &str) -> bool {
+        matches!(self, Self::Fs(_)) && tool == "create_attachment"
+    }
 }
 
 struct ResolvedInvocation {
@@ -53,6 +57,19 @@ impl ProxyToolset {
         }
     }
 
+    /// Offer `create_attachment`, which the gateway handles itself. Forwarded
+    /// tools have no deadline here because the pod enforces its own; this one
+    /// keeps the same limit as on a local fs server.
+    pub(super) fn with_attachment_creation(mut self) -> Self {
+        let spec = harnx_fs_tools::sandbox_create_attachment_spec();
+        let timeout_secs = spec.timeout_secs;
+        self.specs.push(ToolSpec {
+            timeout_secs,
+            ..proxy_spec(spec)
+        });
+        self
+    }
+
     async fn resolve(
         &self,
         invocation: ToolInvocation,
@@ -63,12 +80,6 @@ impl ProxyToolset {
             context,
             cancel,
         } = invocation;
-        if !self.specs.iter().any(|spec| spec.name == tool) {
-            return Err(ToolInvokeError::Recoverable(format!(
-                "unknown {} tool: {tool}",
-                self.name
-            )));
-        }
         let Value::Object(mut args) = args else {
             return Err(ToolInvokeError::Recoverable(
                 "tool arguments must be an object".to_string(),
@@ -112,15 +123,35 @@ impl ProxyToolset {
             .await;
         match (&self.backend, invocation.tool.as_str()) {
             (Backend::Fs(_), "write_bytes") => result.map_err(attachment_write::remote_error),
+            (Backend::Fs(_), "read_bytes") => result.map_err(attachment_create::remote_error),
             _ => result.map_err(super::remote_error),
         }
     }
 
     async fn execute(&self, invocation: ToolInvocation) -> Result<Value, ToolInvokeError> {
-        let cancel = invocation.cancel.clone();
-        if cancel.is_cancelled() {
+        if invocation.cancel.is_cancelled() {
             return Err(ToolInvokeError::Fatal("tool call cancelled".into()));
         }
+        self.require_listed(&invocation.tool)?;
+        if self.backend.creates_attachment(&invocation.tool) {
+            let (pending, read) = attachment_create::into_read(invocation)?;
+            let reply = self.call_pod(read).await?;
+            return pending.store(&self.gateway, reply).await;
+        }
+        self.call_pod(invocation).await
+    }
+
+    fn require_listed(&self, tool: &str) -> Result<(), ToolInvokeError> {
+        if self.specs.iter().any(|spec| spec.name == tool) {
+            return Ok(());
+        }
+        Err(ToolInvokeError::Recoverable(format!(
+            "unknown {} tool: {tool}",
+            self.name
+        )))
+    }
+
+    async fn call_pod(&self, invocation: ToolInvocation) -> Result<Value, ToolInvokeError> {
         // Resolving may activate a sandbox. Keep ownership until that work
         // settles; the remote caller checks cancellation before sending a call.
         let resolved = self.resolve(invocation).await?;

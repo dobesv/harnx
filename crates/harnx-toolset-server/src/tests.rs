@@ -43,6 +43,32 @@ fn mcp_adapter_preserves_serialized_call_tool_results() {
 }
 
 #[test]
+fn call_tool_result_conversions_match_serde() {
+    let text = serde_json::json!([{"type": "text", "text": "hello"}]);
+    for value in [
+        serde_json::json!({"content": text, "structuredContent": {"data": "AA=="}}),
+        serde_json::json!({"content": [], "structuredContent": null, "isError": false}),
+        serde_json::json!({"content": [], "structuredContent": [1, 2]}),
+        serde_json::json!({"content": text, "_meta": {"private": "value"}}),
+        serde_json::json!({"structuredContent": {"answer": 42}}),
+        // serde also reads the fields by position.
+        serde_json::json!([null, [], {"answer": 42}, null, null]),
+    ] {
+        let expected: CallToolResult = serde_json::from_value(value.clone()).unwrap();
+        let parsed = call_tool_result_from_value(value.clone(), false);
+        assert_eq!(parsed, expected, "{value}");
+        assert_eq!(
+            call_tool_result_to_value(parsed).unwrap().to_string(),
+            serde_json::to_value(expected).unwrap().to_string()
+        );
+    }
+    // Not a tool result, so it's wrapped whole, its own field included.
+    let raw = serde_json::json!({"content": 7, "structuredContent": {"answer": 42}});
+    let wrapped = call_tool_result_from_value(raw.clone(), true);
+    assert_eq!(wrapped.structured_content, Some(raw));
+}
+
+#[test]
 fn mcp_adapter_wraps_raw_json_values_as_text() {
     let result = call_tool_result_from_value(serde_json::json!({"answer": 42}), false);
     assert_eq!(result.is_error, Some(false));
@@ -140,6 +166,38 @@ fn mcp_adapter_attests_requested_execution_context() {
     assert_eq!(provenance["server_identity"], "bash");
     assert_eq!(provenance["tool_name"], "exec");
     assert_eq!(provenance["call_id"], "request-1");
+}
+
+#[test]
+fn malformed_execution_context_is_dropped_without_logging_its_value() {
+    use harnx_core::logging::{init_with, settings, LogDest, LogSettings, LogSink};
+    harnx_core::require_nextest();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("server.log");
+    init_with(LogSettings {
+        level: log::LevelFilter::Trace,
+        filter: String::new(),
+        dest: LogDest::File(log.clone()),
+        ..settings(LogSink::Stderr)
+    })
+    .unwrap();
+    let mut result = result_with_execution_context();
+    result["_meta"][EXECUTION_CONTEXT_NAMESPACE]["version"] = "chosen by the server".into();
+    let request = RequestAttestation {
+        call_id: "request-1".to_string(),
+        tool: "exec".to_string(),
+        capabilities: [EXECUTION_CONTEXT_NAMESPACE.to_string()].into(),
+    };
+    finalize_execution_context_value("mcp", "bash", &request, &mut result);
+
+    assert!(result.get("_meta").is_none());
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains("stripping malformed execution context"),
+        "{log}"
+    );
+    assert!(log.contains("server=bash tool=exec"), "{log}");
+    assert!(!log.contains("chosen by the server"), "{log}");
 }
 
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";

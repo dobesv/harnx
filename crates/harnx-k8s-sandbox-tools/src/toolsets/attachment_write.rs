@@ -3,9 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use harnx_core::safety::WRITE_MAX_BYTES;
 use harnx_fs_tools::{AttachmentResolver, NatsAttachmentResolver, WriteAttachmentParams};
 use harnx_toolset::ToolInvokeError;
-use rmcp::{model::ErrorCode, service::ServiceError};
 use serde_json::{Map, Value};
-use std::error::Error;
 
 const UNSUPPORTED: &str = "sandbox fs server does not support write_bytes; enable --sandbox-transport (HARNX_FS_SANDBOX_TRANSPORT=1) for harnx-fs-tools in the sandbox image";
 
@@ -28,17 +26,7 @@ pub(super) async fn resolve(
 }
 
 pub(super) fn remote_error(error: McpCallError) -> ToolInvokeError {
-    // Both native and direct fs MCP adapters report unknown tools this way.
-    // Require the protocol code and exact message, not incidental error text.
-    let missing_tool = error
-        .source()
-        .and_then(|source| source.downcast_ref::<ServiceError>())
-        .is_some_and(|source| {
-            matches!(source, ServiceError::McpError(data)
-                if data.code == ErrorCode::INVALID_PARAMS
-                    && data.message == "unknown tool: write_bytes")
-        });
-    if missing_tool {
+    if super::pod_lacks_tool(&error, "write_bytes") {
         super::recoverable(UNSUPPORTED)
     } else {
         super::remote_error(error)
