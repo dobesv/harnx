@@ -29,7 +29,7 @@ impl FsServer {
 
     pub(crate) fn progress_location_for_args(&self, tool: &str, args: &Value) -> Option<PathBuf> {
         match tool {
-            "read" | "ls" | "create_attachment" => {
+            "read" | "ls" | "create_attachment" | "read_bytes" => {
                 validate_path(args.get("path")?.as_str()?, &self.allowlist).ok()
             }
             "write" | "write_attachment" | "write_bytes" | "edit" | "insert" | "re_replace" => {

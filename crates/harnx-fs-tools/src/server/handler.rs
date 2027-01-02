@@ -82,7 +82,7 @@ impl ServerHandler for FsServer {
                     .with_meta(make_tool_meta(tool_templates::ROLLBACK_FILE_CALL)),
             ];
 
-        tools.push(self.transport_dependent_tool());
+        tools.extend(self.transport_dependent_tools());
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -99,24 +99,30 @@ impl ServerHandler for FsServer {
 
 impl FsServer {
     /// A sandbox pod has neither the caller's session nor NATS, so it offers
-    /// the gateway's byte transport in place of `create_attachment`.
-    fn transport_dependent_tool(&self) -> Tool {
+    /// the gateway's byte tools in place of `create_attachment`.
+    fn transport_dependent_tools(&self) -> Vec<Tool> {
         if self.sandbox_transport_enabled() {
-            return Tool::new("write_bytes", WRITE_BYTES_DESCRIPTION, Map::new())
-                .with_input_schema::<WriteBytesParams>()
-                .with_meta(make_tool_meta(tool_templates::WRITE_BYTES_CALL));
+            return vec![
+                Tool::new("write_bytes", WRITE_BYTES_DESCRIPTION, Map::new())
+                    .with_input_schema::<WriteBytesParams>()
+                    .with_meta(make_tool_meta(tool_templates::WRITE_BYTES_CALL)),
+                Tool::new("read_bytes", READ_BYTES_DESCRIPTION, Map::new())
+                    .with_input_schema::<ReadBytesParams>()
+                    .annotate(ToolAnnotations::new().read_only(true))
+                    .with_meta(make_tool_meta(tool_templates::READ_BYTES_CALL)),
+            ];
         }
-        Tool::new(
+        vec![Tool::new(
             "create_attachment",
-            CREATE_ATTACHMENT_DESCRIPTION,
+            LOCAL_STAGING.create_attachment_description(),
             Map::new(),
         )
         .with_input_schema::<CreateAttachmentParams>()
-        .with_meta(make_tool_meta(tool_templates::CREATE_ATTACHMENT_CALL))
+        .with_meta(make_tool_meta(tool_templates::CREATE_ATTACHMENT_CALL))]
     }
 
     fn tool_enabled(&self, tool: &str) -> bool {
-        if tool == "write_bytes" {
+        if matches!(tool, "write_bytes" | "read_bytes") {
             return self.sandbox_transport_enabled();
         }
         if tool == "create_attachment" {
@@ -216,6 +222,19 @@ impl FsServer {
         Ok(result)
     }
 
+    async fn invoke_byte_tool(
+        &self,
+        tool: &str,
+        arguments: Option<serde_json::Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if tool == "read_bytes" {
+            let params = parse_arguments::<ReadBytesParams>(arguments)?;
+            return self.read_base64_impl(params).await;
+        }
+        let params = parse_arguments::<WriteBytesParams>(arguments)?;
+        self.write_base64_impl(params).await
+    }
+
     pub(super) async fn invoke_tool_value(
         &self,
         tool: &str,
@@ -236,9 +255,8 @@ impl FsServer {
                 let params = parse_arguments::<WriteFileParams>(arguments)?;
                 self.write_file_impl(params, style).await
             }
-            "write_bytes" if self.sandbox_transport_enabled() => {
-                let params = parse_arguments::<WriteBytesParams>(arguments)?;
-                self.write_base64_impl(params).await
+            "write_bytes" | "read_bytes" if self.sandbox_transport_enabled() => {
+                self.invoke_byte_tool(tool, arguments).await
             }
             "write_attachment" | "create_attachment" => {
                 self.invoke_attachment_tool(tool, arguments, style).await

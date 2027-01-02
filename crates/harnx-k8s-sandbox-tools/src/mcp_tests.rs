@@ -238,6 +238,34 @@ async fn caller_reuses_one_stateful_mcp_session_per_sandbox() -> Result<()> {
     Ok(())
 }
 
+/// An old pod answers a tool it doesn't have this way, while other calls are
+/// running on the same connection.
+#[tokio::test]
+async fn refused_request_leaves_the_shared_session_to_other_calls() -> Result<()> {
+    let mcp = TestMcp::start().await?;
+    let running = mcp.call("shared", "slow_success", CancellationToken::new());
+    let refused = async {
+        mcp.started.notified().await;
+        let error = mcp
+            .call("shared", "read_bytes", CancellationToken::new())
+            .await
+            .unwrap_err();
+        mcp.release.notify_one();
+        error
+    };
+    let (running, error) = tokio::join!(running, refused);
+
+    let source = std::error::Error::source(&error).and_then(|source| source.downcast_ref());
+    assert!(
+        matches!(source, Some(ServiceError::McpError(data)) if data.code == ErrorCode::INVALID_PARAMS),
+        "{error:?}"
+    );
+    assert_eq!(response_text(&running?), "1");
+    assert_eq!(response_text(&mcp.increment("shared").await?), "2");
+    mcp.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn empty_session_slot_remains_reserved() {
     let slot = Arc::new(SessionSlot {

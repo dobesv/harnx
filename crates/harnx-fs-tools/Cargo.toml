@@ -36,6 +36,7 @@ tokio-util = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+axum = { workspace = true }
 futures-util = { workspace = true }
 harnx-toolset-server = { path = "../harnx-toolset-server", features = ["test-support"] }
 harnx-test-bins = { path = "../harnx-test-bins" }

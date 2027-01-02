@@ -4907,6 +4907,7 @@ dependencies = [
  "anyhow",
  "async-nats",
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "fancy-regex 0.21.0",
  "futures-util",
@@ -5123,6 +5124,7 @@ dependencies = [
  "harnx-nats-common",
  "harnx-runtime",
  "harnx-telemetry",
+ "harnx-tool-allow",
  "harnx-toolset",
  "harnx-toolset-server",
  "http",
@@ -5147,6 +5149,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
+ "tracing",
  "uuid",
  "which",
 ]

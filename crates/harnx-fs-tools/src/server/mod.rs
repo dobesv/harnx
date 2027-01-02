@@ -44,7 +44,8 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 #[cfg(test)]
 mod allowlist_tests;
 mod attachment;
-pub(crate) use attachment::CREATE_ATTACHMENT_DESCRIPTION;
+pub use attachment::created_attachment_result;
+pub(crate) use attachment::{Staging, LOCAL_STAGING, SANDBOX_STAGING};
 mod handler;
 mod handlers;
 mod mutation_result;
@@ -57,8 +58,12 @@ mod sandbox_transport;
 mod search_input;
 mod structural_read;
 pub(crate) use handlers::ROLLBACK_FILE_DESCRIPTION;
-pub use sandbox_transport::SANDBOX_HTTP_MAX_REQUEST_BODY_BYTES;
-pub(crate) use sandbox_transport::{location_args, WRITE_BYTES_DESCRIPTION};
+pub use sandbox_transport::{
+    decode_read_bytes_reply, SANDBOX_HTTP_MAX_BODY_BYTES, SANDBOX_PAYLOAD_TRACE_TARGETS,
+};
+pub(crate) use sandbox_transport::{
+    location_args, READ_BYTES_DESCRIPTION, WRITE_BYTES_DESCRIPTION,
+};
 #[cfg(test)]
 pub(crate) mod tests;
 mod walk;

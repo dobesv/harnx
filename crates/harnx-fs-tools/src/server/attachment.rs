@@ -46,20 +46,55 @@ impl FsServer {
     }
 }
 
-pub(crate) const CREATE_ATTACHMENT_DESCRIPTION: &str = "Store the exact bytes of one local file (up to 100 MiB) as an attachment of this session and return its cid: URL. Use it for any file you want to share, link from a plan or pass to a sub-agent, including binary files: the bytes never pass through the conversation. mime_type is optional and otherwise comes from the file name and contents. Files must be under a readable path.
+/// Where an agent saves command output before attaching it. The shell tool and
+/// this server's file tools must both reach the directory, which depends on
+/// where they run.
+pub(crate) struct Staging {
+    dir: &'static str,
+    run_with: &'static str,
+    troubleshooting: &'static str,
+}
 
-To attach command output, save it to a file this server can read, attach that file, then delete it. With the bundled configs, run this with the host shell tool, such as bash_exec, replacing cmd:
+/// A fs server next to the agent's shell, with the bundled access rules.
+pub(crate) const LOCAL_STAGING: Staging = Staging {
+    dir: "~/.cache/harnx-attachment-staging",
+    run_with: "With the bundled configs, run this with the host shell tool",
+    troubleshooting: "If mkdir fails because ~/.cache doesn't exist, ask the user to create it outside the sandbox. ",
+};
+
+/// A Kubernetes sandbox. `/workspace` holds repository checkouts, and the
+/// staging directory is outside all of them.
+pub(crate) const SANDBOX_STAGING: Staging = Staging {
+    dir: "/workspace/.harnx-attachment-staging",
+    run_with: "Run this with the sandbox's shell tool",
+    troubleshooting: "",
+};
+
+impl Staging {
+    pub(crate) fn create_attachment_description(&self) -> String {
+        let Self {
+            dir,
+            run_with,
+            troubleshooting,
+        } = self;
+        format!(
+            r#"Store the exact bytes of one file (up to 100 MiB) as an attachment of this session and return its cid: URL. Use it for any file you want to share, link from a plan or pass to a sub-agent, including binary files: the bytes never pass through the conversation. mime_type is optional and otherwise comes from the file name and contents. Files must be under a readable path.
+
+To attach command output, save it to a file this server can read, attach that file, then delete it. {run_with}, such as bash_exec, replacing cmd:
 
 ```bash
 set -o pipefail
-mkdir -p ~/.cache/harnx-attachment-staging
-d=$(mktemp -d ~/.cache/harnx-attachment-staging/XXXXXXXX) || exit
-cmd | tee \"$d/stdout.txt\"; rc=$?
-echo \"$d/stdout.txt (exit $rc)\"
-exit \"$rc\"
+mkdir -p {dir}
+d=$(mktemp -d {dir}/XXXXXXXX) || exit
+cmd | tee "$d/stdout.txt"; rc=$?
+echo "$d/stdout.txt (exit $rc)"
+exit "$rc"
 ```
 
-If mkdir fails because ~/.cache doesn't exist, ask the user to create it outside the sandbox. Add 2>&1 before the pipe to include stderr. Attach the printed path, then delete that directory: nothing else cleans it up, and output may hold secrets.";
+{troubleshooting}Add 2>&1 before the pipe to include stderr. Attach the printed path, then delete that directory: nothing else cleans it up, and output may hold secrets."#
+        )
+    }
+}
 
 impl FsServer {
     /// Configure the storage `create_attachment` writes to.
@@ -89,8 +124,9 @@ impl FsServer {
                 let params = parse_arguments::<WriteAttachmentParams>(arguments)?;
                 self.write_attachment_impl(params, style).await
             }
-            // A sandbox pod can never complete this, so there it is an unknown
-            // tool like any other it doesn't list.
+            // The gateway does this for a sandbox pod, which has no session or
+            // storage, so there it is an unknown tool like any other it
+            // doesn't list.
             "create_attachment" if !self.sandbox_transport_enabled() => {
                 let params = parse_arguments::<CreateAttachmentParams>(arguments)?;
                 self.create_attachment_impl(params, style).await
@@ -137,11 +173,12 @@ impl FsServer {
                 StoreFileError::Storage(_) => internal_error(error.to_string()),
                 _ => invalid_params(error.to_string()),
             })?;
-        Ok(created_result(&stored, style))
+        Ok(created_attachment_result(&stored, style))
     }
 }
 
-fn created_result(stored: &StoredFile, style: ResultStyle) -> CallToolResult {
+/// The reply to a successful `create_attachment`, wherever the bytes came from.
+pub fn created_attachment_result(stored: &StoredFile, style: ResultStyle) -> CallToolResult {
     let url = stored.url.to_string();
     let message = format!("Created attachment: {url}");
     if style == ResultStyle::Script {

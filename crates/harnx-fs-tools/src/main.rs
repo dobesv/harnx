@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = harnx_core::logging::init(harnx_core::logging::LogSink::Stderr);
     let (inputs, sandbox_transport) = parse_args();
+    init_logging(sandbox_transport);
     let cwd = std::env::current_dir()?;
     let allowlist = resolve_allowlist(&inputs, &cwd, &AllowEnv::from_current_process());
 
@@ -39,6 +39,26 @@ async fn main() -> anyhow::Result<()> {
     .await
 }
 
+/// The telemetry exclusion in [`sandbox_http_options`] covers only OTLP export.
+/// Tracing events also reach this logger, which a debug level and
+/// `HARNX_LOG_FILTER=rmcp` would otherwise let through.
+fn init_logging(sandbox_transport: bool) {
+    let mut settings = harnx_core::logging::settings(harnx_core::logging::LogSink::Stderr);
+    settings.exclude_targets = payload_trace_targets(sandbox_transport)
+        .iter()
+        .map(|target| target.to_string())
+        .collect();
+    let _ = harnx_core::logging::init_with(settings);
+}
+
+fn payload_trace_targets(sandbox_transport: bool) -> &'static [&'static str] {
+    if sandbox_transport {
+        harnx_fs_tools::SANDBOX_PAYLOAD_TRACE_TARGETS
+    } else {
+        &[]
+    }
+}
+
 fn build_toolset(
     allowlist: ResolvedAllowlist,
     client: Option<async_nats::Client>,
@@ -56,8 +76,8 @@ fn build_toolset(
 
 fn sandbox_http_options(enabled: bool) -> harnx_toolset_server::McpHttpOptions {
     harnx_toolset_server::McpHttpOptions {
-        max_request_body_bytes: enabled
-            .then_some(harnx_fs_tools::SANDBOX_HTTP_MAX_REQUEST_BODY_BYTES),
+        max_request_body_bytes: enabled.then_some(harnx_fs_tools::SANDBOX_HTTP_MAX_BODY_BYTES),
+        exclude_trace_targets: payload_trace_targets(enabled),
     }
 }
 
@@ -212,7 +232,7 @@ fn parse_args_from(
 
     if sandbox_transport && !mcp_http {
         return Err(
-            "harnx-fs-tools: --sandbox-transport / HARNX_FS_SANDBOX_TRANSPORT requires --mcp-http; private write_bytes is only for the sandbox gateway, not NATS or MCP stdio"
+            "harnx-fs-tools: --sandbox-transport / HARNX_FS_SANDBOX_TRANSPORT requires --mcp-http; private write_bytes and read_bytes are only for the sandbox gateway, not NATS or MCP stdio"
                 .to_string(),
         );
     }
@@ -235,7 +255,8 @@ fn print_help_and_exit() -> ! {
     eprintln!("  --allow-all               Allow all filesystem paths");
     eprintln!("  --mcp-stdio               Serve MCP over stdio instead of toolset mode");
     eprintln!("  --mcp-http                Serve MCP over Streamable HTTP instead of toolset mode");
-    eprintln!("  --sandbox-transport       Expose private write_bytes for the sandbox gateway");
+    eprintln!("  --sandbox-transport       Expose private write_bytes and read_bytes for the");
+    eprintln!("                            sandbox gateway");
     eprintln!("                            Requires --mcp-http; not NATS or MCP stdio");
     eprintln!("                            Also honors HARNX_FS_SANDBOX_TRANSPORT");
     eprintln!("  --host <HOST>             MCP HTTP bind host (default: 0.0.0.0)");
@@ -385,7 +406,7 @@ mod sandbox_transport_tests {
         assert!(allow.all);
         assert_eq!(
             sandbox_http_options(enabled).max_request_body_bytes,
-            Some(harnx_fs_tools::SANDBOX_HTTP_MAX_REQUEST_BODY_BYTES),
+            Some(harnx_fs_tools::SANDBOX_HTTP_MAX_BODY_BYTES),
         );
         assert_eq!(sandbox_http_options(false).max_request_body_bytes, None);
     }

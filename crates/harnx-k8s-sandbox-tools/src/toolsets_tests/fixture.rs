@@ -10,6 +10,16 @@ pub(super) struct ToolsetFixture {
     pub(super) sandbox: Arc<dyn Toolset>,
 }
 
+/// What a fixture's gateway talks to. The default is a recording caller and a
+/// pod address nothing listens on.
+#[derive(Default)]
+pub(super) struct FixtureSetup {
+    pub(super) names: SandboxToolsetNames,
+    pub(super) ports: SandboxPorts,
+    /// Replaces the recording caller.
+    pub(super) caller: Option<Arc<dyn McpCaller>>,
+}
+
 impl ToolsetFixture {
     pub(super) async fn start(session_id: &str, binding: Option<&str>) -> Result<Option<Self>> {
         Self::start_with_names(session_id, binding, SandboxToolsetNames::default()).await
@@ -19,6 +29,18 @@ impl ToolsetFixture {
         session_id: &str,
         binding: Option<&str>,
         names: SandboxToolsetNames,
+    ) -> Result<Option<Self>> {
+        let setup = FixtureSetup {
+            names,
+            ..Default::default()
+        };
+        Self::start_with(session_id, binding, setup).await
+    }
+
+    pub(super) async fn start_with(
+        session_id: &str,
+        binding: Option<&str>,
+        setup: FixtureSetup,
     ) -> Result<Option<Self>> {
         let Some(nats) = spawn_nats().await else {
             return Ok(None);
@@ -50,10 +72,13 @@ impl ToolsetFixture {
         let caller = Arc::new(RecordingCaller::default());
         let mut toolsets = sandbox_toolsets_with_names(
             SandboxManager::new(api.clone(), Default::default()),
-            caller.clone(),
-            metadata.clone(),
-            SandboxPorts::default(),
-            names,
+            setup.caller.unwrap_or_else(|| caller.clone()),
+            SandboxStorage {
+                metadata: metadata.clone(),
+                replicas: 1,
+            },
+            setup.ports,
+            setup.names,
         );
         let sandbox = toolsets.pop().unwrap();
         let fs = toolsets.pop().unwrap();

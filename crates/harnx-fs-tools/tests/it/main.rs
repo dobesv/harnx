@@ -4,4 +4,5 @@
 
 mod mcp_http_client;
 mod nats_fs;
+mod payload_logs;
 mod sandbox_transport;

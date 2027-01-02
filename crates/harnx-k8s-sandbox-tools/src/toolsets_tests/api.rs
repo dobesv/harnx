@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct ReadyApi {
+    /// The address of every pod, for a test that runs a real server.
+    pub(super) pod_ip: Mutex<Option<String>>,
     pub(super) seen_ids: Mutex<Vec<String>>,
     pub(super) missing_ids: Mutex<Vec<String>>,
     pub(super) scripted_gets: Mutex<VecDeque<Option<SandboxRecord>>>,
@@ -48,7 +50,11 @@ impl SandboxApi for ReadyApi {
         Ok(Some(SandboxRecord {
             id: id.to_string(),
             sandbox_name: Some(format!("pod-{id}")),
-            pod_ips: vec!["10.0.0.8".to_string()],
+            pod_ips: vec![self
+                .pod_ip
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "10.0.0.8".to_string())],
             replicas: Some(1),
             conditions: vec![SandboxCondition {
                 kind: "Ready".to_string(),

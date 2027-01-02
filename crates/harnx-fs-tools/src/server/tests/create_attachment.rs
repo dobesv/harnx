@@ -2,8 +2,7 @@ use super::*;
 use crate::FsToolset;
 use harnx_blob_store::FileAttachmentStore;
 use harnx_toolset::{
-    ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolProgress, ToolProgressHandle,
-    ToolProgressKind, ToolProgressPatch,
+    ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolProgressHandle, ToolProgressKind,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -143,15 +142,6 @@ async fn create_attachment_takes_no_session_argument() {
     ] {
         let message = failure(&toolset(&root), args).await;
         assert!(message.contains("invalid tool arguments"), "{message}");
-    }
-}
-
-#[derive(Default)]
-struct RecordingProgress(Mutex<Vec<ToolProgressPatch>>);
-
-impl ToolProgress for RecordingProgress {
-    fn update(&self, patch: ToolProgressPatch) {
-        self.0.lock().unwrap().push(patch);
     }
 }
 

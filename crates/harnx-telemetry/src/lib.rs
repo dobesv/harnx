@@ -471,13 +471,7 @@ fn telemetry_target_filter(
     options.validate()?;
     let excluded = options.exclude_targets.clone();
     Ok(filter_fn(move |metadata| {
-        let target = metadata.target();
-        !excluded.iter().any(|prefix| {
-            target == prefix
-                || target
-                    .strip_prefix(prefix)
-                    .is_some_and(|suffix| suffix.starts_with("::"))
-        })
+        !harnx_core::logging::target_is_within(metadata.target(), &excluded)
     }))
 }
 

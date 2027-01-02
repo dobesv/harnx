@@ -80,9 +80,11 @@ fn attest_execution_context_value(
     };
     let mut observation = match serde_json::from_value::<ExecutionContextObservation>(raw_context) {
         Ok(observation) => observation,
-        Err(error) => {
+        // The error is left out because serde quotes the bad value, which an
+        // untrusted server chose.
+        Err(_) => {
             log::warn!(
-                "stripping malformed execution context from tool result: server={} tool={} error={error}",
+                "stripping malformed execution context from tool result: server={} tool={}",
                 server_identity,
                 request.tool
             );

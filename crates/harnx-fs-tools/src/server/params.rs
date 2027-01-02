@@ -82,6 +82,14 @@ pub struct WriteBytesParams {
     pub data_base64: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct ReadBytesParams {
+    /// Absolute path to the file to read.
+    pub path: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListDirectoryParams {
     pub path: String,

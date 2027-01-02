@@ -136,6 +136,7 @@ fn http_options_preserve_default_limit_unless_overridden() {
     assert_eq!(
         McpHttpOptions {
             max_request_body_bytes: Some(16 * 1024 * 1024),
+            ..Default::default()
         }
         .apply(StreamableHttpServerConfig::default())
         .max_request_body_bytes,

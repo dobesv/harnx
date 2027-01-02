@@ -110,6 +110,7 @@ mod tests {
             level,
             format: LogFormat::Text,
             filter: "harnx".to_string(),
+            exclude_targets: Vec::new(),
             dest: LogDest::File(path.clone()),
             max_bytes: None,
         })

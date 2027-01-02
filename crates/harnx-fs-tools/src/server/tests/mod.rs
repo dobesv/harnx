@@ -1,6 +1,6 @@
 use super::*;
 
-use harnx_toolset::Toolset;
+use harnx_toolset::{ToolProgress, ToolProgressPatch, Toolset};
 use harnx_toolset_server::content::audience;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, InitializeRequestParams};
@@ -28,6 +28,15 @@ impl TestDir {
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Default)]
+struct RecordingProgress(Mutex<Vec<ToolProgressPatch>>);
+
+impl ToolProgress for RecordingProgress {
+    fn update(&self, patch: ToolProgressPatch) {
+        self.0.lock().unwrap().push(patch);
     }
 }
 
@@ -136,6 +145,7 @@ mod history_diff;
 mod insert_ops;
 mod protocol;
 mod ranked;
+mod read_bytes;
 mod read_ops;
 mod regex_replace;
 mod rollback;

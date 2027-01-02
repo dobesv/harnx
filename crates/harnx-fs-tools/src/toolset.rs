@@ -4,7 +4,7 @@ use crate::server::model_list::find_locations;
 use crate::server::{
     location_args, EditFileParams, FindFilesParams, FsServer, InsertParams, ListDirectoryParams,
     ReReplaceParams, ReadFileParams, RollbackParams, SearchFilesParams, WriteAttachmentParams,
-    WriteBytesParams, WriteFileParams, GREP_DESCRIPTION, WRITE_BYTES_DESCRIPTION,
+    WriteFileParams, GREP_DESCRIPTION,
 };
 use crate::tool_templates;
 use async_trait::async_trait;
@@ -20,6 +20,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 mod attachments;
+pub use attachments::sandbox_create_attachment_spec;
 
 tokio::task_local! {
     /// Native dispatch will finalize metadata and consume deferred result budgets.
@@ -43,7 +44,7 @@ impl FsToolset {
         }
     }
 
-    /// Expose the private byte transport only on sandbox pod servers.
+    /// Expose the private byte tools, only on sandbox pod servers.
     pub fn with_sandbox_transport(mut self) -> Self {
         self.server = self.server.with_sandbox_transport();
         self
@@ -67,7 +68,7 @@ fn spec<T: JsonSchema + 'static>(
 ) -> ToolSpec {
     // Determine kind based on tool name
     let kind = match name {
-        "read" | "ls" => Some(ToolProgressKind::Read),
+        "read" | "ls" | "read_bytes" => Some(ToolProgressKind::Read),
         "write" | "write_attachment" | "create_attachment" | "write_bytes" | "edit" | "insert"
         | "re_replace" | "rollback_file" => Some(ToolProgressKind::Edit),
         "grep" | "find" => Some(ToolProgressKind::Search),
@@ -94,7 +95,7 @@ fn spec<T: JsonSchema + 'static>(
 
 fn map_result(result: Result<CallToolResult, ErrorData>) -> Result<Value, ToolInvokeError> {
     match result {
-        Ok(result) => serde_json::to_value(result).map_err(|err| {
+        Ok(result) => harnx_toolset_server::call_tool_result_to_value(result).map_err(|err| {
             ToolInvokeError::Fatal(format!("failed to serialize tool result: {err}"))
         }),
         Err(err) => Err(ToolInvokeError::Recoverable(err.message.to_string())),
@@ -113,6 +114,7 @@ fn progress_patch(server: &FsServer, tool: &str, args: &Value) -> Option<ToolPro
         ),
         "create_attachment" => (format!("Attaching {path}"), ToolProgressKind::Edit),
         "write_bytes" => (format!("Writing bytes to {path}"), ToolProgressKind::Edit),
+        "read_bytes" => (format!("Reading bytes of {path}"), ToolProgressKind::Read),
         "grep" => (
             format!(
                 "Searching for {:?} in {path}",
@@ -151,6 +153,10 @@ fn discovered_locations(
     args: &Value,
     result: &CallToolResult,
 ) -> Option<ToolProgressPatch> {
+    // Checked first because serializing a `read_bytes` reply would copy the file.
+    if !matches!(tool, "find" | "grep") {
+        return None;
+    }
     let root = server.progress_location_for_args(tool, args)?;
     let value = serde_json::to_value(result).ok()?;
     if value.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -203,8 +209,8 @@ fn grep_locations(root: &Path, text: &str) -> Vec<ToolProgressLocation> {
         .collect()
 }
 
-/// Canonical specifications for the filesystem tools every fs server offers,
-/// including the Kubernetes gateway.
+/// Canonical specifications for the filesystem tools every fs server runs
+/// itself. The Kubernetes gateway forwards these to pods.
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     vec![
         spec::<ReadFileParams>(
@@ -261,12 +267,7 @@ impl Toolset for FsToolset {
     fn tools(&self) -> Vec<ToolSpec> {
         let mut tools = builtin_tool_specs();
         if self.server.sandbox_transport_enabled() {
-            tools.push(spec::<WriteBytesParams>(
-                "write_bytes",
-                WRITE_BYTES_DESCRIPTION,
-                false,
-                tool_templates::WRITE_BYTES_CALL,
-            ));
+            tools.extend(attachments::sandbox_transport_specs());
         } else {
             tools.push(attachments::create_attachment_spec());
         }
