@@ -75,6 +75,7 @@ The current OS is {{__os__}} and the shell is {{__shell__}}.
 | `top_p` | `float` | global default | Nucleus sampling parameter. Alternative to temperature. Inherited from global config when `model` is omitted. |
 | `use_tools` | `list` | none | YAML list of tool specifiers. Also accepts a comma-separated string for backward compatibility. See [Tools](tools.md#tools). |
 | `bash_tools` | `list` | none | Tool specifiers exposed to script mode via a synthesized `bash` tool. See [Script Mode Tools](tools.md#script-mode-tools-bash_tools). |
+| `skills` | `list` | `[]` | Skills whose instructions and tools this agent gets, as a list of `{name}` entries. See [Skills](tools.md#skills). |
 | `description` | `string` | `""` | Short description shown in agent listings. |
 | `version` | `string` | `""` | Version identifier for the agent. |
 | `variables` | `list` | `[]` | Variables prompted on first use. See [Variables](#variables). |

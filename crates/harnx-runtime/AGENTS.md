@@ -2,7 +2,7 @@
 
 Read the contract relevant to the path you are changing:
 
-- Agent loop, middleware arguments, loop guards, deadlines, compaction:
+- Agent loop, skills, middleware arguments, loop guards, deadlines, compaction:
   [runtime execution](../../docs/development/runtime.md).
 - Config guards, blocking broker calls, and large async futures:
   [processes and locks](../../docs/development/processes-and-locks.md).

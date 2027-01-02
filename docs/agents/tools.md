@@ -134,6 +134,57 @@ bash_tools:
 - **Trace and persistence**: The `bash` result carries the script's output once, inside the rendered report (`content`); the separate `stdout`, `stderr` and `trace` fields appear only in `harnx call bash --json`. The report includes a compact inner-call trace whose argument summaries show only keys and value shapes (type and length), so the generated trace, live progress, and `failed_call` summaries don't repeat values a script piped in from content the model hasn't seen. Usage errors and tool error messages on stderr can still quote the values they reject. A run with more than 10 inner calls groups its `## inner call trace` by tool and status, one line each with the call count, outcome, output bytes and elapsed time, and then names the first failing call in full (`first failure: <call>`) when one failed. Runs with 10 or fewer calls list each call on its own line. Inner calls get no session-log rows of their own; the transcript records only the outer `bash` call. The NATS invocation journal still records each inner call's full request for retry and recovery.
 - **Worker interruption**: If a worker restarts while a script runs, the invocation is reported as interrupted and never automatically re-run, avoiding duplicate side effects.
 
+### Skills
+
+A skill is a folder with a `SKILL.md` file: instructions for one kind of task, plus the tools they need. List it in an agent's `skills` to give that agent both, so several agents can share one set of instructions.
+
+Skills live in `<config-dir>/skills/<name>/SKILL.md`, or in `skills/<name>/SKILL.md` inside a [package](../packages.md):
+
+```markdown
+---
+name: release
+description: Cut and publish a release
+use_tools:
+  - github_list_releases
+  - bash_exec
+---
+Check the latest release before choosing a version number.
+```
+
+```yaml
+# In the agent's front matter
+skills:
+  - name: release
+```
+
+The text after the front matter follows the agent's rendered prompt. With several skills, the texts keep the order of the list. Skill text isn't a template, so `{{ x }}` reaches the model unchanged. Each entry can also say `load: always`, which is the default and the only value supported so far.
+
+#### `SKILL.md` format
+
+| Field | Required | Description |
+|---|---|---|
+| `name` | yes | Must match the folder name. Lowercase letters, digits and single hyphens, at most 64 characters. |
+| `description` | no | What the skill is for. |
+| `use_tools` | no | Tools the skill needs, in the same syntax as an agent's `use_tools`. |
+
+Other fields are ignored. That includes `allowed-tools`: it grants no tools and skips no confirmations. The instructions can be at most 256 KiB.
+
+> **Don't write `---` inside a front matter value.** The front matter ends at the first `---`, even in the middle of a value such as `description: Build --- then deploy`. What follows becomes part of the instructions, usually without an error.
+
+#### Skill names
+
+An agent in a package finds a bare name in its own package. Use `package/name` for a skill in another package and `/name` for one in the config directory.
+
+A session fails to start, with an error naming the agent and the skill, when a listed skill is missing or invalid, has an unsupported `load` value, or is listed twice. The CLI and TUI preview the prompt without applying `patches`, so when reading skills fails there, they log a warning and leave all skills out of the preview instead of failing. Problems in skills the agent doesn't list have no effect on it.
+
+#### Skill tools
+
+The agent gets the tools in a skill's `use_tools` in addition to its own, and tool servers that only a skill needs start with the session. The agent's `use_tools` doesn't change, so `.set use_tools` replaces the agent's own tools and leaves the skill's in place. [Tool confirmations](../tool-confirmation-guide.md#confirm-tools-that-skills-use) apply to skill tools as to any other.
+
+When a skill and the agent are in different packages, each selector first looks for tools in the skill's package. If none match, it's used as written, as if it were in the agent's own `use_tools`. Selectors of skills in the config directory are always used as written. A selector that matches no tool adds nothing and logs a warning.
+
+To give a skill only to some callers, remove it from `skills` in the agent's [`patches`](patches.md#example-role-based-tool-tailoring). Older workers ignore `skills`, so upgrade them before adding the field.
+
 ### Shared Tool Instructions
 
 Native tool servers may implement `Toolset::instructions_template()` to register

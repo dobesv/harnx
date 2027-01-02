@@ -92,6 +92,7 @@ This deletes the package directory. Session transcripts referencing the package'
     manifest.yaml          # Written by harnx-pkg at install time
     package.yaml           # Optional metadata from the package itself
     agents/                # .md files — one per agent
+    skills/                # One folder per skill, each with a SKILL.md
     tool_servers/          # .yaml files — tool server configs (native & bridged MCP)
     clients/               # .yaml files — client configs
     script_tools/          # .yaml files — custom script tool definitions (one per file)
@@ -151,10 +152,11 @@ The names of agents, servers, and clients are derived from their **filename stem
 
 - **Agents**: `agents/coder.md` becomes `coder`.
 - **Tool Servers**: `tool_servers/fs.yaml` becomes `fs`.
+- **Skills**: the folder `skills/release/` becomes `release`, and its `SKILL.md` must declare the same `name:`. See [Skills](agents/tools.md#skills).
 - **Clients**: `clients/openai.yaml` becomes `openai`.
 - **Script Tools**: `script_tools/*.yaml` define custom in-process script tools. Unlike agents, tool servers, and clients, package script tools use their declared `name:` field directly and are not prefixed with the package name. The tools a script calls, though, resolve in the calling agent's package scope: a script tool that calls a bare `bash_gh_pr_view` works for agents in its own package, but an agent outside it gets "no such command". See the [Script Tools Guide](script-tools.md).
 
-For agents, tool servers, and clients, the name is prefixed with the package name: `<package>/<stem>`. For example, `my-pkg/openai`. Any `name:` field inside those configuration files is ignored.
+For agents, tool servers, skills, and clients, the name is prefixed with the package name: `<package>/<stem>`. For example, `my-pkg/openai`. Any `name:` field inside an agent, tool server, or client file is ignored.
 
 Package clients inherit model limits, prices, capabilities, and request patches
 from the shared `crates/harnx/models.yaml` catalog. Name the block you want with
@@ -196,6 +198,8 @@ use_tools:
 ```
 
 When the agent is active, harnx scopes tool discovery to that agent's package: same-package servers are registered under their bare names, so `fs_read` matches correctly. The LLM sees the tool as `fs_read`, not `my-pkg__fs_read`.
+
+Skills in the package use the same bare names. Those keep referring to the package's own tools when an agent outside the package lists the skill. See [Skill tools](agents/tools.md#skill-tools).
 
 To reference a tool from a **different** package, use the full prefixed name:
 

@@ -39,7 +39,9 @@ mod settings_split;
 mod shared_nats_clients;
 pub mod skills;
 mod tool_selection;
-pub(crate) use tool_selection::{is_bash_inner_tool_allowed, selector_matcher};
+pub(crate) use tool_selection::{
+    is_bash_inner_tool_allowed, resolved_skills, selector_matcher, skill_tool_selectors,
+};
 mod tool_servers_split;
 
 pub(crate) use self::bash_declaration::{

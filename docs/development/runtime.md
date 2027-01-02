@@ -71,6 +71,14 @@ See [Agent tools](../agents/tools.md#tools) for user-facing `use_tools` and `bas
   Surviving local helpers stay callable. The reconciled catalog remains
   `Some(...)` even when empty, so synthetic outer `bash` stays reserved.
 
+### Agent skills
+
+See [Skills](../agents/tools.md#skills) for the user-facing format.
+
+- **Resolve before rendering.** `retrieve_agent` leaves skills unread, `patches` clears `resolved_skills`, and `AgentConfig::resolved_skills` fails while they're unread. Call `Config::resolve_agent_skills` (`crates/harnx-runtime/src/config/skills.rs`) after `patches` in activation (`apply_session_agent_treatment`) and explicitly on every other path that renders an agent (`render_agent_dump`, `config_check/agent_specs.rs`, compaction/title agents, and `build_local_input` in `crates/harnx-serve/src/ag_ui.rs`). Frontends (`use_agent_by_name`, `use_local_agent`) call `Config::preview_agent_skills` instead because they don't run `patches`.
+- **Keep selectors out of `use_tools`.** Skill selectors are never written into `agent.use_tools()`. Code asking what an agent selected must call `Config::agent_tool_selectors` (`crates/harnx-runtime/src/config/tool_selection.rs`), because `agent.use_tools()` misses skills.
+- **One package-matching rule.** Tool selection, unmatched-selector warnings, and `configured_worker_services` all go through `skill_tool_selectors` (`crates/harnx-runtime/src/config/tool_selection.rs`). Pass `None` for `matches` before tool servers start so both spellings count.
+
 ### Loop protection
 
 Models, Gemini in particular, fall into loops. Two guards in

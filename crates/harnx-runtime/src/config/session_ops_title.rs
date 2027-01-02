@@ -423,7 +423,11 @@ impl Config {
         let lookup_path = Self::agent_file(lookup_name);
         let lookup_exists = lookup_path.exists();
 
-        match config.read().retrieve_agent(lookup_name) {
+        let loaded = config
+            .read()
+            .retrieve_agent(lookup_name)
+            .and_then(|mut agent| Self::resolve_agent_skills(&mut agent).map(|()| agent));
+        match loaded {
             Ok(mut title_agent) => {
                 if let Err(e) = self::agent::resolve_variables(&mut title_agent) {
                     warn!("Failed to resolve variables for title_agent '{name}': {e}");

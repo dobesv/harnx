@@ -485,3 +485,76 @@ fn bash_description_uses_executable_schemas_and_runtime_caps() {
     assert!(!description.contains("Placeholder"));
     assert!(!description.contains("Extra details"));
 }
+
+fn skill(package: Option<&str>, use_tools: &[&str]) -> harnx_core::skills::Skill {
+    harnx_core::skills::Skill {
+        name: "helper".into(),
+        package: package.map(str::to_string),
+        description: String::new(),
+        use_tools: use_tools.iter().map(|s| s.to_string()).collect(),
+        text: "Help.".into(),
+    }
+}
+
+fn tools_with_skill(config: &Config, agent: &str, skill: harnx_core::skills::Skill) -> Vec<String> {
+    let mut agent =
+        AgentConfig::from_markdown(agent, "---\nuse_tools: [git_status]\n---\n").unwrap();
+    agent.set_resolved_skills(vec![skill]);
+    let mut names: Vec<String> = config
+        .select_tools(&agent)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|declaration| declaration.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        agent.use_tools(),
+        Some(vec!["git_status".to_string()]),
+        "selection must not write skill selectors into the agent"
+    );
+    names
+}
+
+#[test]
+fn a_skill_selects_the_tools_of_its_own_package_first() {
+    let mut config = Config {
+        // What an agent in `a` sees when `a` and `b` both have an `fs` server.
+        tools: Tools::init_from_mcp(Some(vec![
+            tool("fs_read"),
+            tool("fs_write"),
+            tool("git_status"),
+            tool("b__fs_read"),
+        ])),
+        ..Config::default()
+    };
+    for (agent, package, selector, expected) in [
+        ("a/main", Some("b"), "fs_read", vec!["b__fs_read"]),
+        ("a/main", Some("b"), "fs_*", vec!["b__fs_read"]),
+        // `b` has no such tool, so the selector is used as written.
+        ("a/main", Some("b"), "fs_write", vec!["fs_write"]),
+        ("a/main", Some("b"), "b__fs_read", vec!["b__fs_read"]),
+        ("a/main", Some("b"), "missing", vec![]),
+        ("a/main", Some("a"), "fs_read", vec!["fs_read"]),
+        ("a/main", None, "fs_read", vec!["fs_read"]),
+        ("main", Some("b"), "fs_read", vec!["b__fs_read"]),
+    ] {
+        let mut expected = expected;
+        expected.push("git_status");
+        expected.sort();
+        assert_eq!(
+            tools_with_skill(&config, agent, skill(package, &[selector])),
+            expected,
+            "{agent} {package:?} {selector}"
+        );
+    }
+
+    config.tool_use = false;
+    assert!(tools_with_skill(&config, "a/main", skill(Some("b"), &["fs_read"])).is_empty());
+}
+
+#[test]
+fn both_spellings_count_before_servers_start() {
+    let selectors = |agent| skill_tool_selectors(&skill(Some("b"), &["fs_*"]), agent, None);
+    assert_eq!(selectors(Some("a")), ["b__fs_*", "fs_*"]);
+    assert_eq!(selectors(Some("b")), ["fs_*"]);
+}

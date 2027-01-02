@@ -1475,7 +1475,8 @@ fn build_tool_repair_context(config: &GlobalConfig) -> ToolRepairContext {
         let agent_use_tools = guard
             .agent
             .as_ref()
-            .and_then(|a| a.use_tools().map(|v| v.join(",")));
+            .and_then(|a| guard.agent_tool_selectors(a))
+            .map(|v| v.join(","));
         let current_agent_package = guard
             .agent
             .as_ref()

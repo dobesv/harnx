@@ -49,7 +49,10 @@ fn selected_config(bash_only: bool) -> GlobalConfig {
     }))
 }
 
-async fn round_context(config: &GlobalConfig, input: &crate::config::Input) -> ToolEvalContext {
+pub(super) async fn round_context(
+    config: &GlobalConfig,
+    input: &crate::config::Input,
+) -> ToolEvalContext {
     let instance_id = harnx_core::instance::ServerScope::new();
     let abort = create_abort_signal();
     let context = build_round_eval_context(

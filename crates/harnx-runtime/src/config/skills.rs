@@ -1,10 +1,64 @@
 //! Loading skills from the config dir and packages.
 
-use anyhow::{Context, Result};
-use harnx_core::config_paths::skill_file;
-use harnx_core::skills::{split_skill_name, Skill};
+use std::collections::HashSet;
 
-// qual:api — agent skill resolution will call this; only tests do so far.
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use harnx_core::config_paths::skill_file;
+use harnx_core::package_namespace::{pkg_from_qualified, resolve_package_relative_name};
+use harnx_core::skills::{split_skill_name, Skill, SkillLoad};
+
+use super::{AgentConfig, Config};
+
+impl Config {
+    /// Read the skills `agent` lists, which it needs before its prompt can be
+    /// rendered. Call this after `patches`, so that a skill they remove is
+    /// never read.
+    pub fn resolve_agent_skills(agent: &mut AgentConfig) -> Result<()> {
+        // One message, because some callers log only the outermost error.
+        let skills = read_agent_skills(agent)
+            .map_err(|error| anyhow!("agent '{}': {error:#}", agent.name()))?;
+        agent.set_resolved_skills(skills);
+        Ok(())
+    }
+
+    /// Read the skills of an agent a frontend selects, leaving them out if that
+    /// fails. A frontend renders the prompt only to preview it and doesn't
+    /// apply `patches`, which might remove the skill that fails. The worker
+    /// that runs the session applies them and reports the error if it still
+    /// matters.
+    pub(super) fn preview_agent_skills(agent: &mut AgentConfig) {
+        let skills = read_agent_skills(agent).unwrap_or_else(|error| {
+            log::warn!(
+                "previewing agent '{}' without skills: {error:#}",
+                agent.name()
+            );
+            Vec::new()
+        });
+        agent.set_resolved_skills(skills);
+    }
+}
+
+fn read_agent_skills(agent: &AgentConfig) -> Result<Vec<Skill>> {
+    let package = pkg_from_qualified(agent.name());
+    let mut names = HashSet::new();
+    let mut skills = Vec::new();
+    for entry in agent.skills() {
+        let name = resolve_package_relative_name(&entry.name, package);
+        match entry.load {
+            SkillLoad::Always => {}
+            SkillLoad::Template => bail!("skill '{name}': `load: template` is not yet supported"),
+            SkillLoad::Lazy => bail!("skill '{name}': `load: lazy` is not yet supported"),
+        }
+        // Checked on resolved names, since `x` and `pkg/x` can be one skill.
+        ensure!(
+            names.insert(name.clone()),
+            "skill '{name}' is listed more than once"
+        );
+        skills.push(load_skill(&name)?);
+    }
+    Ok(skills)
+}
+
 /// Load the skill with a resolved name, `name` or `package/name`.
 ///
 /// Reads only that skill's `SKILL.md`, so other skills can't affect the result.
@@ -108,6 +162,65 @@ mod tests {
             let error = error(name);
             assert!(error.contains(&format!("skill '{name}'")), "{error}");
             assert!(error.contains(cause), "{error}");
+        }
+    }
+
+    fn resolve(agent: &str, entries: &str) -> Result<Vec<String>> {
+        let content = format!("---\nskills: [{entries}]\n---\nHi");
+        let mut agent = AgentConfig::from_markdown(agent, &content)?;
+        Config::resolve_agent_skills(&mut agent)?;
+        let skills = agent.resolved_skills()?;
+        Ok(skills.iter().map(|skill| skill.text.clone()).collect())
+    }
+
+    #[test]
+    fn agent_skill_names_are_relative_to_its_package() {
+        let temp = ConfigDir::new();
+        write_skill(&temp.path().join("skills/release"), "release", "Top level");
+        let packaged = temp.path().join("packages/pkg/skills/release");
+        write_skill(&packaged, "release", "Packaged");
+
+        assert_eq!(
+            resolve("pkg/main", "{name: release}, {name: /release}").unwrap(),
+            ["Packaged", "Top level"]
+        );
+        assert_eq!(
+            resolve("main", "{name: release}, {name: pkg/release}").unwrap(),
+            ["Top level", "Packaged"]
+        );
+    }
+
+    #[test]
+    fn agent_skill_errors_name_the_agent_and_skill() {
+        let temp = ConfigDir::new();
+        let skills = temp.path().join("packages/pkg/skills");
+        write_skill(&skills.join("release"), "release", "Packaged");
+        std::fs::create_dir_all(skills.join("broken")).unwrap();
+        std::fs::write(skills.join("broken/SKILL.md"), "no front matter").unwrap();
+
+        for (entries, skill, cause) in [
+            ("{name: absent}", "pkg/absent", "Failed to read"),
+            ("{name: broken}", "pkg/broken", "missing front matter"),
+            (
+                "{name: release}, {name: pkg/release}",
+                "pkg/release",
+                "more than once",
+            ),
+            (
+                "{name: release, load: template}",
+                "pkg/release",
+                "`load: template` is not yet supported",
+            ),
+            (
+                "{name: release, load: lazy}",
+                "pkg/release",
+                "`load: lazy` is not yet supported",
+            ),
+        ] {
+            let error = resolve("pkg/main", entries).unwrap_err().to_string();
+            for part in ["agent 'pkg/main'", &format!("skill '{skill}'"), cause] {
+                assert!(error.contains(part), "{entries}: {error}");
+            }
         }
     }
 

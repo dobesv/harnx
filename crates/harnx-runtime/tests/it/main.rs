@@ -27,6 +27,7 @@ mod local_worker_supervisor;
 mod manage_servers;
 mod middleware;
 mod nats_activation_replicas;
+mod nats_agent_skills;
 mod nats_agent_variables_e2e;
 mod nats_attachments;
 mod nats_attachments_stale_replica;

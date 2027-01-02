@@ -486,3 +486,64 @@ async fn test_compact_session_claims_title_refresh() {
     assert!(!session.title_refresh_pending);
     assert!(!session.titling());
 }
+
+/// Compaction and title agents run outside a session's activation, so each has
+/// to read its own skills.
+#[tokio::test]
+async fn compaction_and_title_agents_use_their_skills() {
+    let temp = tempfile::TempDir::new().unwrap();
+    for (agent, skill) in [("helper", "style"), ("broken", "missing")] {
+        write_agent(
+            &temp.path().join("agents"),
+            agent,
+            &format!(
+                "---\nmodel: gemini:gemini-3.1-flash-lite\nskills: [{{name: {skill}}}]\n---\nSummarize.\n"
+            ),
+        );
+    }
+    let skill = temp.path().join("skills/style");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: style\n---\nUse haiku.\n",
+    )
+    .unwrap();
+
+    let mut config = config_with_agent("main", "---\n---\nMain.");
+    let agent = config.agent.as_mut().unwrap();
+    agent.set_compaction_agent(Some("helper".into()));
+    agent.set_title_agent(Some("helper".into()));
+    let config = with_session(config, vec![(MessageRole::User, "Hello.".to_string())]);
+    let (mock, _guard) = install_summarizer_mock().await;
+    let _env_lock = env_lock_async().await;
+    let _env = EnvGuard::new("HARNX_CONFIG_DIR", temp.path());
+
+    Config::compact_session(&config).await.unwrap();
+    let history = mock.conversation_history();
+    let messages = &history.conversation_history[0].messages;
+    assert!(
+        system_prompt_contains(messages, "Summarize.\n\nUse haiku."),
+        "{messages:?}"
+    );
+
+    use super::session_ops_title::TitleAgentResolution;
+    let TitleAgentResolution::Ok(title_agent) = Config::resolve_title_agent(&config) else {
+        panic!("title agent must resolve");
+    };
+    assert_eq!(
+        title_agent.system_text().unwrap(),
+        "Summarize.\n\nUse haiku."
+    );
+
+    config
+        .write()
+        .agent
+        .as_mut()
+        .unwrap()
+        .set_title_agent(Some("broken".into()));
+    let TitleAgentResolution::LoadError { source, .. } = Config::resolve_title_agent(&config)
+    else {
+        panic!("a broken skill must fail the title agent");
+    };
+    assert!(source.to_string().contains("skill 'missing'"), "{source}");
+}

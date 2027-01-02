@@ -3,7 +3,7 @@
 use std::path::{Component, Path};
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::IntoDeserializer, Deserialize, Serialize};
 
 use crate::agent_config::{deserialize_use_tools, split_markdown};
 
@@ -27,19 +27,36 @@ pub struct Skill {
     pub text: String,
 }
 
-// Agent front matter will use this for its `skills:` list.
-#[allow(dead_code)]
 /// One entry of an agent's `skills:` list.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawSkillEntry")]
 pub struct SkillEntry {
     pub name: String,
-    #[serde(default)]
     pub load: SkillLoad,
 }
 
-// `SkillEntry::load` is its only user until agents have a `skills:` list.
-#[allow(dead_code)]
+/// Keeps `load` as text, so that an error about its value can name the skill.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSkillEntry {
+    name: String,
+    load: Option<String>,
+}
+
+impl TryFrom<RawSkillEntry> for SkillEntry {
+    type Error = String;
+
+    fn try_from(RawSkillEntry { name, load }: RawSkillEntry) -> Result<Self, String> {
+        let load = match load {
+            Some(load) => SkillLoad::deserialize(load.into_deserializer()).map_err(
+                |e: serde::de::value::Error| format!("invalid `load` for skill '{name}': {e}"),
+            )?,
+            None => SkillLoad::default(),
+        };
+        Ok(Self { name, load })
+    }
+}
+
 /// When an agent gets a skill's instructions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -242,7 +259,11 @@ mod tests {
             entry("{name: a, load: lazy}").unwrap().load,
             SkillLoad::Lazy
         );
-        assert!(entry("{name: a, load: never}").is_err());
+        let error = entry("{name: a, load: never}").unwrap_err().to_string();
+        assert!(
+            error.contains("skill 'a'") && error.contains("never"),
+            "{error}"
+        );
         assert!(entry("{name: a, laod: lazy}").is_err());
         assert!(entry("load: lazy").is_err());
     }

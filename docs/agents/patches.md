@@ -19,7 +19,7 @@ patches:
 
 ### How Patches Run
 
-- **Input**: The filter receives the agent's serialized configuration as a JSON object (including `use_tools`, `bash_tools`, `instructions`, `model`, and other front-matter fields).
+- **Input**: The filter receives the agent's serialized configuration as a JSON object (including `use_tools`, `bash_tools`, `skills`, `instructions`, `model`, and other front-matter fields).
 - **Bound variable (`$user`)**: The session creator's caller principals are bound to `$user` as a JSON object with four keys:
   - `user_id`: The raw resolved user identity string, or `null`.
   - `users`: List of expanded user identities from `users.yaml` aliases (includes `user_id`), or empty.
@@ -31,9 +31,11 @@ patches:
   2. Persisted session overrides (such as `.set use_tools`)
   3. Matching [`experiment.patches`](experiments.md#composition-validation-and-failures) (when the session is assigned `variant` for the agent's current `experiment.label`)
   4. Agent `patches` (with `$user` bound)
-  5. Runtime resolution (re-resolving the model if `model` changed, re-validating middleware, server selection, and run limits)
+  5. Runtime resolution (re-resolving the model if `model` changed, re-validating middleware, reading the listed `skills`, server selection, and run limits)
 
-Because `patches` runs after session overrides, a session override cannot re-add tools that the patch removes. But removing tools by name does not block `*` or glob selectors (such as `fs_*`) in `use_tools` or `bash_tools`. A branch that needs a real restriction must set an explicit allowlist without wildcards.
+Because `patches` runs after session overrides, a session override cannot re-add tools that the patch removes. But removing tools by name does not block `*` or glob selectors (such as `fs_*`) in `use_tools`, `bash_tools` or a skill's `use_tools`. A branch that needs a real restriction must set explicit allowlists without wildcards, and keep only skills whose `use_tools` have none either.
+
+Removing an entry from `skills` removes the skill's text and the tools only it provides. Skills are read after the patches run, so a removed skill is never opened and can't fail the session.
 
 ### Invariants and Runtime State
 
@@ -73,16 +75,27 @@ use_tools:
   - confluence
   - coder
   - fs
+bash_tools:
+  - jira
+  - fs
+skills:
+  - name: triage
+  - name: coding
 patches:
-  - 'if ($user.groups | index("developers")) then . else .use_tools |= map(select(. != "coder" and . != "fs")) end'
+  - |
+    if ($user.groups | index("developers")) then . else
+      .use_tools = ["jira", "confluence"]
+      | .bash_tools = ["jira"]
+      | .skills = [{"name": "triage"}]
+    end
 ---
 You are a Jira assistant.
 {% if "developers" in __user__.groups %}You may delegate coding work to coder.{% endif %}
 ```
 
-- When a caller in the `developers` group starts a session, the filter leaves `use_tools` untouched. The model receives all four tools, and the prompt includes the delegation instruction.
-- When a caller outside `developers` starts a session, the filter removes `coder` and `fs` from `use_tools`. The prompt omits the delegation instruction.
-- For local CLI and TUI sessions, `__user__.groups` is empty, so the prompt renders the non-developer branch. But local sessions do not run `patches`, so `use_tools` keeps its full declared set. Only NATS worker sessions apply `patches`.
+- When a caller in the `developers` group starts a session, the filter changes nothing. The model receives all four tools, can use `jira` and `fs` in script mode, and gets both skills with the tools they select. The prompt includes the delegation instruction.
+- When a caller outside `developers` starts a session, the filter keeps only the `jira` and `confluence` tools, `jira` in script mode, and the `triage` skill with the tools it selects. The prompt omits the delegation instruction. All three lists need the restriction, since a tool left out of `use_tools` can still come from `bash_tools` or a skill.
+- For local CLI and TUI sessions, `__user__.groups` is empty, so the prompt renders the non-developer branch. But local sessions do not run `patches`, so the agent keeps its full declared tools and skills. Only NATS worker sessions apply `patches`.
 
 ### Where Caller Principals Come From
 
@@ -96,7 +109,7 @@ You are a Jira assistant.
 - **Fixed at creation**: Caller principals are captured once when the session is created. If another user prompts an existing session, the session retains the creator's tailoring.
 - **Membership changes**: Updates to group or role memberships apply to new sessions only.
 - **Inheritance**: Sub-agents (`*_session_new`, `*_session_prompt`, `*_session_send`) and handoffs inherit the parent session's caller-principals snapshot verbatim. (For experiment cohorts, only sub-agents inherit at creation; handoffs do not — see [Sub-Agent Inheritance and Agent Handoffs](experiments.md#sub-agent-inheritance-and-agent-handoffs).)
-- **Not an access-control boundary**: `use_tools` and `bash_tools` are independent selectors. If a tool is in both, removing it from `use_tools` does not remove it from script mode (`bash_tools`); a patch must update both selectors. Model tool dispatch rejects names outside the tool set declared for that completion, before running tool middleware or providers, including undeclared aliases. Resumed HITL rounds without a completion snapshot resolve the current input agent's tool selection. This does not replace resource-level authorization: script helpers and explicit operator calls have their own permissions, and replay can recover results of already-accepted calls.
+- **Not an access-control boundary**: `use_tools`, `bash_tools` and `skills` select tools independently. Removing a tool from `use_tools` does not remove it from script mode (`bash_tools`) or from a skill that lists it; a patch must update all three. Model tool dispatch rejects names outside the tool set declared for that completion, before running tool middleware or providers, including undeclared aliases. Resumed HITL rounds without a completion snapshot resolve the current input agent's tool selection. This does not replace resource-level authorization: script helpers and explicit operator calls have their own permissions, and replay can recover results of already-accepted calls.
 - **Authorization uses live memberships**: Access control (`access.yaml` rules and A2A context owner bindings) continues to evaluate live request memberships on every call, never the session's customization snapshot.
 
 ### Rolling Upgrades and Fleet Deployment

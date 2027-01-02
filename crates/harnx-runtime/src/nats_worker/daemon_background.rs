@@ -13,8 +13,8 @@ use super::server_reconciler::{
 use super::subagent_toolset::{SubagentSessionRoute, SubagentToolset};
 use super::tool_supervisor::{ToolServerStartConfig, ToolServerSupervisor};
 use crate::config::{
-    list_agents, resolve_local_nats_server_config, selector_could_match_server,
-    server_display_name, Config, GlobalConfig, ToolServerConfig,
+    list_agents, resolve_local_nats_server_config, resolved_skills, selector_could_match_server,
+    server_display_name, skill_tool_selectors, Config, GlobalConfig, ToolServerConfig,
 };
 use anyhow::{Context, Result};
 use async_nats::jetstream;
@@ -248,8 +248,8 @@ pub(super) struct BackgroundServices {
 /// Tool servers this worker should run for the config it is holding.
 ///
 /// Selection follows the active agent's `use_tools` (falling back to the
-/// global `use_tools`), its `bash_tools`, and the `tools:`
-/// selectors of every middleware entry active for that agent, so a server
+/// global `use_tools`), its `bash_tools`, the `use_tools` of its skills, and
+/// the `tools:` selectors of every middleware entry active for that agent, so a server
 /// that only hosts middleware helper tools starts too. Middleware selectors
 /// go through `tool_servers_for_view` with the same agent package the
 /// middleware itself resolves tools with, and matching ignores middleware
@@ -275,6 +275,11 @@ pub(super) fn configured_worker_services(config: &GlobalConfig) -> Vec<ToolServe
     // inner set resolves to nothing on the worker.
     if let Some(bash_tools) = config.agent.as_ref().and_then(|agent| agent.bash_tools()) {
         selectors.extend(bash_tools.clone());
+    }
+    if let Some(agent) = &config.agent {
+        for skill in resolved_skills(agent) {
+            selectors.extend(skill_tool_selectors(skill, agent_package, None));
+        }
     }
     // Script tools (#2813, decision 13): a selected script tool wraps tools
     // resolved through its own `tools:` selectors, so the servers behind
@@ -593,6 +598,45 @@ mod tests {
 
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "time");
+    }
+
+    /// Nothing is running yet, so a selector of a skill from another package
+    /// may mean either package's server.
+    #[test]
+    fn configured_worker_services_starts_servers_in_both_packages_for_a_skill() {
+        let server = |package: &str, name| ToolServerConfig {
+            package: Some(package.to_string()),
+            ..tool_server(name)
+        };
+        let config = crate::config::GlobalConfig::default();
+        {
+            let mut config = config.write();
+            let mut agent = AgentConfig::from_markdown("a/main", "Hi").unwrap();
+            agent.set_resolved_skills(vec![harnx_core::skills::Skill {
+                name: "files".into(),
+                package: Some("b".into()),
+                description: String::new(),
+                use_tools: vec!["fs_*".into()],
+                text: "Use files.".into(),
+            }]);
+            config.agent = Some(Agent::new(agent));
+            config.tool_servers = vec![
+                server("a", "fs"),
+                server("b", "fs"),
+                server("b", "time"),
+                server("c", "fs"),
+            ];
+        }
+
+        let started: Vec<_> = configured_worker_services(&config)
+            .into_iter()
+            .map(|server| (server.package.unwrap(), server.name))
+            .collect();
+
+        assert_eq!(
+            started,
+            [("a".into(), "fs".into()), ("b".into(), "fs".to_string())]
+        );
     }
 
     #[test]

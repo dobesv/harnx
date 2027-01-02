@@ -26,6 +26,28 @@ async fn orphan_tool_context_preserves_lazy_handoff_preparation() {
     ));
 }
 
+#[test]
+fn repair_keeps_the_selectors_of_skills() {
+    let mut agent = harnx_core::agent_config::AgentConfig::from_prompt("Orphan repair");
+    agent.set_use_tools(Some(vec!["allowed_read".into()]));
+    agent.set_resolved_skills(vec![harnx_core::skills::Skill {
+        name: "release".into(),
+        package: None,
+        description: String::new(),
+        use_tools: vec!["skill_read".into()],
+        text: "Release.".into(),
+    }]);
+    let config: GlobalConfig = Arc::new(crate::config::ConfigLock::new(crate::config::Config {
+        agent: Some(crate::config::agent::Agent::new(agent)),
+        ..crate::config::Config::default()
+    }));
+    let repair = build_tool_repair_context(&config);
+    assert_eq!(
+        repair.agent_use_tools.as_deref(),
+        Some("allowed_read,skill_read")
+    );
+}
+
 #[derive(Default)]
 struct SelectiveRerunProvider {
     dispatched: Arc<std::sync::Mutex<Vec<String>>>,

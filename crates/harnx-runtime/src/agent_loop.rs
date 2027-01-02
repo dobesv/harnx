@@ -658,6 +658,10 @@ type AgentModelResult = Result<(String, Option<String>, Vec<ToolCall>, Completio
 /// cannot change their purpose labels.
 async fn call_agent_model(ctx: &AgentLoopContext, input: &mut Input) -> AgentModelResult {
     crate::tool_context::refresh_nats_tool_declarations(&ctx.config, &ctx.instance_id).await;
+    // Tool rounds follow up on the same input, so this logs once per turn.
+    if input.tool_calls.is_none() {
+        ctx.config.read().warn_unmatched_skill_tools(input.agent());
+    }
     let call = async {
         if let Some(call_fn) = &ctx.call_fn {
             call_fn(input, &ctx.config, ctx.abort_signal.clone()).await
@@ -1319,6 +1323,7 @@ mod tests {
     mod overflow_tests;
     mod preflight_failure_tests;
     mod repeated_results_tests;
+    mod skill_warning_tests;
     mod span_tests;
     mod tool_loop_guard_tests;
 

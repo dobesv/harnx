@@ -14,7 +14,7 @@ use harnx_core::require_nextest;
 use harnx_core::user_principals::{from_resolved, UserPrincipals};
 use std::sync::Arc;
 
-fn tool_servers_for_activation(
+pub(super) fn tool_servers_for_activation(
     config: &crate::config::GlobalConfig,
     metadata: &crate::nats_session_metadata::SessionMetadata,
 ) -> Vec<ToolServerConfig> {
@@ -28,7 +28,7 @@ fn tool_servers_for_activation(
     .tool_servers()
 }
 
-fn developer_principals() -> UserPrincipals {
+pub(super) fn developer_principals() -> UserPrincipals {
     from_resolved(
         Some("alice"),
         None,
@@ -41,11 +41,11 @@ fn error_chain(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
-fn outsider_principals() -> UserPrincipals {
+pub(super) fn outsider_principals() -> UserPrincipals {
     from_resolved(Some("mallory"), None, &["finance".into()], &[])
 }
 
-fn make_tool_decl(name: &str) -> harnx_core::tool::ToolDeclaration {
+pub(super) fn make_tool_decl(name: &str) -> harnx_core::tool::ToolDeclaration {
     harnx_core::tool::ToolDeclaration {
         coalesce: None,
         prompt: None,
@@ -97,6 +97,10 @@ impl AgentFixture {
             _temp: temp,
             config,
         }
+    }
+
+    pub(super) fn dir(&self) -> &std::path::Path {
+        self._temp.path()
     }
 
     pub(super) fn global(&self) -> Arc<ConfigLock> {
@@ -495,7 +499,7 @@ fn a_legacy_session_without_a_snapshot_still_installs() {
     );
 }
 
-fn tool_server(name: &str) -> ToolServerConfig {
+pub(super) fn tool_server(name: &str) -> ToolServerConfig {
     ToolServerConfig {
         middleware: Default::default(),
         name: name.to_string(),

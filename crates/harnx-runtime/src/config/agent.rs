@@ -756,7 +756,9 @@ pub fn complete_agent_variables(agent_name: &str) -> Vec<(String, Option<String>
 /// 1. Load agent config by name from its file
 /// 2. Apply package patches via `apply_package_agent_transforms`
 /// 3. Expand `use_tools` via `Config::expand_use_tools`
-/// 4. Assemble via `AgentConfig::export_rendered`
+/// 4. Read the listed `skills`, failing if one is broken
+/// 5. Assemble via `AgentConfig::export_rendered`, which adds the skills' text
+///    after the prompt
 ///
 /// Tool declarations come from NATS tool providers configured for the runtime,
 /// so CLI and TUI callers can use the same function without requiring a live
@@ -822,7 +824,10 @@ pub fn render_agent_dump(config: &Config, agent_name: &str) -> Result<String> {
     let active_pkg = harnx_core::package_namespace::pkg_from_qualified(agent_name);
     let expanded_tools = config.expand_use_tools(agent_config.use_tools().as_deref(), active_pkg);
 
-    // Step 6: Export rendered (interpolates body internally)
+    // Step 6: Read the listed skills
+    Config::resolve_agent_skills(&mut agent_config)?;
+
+    // Step 7: Export rendered (interpolates body internally)
     agent_config.export_rendered(&expanded_tools)
 }
 

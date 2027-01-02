@@ -577,6 +577,51 @@ cases:
 }
 
 #[test]
+fn validate_package_agent_cases_include_skills() {
+    let home = tempfile::tempdir().unwrap();
+    let package = home.path().join("mypkg");
+    write_agent_spec_package(&package);
+    write(
+        &package,
+        "agents/skilled.md",
+        "---\nmodel: /openai:primary\nskills: [{name: reading}]\n---\nHello.\n",
+    );
+    write(
+        &package,
+        "skills/reading/SKILL.md",
+        "---\nname: reading\nuse_tools: [mock_read]\n---\nKeep {{ this }}.\n",
+    );
+    write(
+        &package,
+        "agent_tests/skilled.yaml",
+        "
+agent: skilled
+cases:
+  - name: skill applies
+    tool_inventory: fixtures/tools.yaml
+    expect:
+      tools_include: [mock_read]
+      tools_exclude: [mock_write]
+      prompt_contains: ['Keep {{ this }}.']
+",
+    );
+    let args = [
+        "--package",
+        package.to_str().unwrap(),
+        "--tools",
+        "skip",
+        "--ignore-tool",
+        "mock_*",
+    ];
+    validate_json(home.path(), &args, 0);
+
+    std::fs::remove_dir_all(package.join("skills")).unwrap();
+    let json = validate_json(home.path(), &args, 1);
+    let findings = json["findings"].to_string();
+    assert!(findings.contains("skill 'mypkg/reading'"), "{findings}");
+}
+
+#[test]
 fn validate_bad_agent_expectations_name_the_fixture_case_agent_and_assertion() {
     let home = tempfile::tempdir().unwrap();
     let package = home.path().join("mypkg");

@@ -1654,6 +1654,21 @@ fn build_local_input_sets_agent_and_session_meta() {
     assert_eq!(session.agent_name.as_deref(), Some("hephaestus"));
 }
 
+#[test]
+fn build_local_input_reads_the_agents_skills() {
+    let sandbox = TestConfigSandbox::new();
+    sandbox.write_agent_with_front_matter(
+        "skilled",
+        "model: openai:gpt-4o\nskills: [{name: absent}]",
+        "You are skilled.",
+    );
+    let config = harnx_session::fork_prompt_config(&sandbox.config());
+    let Err(AgUiError::Internal(error)) = build_local_input(&config, "skilled", "s", "hi") else {
+        panic!("a missing skill must fail the input");
+    };
+    assert!(error.contains("skill 'absent'"), "{error}");
+}
+
 #[tokio::test]
 async fn ag_ui_run_returns_conflict_when_prompt_is_rejected() {
     use crate::session_actor::{

@@ -817,16 +817,18 @@ can be invoked from.
 
 ## Managed tool server startup
 
-When an agent selects a script tool (via `use_tools` or `bash_tools`), Harnx
+When an agent selects a script tool (via `use_tools`, `bash_tools` or the
+`use_tools` of one of its [skills](agents/tools.md#skill-tools)), Harnx
 inspects the script tool's `tools:` selectors and automatically starts any
 locally managed tool servers required by those inner tools on session
 activation.
 
-You do not need to list the wrapped inner tools in the agent's `use_tools`
-to trigger server startup. If a script tool is not selected by the active agent,
-its inner tool servers are not started.
+You do not need to list the wrapped inner tools in the agent's or skill's
+`use_tools` to trigger server startup. If a script tool is not selected by the
+active agent or its skills, its inner tool servers are not started.
 
-The startup closure covers only the agent's `use_tools` and `bash_tools`
-selections. Script tools reached through some other path — middleware `tools:`
-selectors, for example — do not trigger managed startup; add such tools to
-`use_tools` or `bash_tools` as well if their inner servers need starting.
+The startup closure covers only the selections in the agent's `use_tools` and
+`bash_tools` and in its skills' `use_tools`. Script tools reached through some
+other path — middleware `tools:` selectors, for example — do not trigger managed
+startup; add such tools to `use_tools` or `bash_tools` as well if their inner
+servers need starting.

@@ -7,15 +7,16 @@ use crate::hooks::HooksConfig;
 use crate::middleware::MiddlewareConfig;
 use crate::model::Model;
 use crate::retry_config::RetryConfig;
+use crate::skills::{Skill, SkillEntry};
 use crate::system_vars::render_template;
 use crate::tool::{ToolDeclaration, Tools};
 use crate::user_principals::UserPrincipals;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use fancy_regex::Regex;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Agent name used for transient prompts that aren't loaded from disk.
 pub const TEMP_AGENT_NAME: &str = "%%";
@@ -197,6 +198,8 @@ pub struct AgentConfig {
         deserialize_with = "deserialize_use_tools"
     )]
     bash_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<SkillEntry>,
     #[serde(skip_serializing_if = "String::is_empty")]
     description: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -272,6 +275,10 @@ pub struct AgentConfig {
     user_principals: Option<UserPrincipals>,
     #[serde(skip, default)]
     experiment_telemetry: Option<ExperimentTelemetry>,
+    /// The skills read for `skills`, in the same order; `None` until they are
+    /// read. Cleared by `patches`, which can change the list.
+    #[serde(skip, default)]
+    resolved_skills: Option<Arc<[Skill]>>,
 }
 
 /// The jaq global names (with their `$` prefix) available to `patches`
@@ -324,6 +331,7 @@ impl AgentConfig {
             top_p: frontmatter.top_p,
             use_tools: frontmatter.use_tools,
             bash_tools: frontmatter.bash_tools,
+            skills: frontmatter.skills,
             description: frontmatter.description,
             version: frontmatter.version,
             variables: frontmatter.variables,
@@ -499,6 +507,29 @@ impl AgentConfig {
 
     pub fn bash_tools(&self) -> Option<Vec<String>> {
         self.bash_tools.clone()
+    }
+
+    /// The skills this agent lists, as written in its file.
+    // qual:allow(dry, boilerplate) reason: "accessor mirrors the surrounding AgentConfig getter style; the field stays private so serialized front-matter cannot diverge from parsing"
+    pub fn skills(&self) -> &[SkillEntry] {
+        &self.skills
+    }
+
+    /// The skills read for [`AgentConfig::skills`], in the same order.
+    ///
+    /// Fails while an agent that lists skills hasn't had them read, so a caller
+    /// that forgets to can't silently leave them out.
+    pub fn resolved_skills(&self) -> Result<&[Skill]> {
+        match &self.resolved_skills {
+            Some(skills) => Ok(skills),
+            None if self.skills.is_empty() => Ok(&[]),
+            None => bail!("the skills of agent '{}' have not been read", self.name),
+        }
+    }
+
+    // qual:allow(dry, boilerplate) reason: "setter keeps the field private, so the only way to read it is the getter that fails while skills are unread"
+    pub fn set_resolved_skills(&mut self, skills: Vec<Skill>) {
+        self.resolved_skills = Some(skills.into());
     }
 
     pub fn hooks(&self) -> Option<&HooksConfig> {
@@ -820,8 +851,13 @@ impl AgentConfig {
         self.session_variables = None;
     }
 
-    /// Compute the system-message text from the agent's interpolated prompt.
-    /// Used by `Session::build_messages` when `inject_system_prompt` is true.
+    pub fn instructions_template(&self) -> &str {
+        self.instructions.as_deref().unwrap_or(&self.prompt)
+    }
+
+    /// Compute the system-message text from the agent's interpolated prompt,
+    /// followed by the text of its skills. Used by `Session::build_messages`
+    /// when `inject_system_prompt` is true.
     ///
     /// The agent's available tools are NOT summarized here: the model already
     /// receives every available tool as a structured definition via the API
@@ -831,22 +867,24 @@ impl AgentConfig {
     /// packages into the prompt. `system_text_with_tools` appends shared server
     /// instructions from the selected declarations, without enumerating the
     /// full unfiltered catalog.
-    pub fn instructions_template(&self) -> &str {
-        self.instructions.as_deref().unwrap_or(&self.prompt)
-    }
-
     pub fn system_text(&self) -> anyhow::Result<String> {
-        render_template(self.instructions_template(), self, None)
+        self.prompt_with_skills(None)
     }
 
     pub fn system_text_with_tools(&self, tools: &[ToolDeclaration]) -> anyhow::Result<String> {
-        let prompt = render_template(self.instructions_template(), self, Some(tools))?;
+        let prompt = self.prompt_with_skills(Some(tools))?;
         let instructions = crate::tool_prompt::instructions(tools)?;
-        Ok([prompt, instructions]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n"))
+        Ok(join_sections([prompt.as_str(), &instructions]))
+    }
+
+    /// The rendered prompt followed by the text of each skill. Skill text isn't
+    /// a template, so it's added after rendering.
+    fn prompt_with_skills(&self, tools: Option<&[ToolDeclaration]>) -> Result<String> {
+        let prompt = render_template(self.instructions_template(), self, tools)?;
+        let skills = self.resolved_skills()?.iter().map(|s| s.text.as_str());
+        Ok(join_sections(
+            std::iter::once(prompt.as_str()).chain(skills),
+        ))
     }
 
     /// Build the messages for a one-shot LLM call using this agent's prompt and
@@ -903,6 +941,15 @@ pub enum AgentRole {
     Compaction,
 }
 
+/// Join the sections that have text with a blank line.
+fn join_sections<'a>(sections: impl IntoIterator<Item = &'a str>) -> String {
+    sections
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 // --- AgentFrontMatter (serialized shape of an agent.md front-matter block) ---
 
 /// The front matter of an agent file as it is written: what
@@ -935,6 +982,8 @@ pub struct AgentFrontMatter {
         deserialize_with = "deserialize_use_tools"
     )]
     bash_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<SkillEntry>,
     #[serde(skip_serializing_if = "String::is_empty")]
     description: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -994,6 +1043,7 @@ impl AgentFrontMatter {
             top_p: config.top_p,
             use_tools: config.use_tools.clone(),
             bash_tools: config.bash_tools.clone(),
+            skills: config.skills.clone(),
             description: config.description.clone(),
             version: config.version.clone(),
             variables: config.variables.clone(),
@@ -1026,10 +1076,10 @@ impl AgentFrontMatter {
             && self.top_p.is_none()
     }
 
-    /// `use_tools` and `bash_tools` are the two tool-selector settings; they
+    /// `use_tools`, `bash_tools` and `skills` each select tools; they
     /// group together to keep `content_is_empty`'s complexity down.
     fn tool_selection_is_empty(&self) -> bool {
-        self.use_tools.is_none() && self.bash_tools.is_none()
+        self.use_tools.is_none() && self.bash_tools.is_none() && self.skills.is_empty()
     }
 
     fn content_is_empty(&self) -> bool {
@@ -2101,3 +2151,5 @@ pub struct AgentVariable {
 #[cfg(test)]
 #[path = "agent_config/experiment_tests.rs"]
 mod experiment_tests;
+#[cfg(test)]
+mod skills_tests;

@@ -128,6 +128,7 @@ fn evaluate_agent_case(
 ) -> Result<Vec<String>> {
     let mut agent = Agent::new(loaded.config.clone());
     resolve_session_variables(&mut agent, &case.variables).context("resolve agent variables")?;
+    Config::resolve_agent_skills(&mut agent)?;
 
     let mut config = config.clone();
     // Config clones normally share the discovery cache. Give this case its

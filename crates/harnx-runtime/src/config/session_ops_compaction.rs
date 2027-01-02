@@ -502,7 +502,11 @@ impl Config {
 
         let resolved_name =
             harnx_core::package_namespace::resolve_package_relative_name(&name, active_pkg);
-        match config.read().retrieve_agent(&resolved_name) {
+        let loaded = config
+            .read()
+            .retrieve_agent(&resolved_name)
+            .and_then(|mut agent| Self::resolve_agent_skills(&mut agent).map(|()| agent));
+        match loaded {
             Ok(mut compaction_agent) => {
                 if let Err(e) = self::agent::resolve_variables(&mut compaction_agent) {
                     warn!("Failed to resolve variables for compaction_agent '{name}': {e}");

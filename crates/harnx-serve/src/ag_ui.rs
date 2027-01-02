@@ -1696,6 +1696,8 @@ pub fn build_local_input(
     if let Err(e) = harnx_runtime::config::agent::resolve_variables(&mut agent) {
         log::warn!("Failed to resolve variables for agent '{agent_name}': {e}");
     }
+    harnx_runtime::config::Config::resolve_agent_skills(&mut agent)
+        .map_err(|e| AgUiError::Internal(e.to_string()))?;
 
     let mut input = harnx_runtime::config::input::from_str(prompt_config, prompt_text, None);
     harnx_runtime::config::input::set_agent(&mut input, prompt_config, agent.into_config());

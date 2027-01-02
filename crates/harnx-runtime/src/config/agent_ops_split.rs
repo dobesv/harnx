@@ -183,6 +183,7 @@ impl Config {
 
     /// Compose the committed experiment treatment before caller tailoring, then
     /// resolve and validate the final result without publishing a partial agent.
+    // qual:allow(iosp) — patches, resolution and validation run in order and publish only if all succeed.
     pub(crate) fn apply_session_agent_treatment(
         &mut self,
         user: &harnx_core::user_principals::UserPrincipals,
@@ -243,6 +244,7 @@ impl Config {
                     format!("agent '{}': validate middleware", agent.name())
                 }
             })?;
+        Self::resolve_agent_skills(&mut agent)?;
         self.agent = Some(agent);
         Ok(())
     }
@@ -368,6 +370,7 @@ impl Config {
             )?;
             agent.set_shared_variables(shared);
         }
+        Self::preview_agent_skills(&mut agent);
         self.use_agent_obj(agent)
     }
 
@@ -536,6 +539,7 @@ impl Config {
         Ok(())
     }
 
+    // qual:allow(iosp) — checks the mode, then runs the steps that load and install the agent.
     async fn use_local_agent(
         config: &GlobalConfig,
         agent_name: &str,
@@ -549,7 +553,8 @@ impl Config {
             config.write().exit_agent()?;
         }
         // Tools are now loaded via NATS tool_servers, not direct MCP
-        let agent = self::agent::init(config, agent_name, abort_signal).await?;
+        let mut agent = self::agent::init(config, agent_name, abort_signal).await?;
+        Self::preview_agent_skills(&mut agent);
         let session = session_name.map(|v| v.to_string());
         config.write().set_active_agent(agent);
         // Populate shared_variables from resolved file-backed defaults and

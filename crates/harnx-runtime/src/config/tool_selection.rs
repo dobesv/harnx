@@ -3,13 +3,17 @@ use super::{
     bash_declaration::{synthesize_bash_declaration, BASH_TOOL_NAME},
     tool_name_selector, AgentConfig, Config, ToolDeclaration,
 };
+use harnx_core::{
+    package_namespace::{pkg_from_qualified, sanitize_for_tool_name},
+    skills::Skill,
+};
 use std::{collections::HashSet, sync::Arc};
 
 impl Config {
     pub fn select_tools(&self, agent: &AgentConfig) -> Option<Vec<ToolDeclaration>> {
-        let package = harnx_core::package_namespace::pkg_from_qualified(agent.name());
-        let mut functions = agent
-            .use_tools()
+        let package = pkg_from_qualified(agent.name());
+        let mut functions = self
+            .agent_tool_selectors(agent)
             .map(|use_tools| self.select_tools_for_package(&use_tools, package))
             .unwrap_or_default();
         let bash_inner =
@@ -24,6 +28,54 @@ impl Config {
             functions.push(synthesize_bash_declaration(&bash_inner));
         }
         (!functions.is_empty()).then_some(functions)
+    }
+
+    /// The agent's `use_tools` and those of its skills; `None` when neither
+    /// selects anything. Skill selectors are added here and never stored in the
+    /// agent's `use_tools`, which sessions record and `.set use_tools` replaces.
+    pub(crate) fn agent_tool_selectors(&self, agent: &AgentConfig) -> Option<Vec<String>> {
+        let package = pkg_from_qualified(agent.name());
+        let from_skills: Vec<String> = resolved_skills(agent)
+            .iter()
+            .flat_map(|skill| {
+                skill_tool_selectors(skill, package, Some(&|s| self.selects_tools(s, package)))
+            })
+            .collect();
+        let use_tools = agent.use_tools();
+        if from_skills.is_empty() {
+            return use_tools;
+        }
+        Some([use_tools.unwrap_or_default(), from_skills].concat())
+    }
+
+    /// Log the skill selectors that match no tool, so that a skill whose tools
+    /// are missing can be told apart from a model that doesn't use them.
+    pub(crate) fn warn_unmatched_skill_tools(&self, agent: &AgentConfig) {
+        if !self.tool_use {
+            return;
+        }
+        let package = pkg_from_qualified(agent.name());
+        let matches = |selector: &str| self.selects_tools(selector, package);
+        for skill in resolved_skills(agent) {
+            let name = match &skill.package {
+                Some(package) => format!("{package}/{}", skill.name),
+                None => skill.name.clone(),
+            };
+            for selector in skill_tool_selectors(skill, package, Some(&matches)) {
+                if !matches(&selector) {
+                    log::warn!(
+                        "agent '{}': no tool matches `{selector}` in `use_tools` of skill '{name}'",
+                        agent.name(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn selects_tools(&self, selector: &str, package: Option<&str>) -> bool {
+        !self
+            .select_tools_for_package(&[selector.to_string()], package)
+            .is_empty()
     }
 
     /// The agent tool selection resolves for the active session:
@@ -285,6 +337,44 @@ impl Config {
                 .filter(|v| tool_names.contains(&v.name) && !existing_names.contains(&v.name)),
         );
     }
+}
+
+/// The skills read for `agent`. Empty while they haven't been, in which case
+/// the agent's prompt fails to render.
+pub(crate) fn resolved_skills(agent: &AgentConfig) -> &[Skill] {
+    agent.resolved_skills().unwrap_or_default()
+}
+
+/// The skill's `use_tools` as an agent in `agent_package` has to spell them.
+///
+/// The selectors of a skill from another package name that package's tools
+/// first (`<package>__<selector>`) and are taken as written only when that
+/// matches nothing. `matches` reports whether a selector matches a tool; pass
+/// `None` before the tool servers have started, when both spellings count.
+pub(crate) fn skill_tool_selectors(
+    skill: &Skill,
+    agent_package: Option<&str>,
+    matches: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<String> {
+    let package = skill
+        .package
+        .as_deref()
+        .filter(|package| Some(*package) != agent_package);
+    let Some(package) = package.map(sanitize_for_tool_name) else {
+        return skill.use_tools.clone();
+    };
+    skill
+        .use_tools
+        .iter()
+        .flat_map(|selector| {
+            let own = format!("{package}__{selector}");
+            match matches {
+                None => vec![own, selector.clone()],
+                Some(matches) if matches(&own) => vec![own],
+                Some(_) => vec![selector.clone()],
+            }
+        })
+        .collect()
 }
 
 /// Whether a tool name is selected by `selector`, a `use_tools` entry that

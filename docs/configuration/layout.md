@@ -36,8 +36,11 @@ Harnx organizes configuration into the following structure:
 │   ├── fs.yaml
 │   ├── bash.yaml
 │   └── exa.yaml
-└── agents/              # Agent definitions (.md files)
-    └── coder.md
+├── agents/              # Agent definitions (.md files)
+│   └── coder.md
+└── skills/              # Instructions and tools that agents can share
+    └── release/
+        └── SKILL.md
 ```
 
 ## Main Configuration (`config.yaml`)
@@ -114,7 +117,7 @@ Agents can adapt their tools and system prompts based on the caller who created 
 
 #### `patches` Evaluation Semantics
 
-- **Input**: The agent configuration serialized as JSON (`use_tools`, `bash_tools`, `instructions`, `model`, etc.).
+- **Input**: The agent configuration serialized as JSON (`use_tools`, `bash_tools`, `skills`, `instructions`, `model`, etc.).
 - **Bound variable (`$user`)**: JSON object containing:
   - `user_id`: Raw caller identity string or `null`.
   - `users`: Expanded user aliases from `users.yaml` (includes `user_id`), or empty.
@@ -126,9 +129,9 @@ Agents can adapt their tools and system prompts based on the caller who created 
   2. Persisted session overrides (e.g. `.set use_tools`)
   3. Matching [`experiment.patches`](../agents/experiments.md#composition-validation-and-failures) (when assigned `variant` for the agent's current `experiment.label`)
   4. Agent `patches` (with `$user` bound)
-  5. Runtime resolution (re-resolving the model if changed, middleware validation, server selection, and run limits)
+  5. Runtime resolution (re-resolving the model if changed, middleware validation, reading the listed `skills`, server selection, and run limits)
 
-Because `patches` runs after session overrides, overrides cannot re-add tools removed by a patch. But removing tools by name does not block `*` or glob selectors (such as `fs_*`) in `use_tools` or `bash_tools`. A branch that needs a real restriction must set an explicit allowlist without wildcards.
+Because `patches` runs after session overrides, overrides cannot re-add tools removed by a patch. But removing tools by name does not block `*` or glob selectors (such as `fs_*`) in `use_tools`, `bash_tools` or a skill's `use_tools`. A branch that needs a real restriction must set explicit allowlists without wildcards, and keep only skills whose `use_tools` have none either.
 
 - **Invariants**: Serde-skipped runtime state (variables, agent-owned tools, unchanged model, middleware origin, hook package directories) is preserved. The baseline agent in memory and on disk is never modified.
 - **Strict single output**: The filter must output exactly one JSON object. Empty, multiple, or non-object outputs fail activation.
@@ -143,14 +146,14 @@ patches:
   - 'if ($user.groups | index("developers")) then . else .use_tools |= map(select(. != "coder" and . != "fs")) end'
 ```
 
-Callers with `groups: [developers]` retain all four tools. Callers without that group see only `jira` and `confluence`.
+Callers with `groups: [developers]` retain all four tools. Callers without that group see only `jira` and `confluence`. This agent has no `bash_tools` or `skills`; if yours does, restrict those lists too, as in the [role-based tailoring example](../agents/patches.md#example-role-based-tool-tailoring).
 
 #### Caveats and Boundaries
 
 - **Fixed at creation**: Caller principals are captured once when the session is created. Subsequent callers prompting an existing session receive the creator's tailoring.
 - **Membership changes**: Updates to group or role memberships take effect in new sessions only.
 - **Inheritance**: Sub-agents and handoff sessions inherit the parent session's caller-principals snapshot verbatim. (For experiment cohorts, only sub-agents inherit at creation; handoffs do not — see [Sub-Agent Inheritance and Agent Handoffs](../agents/experiments.md#sub-agent-inheritance-and-agent-handoffs).)
-- **Not an access-control boundary**: `use_tools` and `bash_tools` are independent selectors. If a tool is in both, removing it from `use_tools` does not remove it from script mode (`bash_tools`); a patch must update both selectors. While model tool dispatch rejects undeclared names before middleware or providers run, script helpers and operator calls keep their own permissions, and `patches` does not replace resource-level authorization (see [Agent patches caveats](../agents/patches.md#caveats-and-boundaries) and [Agent tools](../agents/tools.md#tools)).
+- **Not an access-control boundary**: `use_tools`, `bash_tools` and `skills` select tools independently. Removing a tool from `use_tools` does not remove it from script mode (`bash_tools`) or from a skill that lists it; a patch must update all three. While model tool dispatch rejects undeclared names before middleware or providers run, script helpers and operator calls keep their own permissions, and `patches` does not replace resource-level authorization (see [Agent patches caveats](../agents/patches.md#caveats-and-boundaries) and [Agent tools](../agents/tools.md#tools)).
 - **Authorization uses live memberships**: Access control (`access.yaml` and A2A owner binding) always evaluates live request memberships, never the session customization snapshot.
 - **Rolling upgrade order**: Upgrade workers before `harnx-serve`, `harnx-a2a-server`, and other frontends. Deploy `patches` in agent definitions and expand user access last. Older workers do not recognize `patches` and run the unpatched configuration. Rollback requires removing `patches` before rolling back workers.
 - **Filter termination and determinism**: Patches must terminate; jaq filters have no execution timeout. Each activation evaluates patches once and shares the prepared configuration between tool-server startup and turn execution; still avoid non-deterministic built-ins like `now` or `env` across restarts. Avoid copying `$user` fields into config values that could be rejected and logged in server error diagnostics.

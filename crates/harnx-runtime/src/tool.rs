@@ -297,7 +297,11 @@ async fn build_round_eval_context(
     tool_round: Option<u64>,
     durable: Option<&crate::interaction_checkpoint::live::DurableRound>,
 ) -> Arc<ToolEvalContext> {
-    let agent_use_tools = params.input.agent().use_tools().map(|v| v.join(","));
+    let agent_use_tools = params
+        .config
+        .read()
+        .agent_tool_selectors(params.input.agent())
+        .map(|v| v.join(","));
     // Bare handoff targets resolve to the active agent's package (#709).
     let current_agent_package =
         harnx_core::package_namespace::pkg_from_qualified(params.input.agent().name())
@@ -1539,6 +1543,7 @@ fn default_confirm_tool_use(
 #[cfg(test)]
 mod tests {
     mod model_permissions;
+    mod skills;
     use super::*;
     use crate::config::Config;
     use crate::config::ConfigLock;

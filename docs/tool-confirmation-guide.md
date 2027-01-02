@@ -52,6 +52,12 @@ Approval reaches handoff dispatch; denial returns `Atlas handoff denied by the
 user.` as an error result without starting Atlas. Handoff activation waits until
 all calls in the round finish, including siblings still awaiting input.
 
+### Confirm tools that skills use
+
+Confirmations match tool names, so they apply to a tool however the agent got it, including tools that only a [skill](agents/tools.md#skills) provides. A skill can't add a confirmation or skip one. If you write a skill whose tools need approval, put the `middleware` on the tool server, where it covers every agent that uses the skill.
+
+For a [script tool](script-tools.md), match the script tool's own name. A call from inside the script can't wait for approval (see [Inner scripts and operator consent](#inner-scripts-and-operator-consent)).
+
 ## What suspends and resumes
 
 1. The model requests a tool. Tool preparation and argument validation run
